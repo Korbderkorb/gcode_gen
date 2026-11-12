@@ -1,0 +1,310 @@
+"""3MF containers: a Bambu '.gcode.3mf' (plate sliced file) and a mesh '.3mf'.
+
+The '.gcode.3mf' layout follows what BambuStudio 2.x writes for 'Export plate
+sliced file' (checked against the user's own P1S files): the plate G-code and
+its md5, slice_info.config with the printer model id, model_settings.config,
+plate_1.json, project_settings.config, thumbnails, and the OPC parts
+([Content_Types].xml stored first and uncompressed, as the merger does).
+
+No bpy in here.
+"""
+
+import hashlib
+import json
+import math
+import struct
+import zipfile
+import zlib
+from datetime import datetime
+
+import numpy as np
+
+from . import printers
+
+
+# --------------------------------------------------------------------------
+# PNG
+# --------------------------------------------------------------------------
+
+def png_bytes(rgba):
+    """Encode an (h, w, 4) float 0..1 or uint8 image, rows top to bottom."""
+    img = np.asarray(rgba)
+    if img.dtype != np.uint8:
+        img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+    h, w = img.shape[:2]
+    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+def render_thumbnail(pos, printing, size=512, view="ISO", bg=(0.0, 0.0, 0.0, 0.0),
+                     colour=(0.20, 0.62, 0.98)):
+    """A small picture of the printed path (rows top to bottom), shaded by
+    height. view: ISO or TOP."""
+    img = np.zeros((size, size, 4), np.float32)
+    img[:] = bg
+    if len(pos) < 2:
+        return img
+    a = pos[:-1][printing[1:]]
+    b = pos[1:][printing[1:]]
+    if len(a) == 0:
+        return img
+    # sample along segments
+    L = np.linalg.norm(b - a, axis=1)
+    lo = pos.min(axis=0)
+    hi = pos.max(axis=0)
+    span = max(float((hi - lo).max()), 1e-6)
+    step = span / (size * 1.5)
+    k = np.maximum((L / step).astype(int), 1)
+    k = np.minimum(k, 200)
+    idx = np.repeat(np.arange(len(a)), k)
+    t = (np.arange(k.sum()) - np.repeat(np.cumsum(k) - k, k)) / np.repeat(k, k)
+    P = a[idx] + (b[idx] - a[idx]) * t[:, None]
+    c = (lo + hi) * 0.5
+    Q = P - c
+    if view == "TOP":
+        u, v, d = Q[:, 0], Q[:, 1], Q[:, 2]
+    else:
+        ang = math.radians(45)
+        x = Q[:, 0] * math.cos(ang) - Q[:, 1] * math.sin(ang)
+        y = Q[:, 0] * math.sin(ang) + Q[:, 1] * math.cos(ang)
+        el = math.radians(35)
+        u = x
+        v = y * math.sin(el) + Q[:, 2] * math.cos(el)
+        d = y * math.cos(el) - Q[:, 2] * math.sin(el)
+    ext = max(float(np.abs(u).max()), float(np.abs(v).max()), 1e-6) * 1.08
+    px = ((u / ext) * 0.5 + 0.5) * (size - 1)
+    py = (0.5 - (v / ext) * 0.5) * (size - 1)
+    # paint far to near so near strokes win
+    order = np.argsort(-d) if view != "TOP" else np.argsort(Q[:, 2])
+    px, py = px[order].astype(int), py[order].astype(int)
+    zz = ((P[order, 2] - lo[2]) / max(hi[2] - lo[2], 1e-6))
+    shade = 0.55 + 0.45 * zz
+    col = np.asarray(colour)[None, :] * shade[:, None]
+    for dx in (0, 1):
+        for dy in (0, 1):
+            xx = np.clip(px + dx, 0, size - 1)
+            yy = np.clip(py + dy, 0, size - 1)
+            img[yy, xx, :3] = col
+            img[yy, xx, 3] = 1.0
+    return img
+
+
+# --------------------------------------------------------------------------
+# .gcode.3mf
+# --------------------------------------------------------------------------
+
+_CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+ <Default Extension="png" ContentType="image/png"/>
+ <Default Extension="gcode" ContentType="text/x.gcode"/>
+</Types>
+"""
+
+_RELS = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+ <Relationship Target="/Metadata/plate_1.png" Id="rel-2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/>
+ <Relationship Target="/Metadata/plate_1.png" Id="rel-4" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-middle"/>
+ <Relationship Target="/Metadata/plate_1_small.png" Id="rel-5" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-small"/>
+</Relationships>
+"""
+
+_MODEL_RELS = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Target="/Metadata/plate_1.gcode" Id="rel-1" Type="http://schemas.bambulab.com/package/2021/gcode"/>
+</Relationships>
+"""
+
+
+def _model_xml(title):
+    d = datetime.now().strftime("%Y-%m-%d")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
+ <metadata name="Application">BambuStudio-02.07.01.62</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <metadata name="CreationDate">{d}</metadata>
+ <metadata name="ModificationDate">{d}</metadata>
+ <metadata name="Title">{_esc(title)}</metadata>
+ <metadata name="Designer">GCODE_GEN</metadata>
+ <resources>
+ </resources>
+ <build/>
+</model>
+"""
+
+
+def _esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def _model_settings():
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <plate>
+    <metadata key="plater_id" value="1"/>
+    <metadata key="plater_name" value=""/>
+    <metadata key="locked" value="false"/>
+    <metadata key="gcode_file" value="Metadata/plate_1.gcode"/>
+    <metadata key="thumbnail_file" value="Metadata/plate_1.png"/>
+    <metadata key="thumbnail_no_light_file" value="Metadata/plate_no_light_1.png"/>
+    <metadata key="top_file" value="Metadata/top_1.png"/>
+    <metadata key="pick_file" value="Metadata/pick_1.png"/>
+    <metadata key="pattern_bbox_file" value="Metadata/plate_1.json"/>
+  </plate>
+</config>
+"""
+
+
+def _slice_info(slug, s, info, name):
+    p = printers.get(slug)
+    mid = p.get("model_id") or ""
+    noz = s.get("nozzle_diameter", 0.4)
+    ft = s.get("filament_type", "PLA")
+    col = s.get("filament_colour", "#FFFFFF")
+    used_m = info.get("filament_mm", 0.0) / 1000.0
+    used_g = info.get("filament_g", 0.0)
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <header>
+    <header_item key="X-BBL-Client-Type" value="slicer"/>
+    <header_item key="X-BBL-Client-Version" value="02.07.01.62"/>
+  </header>
+  <plate>
+    <metadata key="index" value="1"/>
+    <metadata key="extruder_type" value="0"/>
+    <metadata key="nozzle_volume_type" value="0"/>
+    <metadata key="printer_model_id" value="{mid}"/>
+    <metadata key="nozzle_diameters" value="{noz}"/>
+    <metadata key="timelapse_type" value="0"/>
+    <metadata key="prediction" value="{int(round(info.get('time_s', 0)))}"/>
+    <metadata key="weight" value="{used_g:.2f}"/>
+    <metadata key="outside" value="false"/>
+    <metadata key="support_used" value="false"/>
+    <metadata key="label_object_enabled" value="false"/>
+    <object identify_id="1" name="{_esc(name)}" skipped="false" />
+    <filament id="1" tray_info_idx="" type="{_esc(ft)}" color="{_esc(col)}" used_m="{used_m:.2f}" used_g="{used_g:.2f}" />
+  </plate>
+</config>
+"""
+
+
+def _project_settings(slug, s):
+    """The keys BambuStudio and the merger read back from a project."""
+    p = printers.get(slug)
+    bx, by = p["bed"]
+    excl = p.get("exclude") or []
+    return json.dumps({
+        "printer_model": p["label"],
+        "printer_settings_id": f"{p['label']} {s.get('nozzle_diameter', 0.4)} nozzle",
+        "printer_variant": str(s.get("nozzle_diameter", 0.4)),
+        "printable_area": ["0x0", f"{bx}x0", f"{bx}x{by}", f"0x{by}"],
+        "printable_height": str(s.get("printable_height", p["height"])),
+        "bed_exclude_area": [f"{x}x{y}" for x, y in excl],
+        "nozzle_diameter": [str(s.get("nozzle_diameter", 0.4))],
+        "layer_height": str(s.get("layer_height", 0.2)),
+        "filament_type": [s.get("filament_type", "PLA")],
+        "filament_diameter": [str(s.get("filament_diameter", 1.75))],
+        "filament_density": [str(s.get("filament_density", 1.24))],
+        "nozzle_temperature": [str(int(s.get("nozzle_temp", 210)))],
+        "retraction_length": [str(s.get("retract_length", 0.8))],
+        "machine_pause_gcode": printers.pause_gcode(slug) or "M400 U1",
+        "from": "GCODE_GEN",
+        "version": "02.07.01.62",
+    }, indent=4)
+
+
+def write_gcode_3mf(path, gcode_text, slug, s, info, pos, printing, name="toolpath"):
+    """Write a Bambu plate sliced file. Returns the md5 of the plate G-code."""
+    data = gcode_text.encode("utf-8")
+    md5 = hashlib.md5(data).hexdigest()
+    lo = pos.min(axis=0) if len(pos) else np.zeros(3)
+    hi = pos.max(axis=0) if len(pos) else np.zeros(3)
+    plate_json = json.dumps({
+        "bbox_all": [float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])],
+        "bbox_objects": [{"area": float((hi[0] - lo[0]) * (hi[1] - lo[1])),
+                          "bbox": [float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])],
+                          "id": 1, "layer_height": float(s.get("layer_height", 0.2)),
+                          "name": name}],
+        "bed_type": "textured_plate",
+        "filament_colors": [s.get("filament_colour", "#FFFFFF")],
+        "filament_ids": [0], "first_extruder": 0, "is_seq_print": False,
+        "nozzle_diameter": float(s.get("nozzle_diameter", 0.4)), "version": 2,
+    })
+    big = png_bytes(render_thumbnail(pos, printing, 512, "ISO"))
+    small = png_bytes(render_thumbnail(pos, printing, 128, "ISO"))
+    top = png_bytes(render_thumbnail(pos, printing, 512, "TOP"))
+    files = [
+        ("[Content_Types].xml", _CONTENT_TYPES.encode(), zipfile.ZIP_STORED),
+        ("Metadata/plate_1.png", big, zipfile.ZIP_STORED),
+        ("Metadata/plate_1_small.png", small, zipfile.ZIP_STORED),
+        ("Metadata/plate_no_light_1.png", big, zipfile.ZIP_STORED),
+        ("Metadata/top_1.png", top, zipfile.ZIP_STORED),
+        ("Metadata/pick_1.png", top, zipfile.ZIP_STORED),
+        ("Metadata/plate_1.json", plate_json.encode(), zipfile.ZIP_DEFLATED),
+        ("3D/3dmodel.model", _model_xml(name).encode(), zipfile.ZIP_DEFLATED),
+        ("Metadata/project_settings.config", _project_settings(slug, s).encode(), zipfile.ZIP_DEFLATED),
+        ("Metadata/plate_1.gcode.md5", md5.encode(), zipfile.ZIP_DEFLATED),
+        ("Metadata/plate_1.gcode", data, zipfile.ZIP_DEFLATED),
+        ("Metadata/_rels/model_settings.config.rels", _MODEL_RELS.encode(), zipfile.ZIP_DEFLATED),
+        ("Metadata/model_settings.config", _model_settings().encode(), zipfile.ZIP_DEFLATED),
+        ("Metadata/slice_info.config", _slice_info(slug, s, info, name).encode(), zipfile.ZIP_DEFLATED),
+        ("_rels/.rels", _RELS.encode(), zipfile.ZIP_DEFLATED),
+    ]
+    with zipfile.ZipFile(path, "w") as z:
+        for arc, payload, comp in files:
+            zi = zipfile.ZipInfo(arc, date_time=datetime.now().timetuple()[:6])
+            zi.compress_type = comp
+            z.writestr(zi, payload)
+    return md5
+
+
+def write_mesh_3mf(path, verts, tris, name="model"):
+    """A plain mesh 3MF (millimetres) to open in any slicer."""
+    v = "\n".join(f'     <vertex x="{x:.5f}" y="{y:.5f}" z="{z:.5f}"/>' for x, y, z in verts)
+    t = "\n".join(f'     <triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in tris)
+    model = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <metadata name="Application">GCODE_GEN</metadata>
+ <resources>
+  <object id="1" name="{_esc(name)}" type="model">
+   <mesh>
+    <vertices>
+{v}
+    </vertices>
+    <triangles>
+{t}
+    </triangles>
+   </mesh>
+  </object>
+ </resources>
+ <build>
+  <item objectid="1"/>
+ </build>
+</model>
+"""
+    ct = """<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>
+"""
+    rels = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>
+"""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", ct)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("3D/3dmodel.model", model)

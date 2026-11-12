@@ -1,0 +1,524 @@
+"""Every setting of the add-on, on the scene (scene.gcg).
+
+Printer, filament and slicing settings are plain properties: changing one
+asks for a live update (live.request) instead of doing work in the callback,
+so dragging a slider never blocks the UI.
+"""
+
+import zlib
+
+import bpy
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       FloatVectorProperty, IntProperty, PointerProperty, StringProperty)
+
+from ..core import printers
+from . import live
+
+# --------------------------------------------------------------------------
+# Printers (dynamic enum, stored as a slug string so saved files survive a
+# registry that grows)
+# --------------------------------------------------------------------------
+
+_PRINTER_ITEMS = []
+_NUM_TO_SLUG = {}
+
+
+def _num(slug):
+    return zlib.crc32(slug.encode()) & 0x7FFFFFFF
+
+
+def printer_items(self, context):
+    if not _PRINTER_ITEMS:
+        vendor = None
+        for slug in printers.sorted_slugs():
+            p = printers.PRINTERS[slug]
+            group = "My Printers" if (p.get("user") and not p.get("builtin")) else p["vendor"]
+            if group != vendor:
+                vendor = group
+                _PRINTER_ITEMS.append(("", vendor, ""))
+            n = _num(slug)
+            _NUM_TO_SLUG[n] = slug
+            desc = f"{p['bed'][0]} x {p['bed'][1]} x {p['height']} mm, {printers.firmware(p['firmware'])['label']}"
+            label = p["label"] + (" (customised)" if p.get("user") and p.get("builtin") else "")
+            _PRINTER_ITEMS.append((slug, label, desc, n))
+    return _PRINTER_ITEMS
+
+
+def refresh_printer_items():
+    """After the user's printers changed: rebuild the dropdown."""
+    _PRINTER_ITEMS.clear()
+    _NUM_TO_SLUG.clear()
+
+
+def _get_printer(self):
+    printer_items(self, None)
+    return _num(self.printer_slug) if self.printer_slug in printers.PRINTERS else _num("bambu_p1s")
+
+
+def _set_printer(self, value):
+    printer_items(self, None)
+    slug = _NUM_TO_SLUG.get(value, "bambu_p1s")
+    self.printer_slug = slug
+    apply_printer(self, slug)
+
+
+def apply_printer(g, slug):
+    p = printers.get(slug)
+    g.bed_x, g.bed_y = float(p["bed"][0]), float(p["bed"][1])
+    g.bed_z = float(p["height"])
+    if p.get("nozzle"):
+        try:
+            g.nozzle_diameter = float(p["nozzle"])
+        except (TypeError, ValueError):
+            pass
+    live.request("preview")
+
+
+FILAMENTS = {
+    # name: (nozzle, nozzle first, bed, bed first, density, fan, max vol mm3/s)
+    "PLA": (215, 220, 60, 65, 1.24, 1.0, 21.0),
+    "PETG": (240, 245, 75, 75, 1.27, 0.5, 13.0),
+    "ABS": (255, 260, 95, 95, 1.04, 0.2, 18.0),
+    "ASA": (260, 260, 95, 95, 1.07, 0.3, 18.0),
+    "TPU": (225, 225, 40, 40, 1.21, 0.8, 3.6),
+    "PA": (275, 280, 90, 90, 1.12, 0.2, 12.0),
+    "PVA": (220, 220, 55, 55, 1.23, 0.5, 8.0),
+}
+
+
+def _upd(kind):
+    def f(self, context):
+        live.request(kind)
+    return f
+
+
+def _filament_update(self, context):
+    v = FILAMENTS.get(self.filament)
+    if v:
+        (self.nozzle_temp, self.nozzle_temp_first, self.bed_temp, self.bed_temp_first,
+         self.filament_density, self.fan_speed, self.max_volumetric) = v
+    live.request("stats")
+
+
+def _nozzle_update(self, context):
+    if self.auto_width:
+        self.line_width = round(self.nozzle_diameter * 1.125, 3)
+        self.layer_height = round(min(self.layer_height, self.nozzle_diameter * 0.75), 3)
+    live.request("slice")
+
+
+def _width_update(self, context):
+    live.request("slice")
+
+
+def layer_count():
+    from . import state
+    tp = state.FINAL
+    if tp is None or not len(tp.pos):
+        return 1
+    return int(tp.layer.max()) + 1
+
+
+def _get_scrub(self):
+    n = layer_count()
+    return min(self.layer_hi, n - 1) / max(n - 1, 1)
+
+
+def _set_scrub(self, value):
+    n = layer_count()
+    self.layer_hi = int(round(value * (n - 1)))
+
+
+SLICE = _upd("slice")
+EFFECTS = _upd("effects")
+PREVIEW = _upd("preview")
+STATS = _upd("stats")
+
+FEATURE_ITEMS = [
+    ("OUTER", "Outer Wall", "", 1), ("INNER", "Inner Walls", "", 2),
+    ("SPIRAL", "Spiral", "", 4), ("RING", "Wire Rings", "", 8),
+    ("STRUT", "Wire Struts", "", 16), ("CUSTOM", "Custom Path", "", 32),
+    ("INFILL", "Infill", "", 64), ("SOLID", "Solid / Skins", "", 128),
+]
+
+
+class GCG_Effect(bpy.types.PropertyGroup):
+    name: StringProperty(default="Effect", update=EFFECTS)
+    uid: StringProperty()
+    enabled: BoolProperty(default=True, update=EFFECTS)
+    type: EnumProperty(name="Effect", update=EFFECTS, items=[
+        ("DISPLACE", "Displace", "Move points along a direction (fuzzy skin, textures)", "MOD_DISPLACE", 0),
+        ("FLOW", "Flow", "Extrusion multiplier per point", "MOD_FLUIDSIM", 1),
+        ("SPEED", "Speed", "Feedrate multiplier per point", "SORTTIME", 2),
+        ("PAUSE", "Pause", "Dwell at points where the weight is high", "PAUSE", 3),
+        ("ZOFFSET", "Z Offset", "Move points up and down (non-planar)", "EMPTY_SINGLE_ARROW", 4),
+        ("WIDTH", "Line Width", "Line width multiplier (extrusion follows)", "ARROW_LEFTRIGHT", 5),
+        ("SMOOTH", "Smooth", "Relax the path where weighted", "MOD_SMOOTH", 6),
+    ])
+    # ---- where ----
+    mask: EnumProperty(name="Where", update=EFFECTS, items=[
+        ("ALL", "Everywhere", "The whole path", "WORLD", 0),
+        ("VGROUP", "Vertex Group", "Weights painted on the source mesh", "GROUP_VERTEX", 1),
+        ("ATTRIBUTE", "Attribute", "A float/color attribute of the source mesh (Geometry Nodes!)", "SPREADSHEET", 2),
+        ("ATTRACTOR", "Attractor", "Distance to an object", "FORCE_FORCE", 3),
+        ("HEIGHT", "Height", "Ramp between two heights", "SORTSIZE", 4),
+        ("LAYERS", "Layer Range", "Only some layers", "ALIGN_JUSTIFY", 5),
+    ])
+    mask_name: StringProperty(name="Name", update=EFFECTS)
+    invert: BoolProperty(name="Invert", update=EFFECTS)
+    strength: FloatProperty(name="Strength", default=1.0, min=0.0, soft_max=1.0, update=EFFECTS)
+    remap_lo: FloatProperty(name="Low", default=0.0, min=0.0, max=1.0, update=EFFECTS,
+                            description="Weights at or below this count as 0")
+    remap_hi: FloatProperty(name="High", default=1.0, min=0.0, max=1.0, update=EFFECTS,
+                            description="Weights at or above this count as 1")
+    gamma: FloatProperty(name="Contrast", default=1.0, min=0.05, max=8.0, update=EFFECTS)
+    features: EnumProperty(name="Acts On", options={'ENUM_FLAG'}, items=FEATURE_ITEMS,
+                           default={"OUTER", "INNER", "SPIRAL", "RING", "STRUT", "CUSTOM"},
+                           update=EFFECTS)
+    attractor: PointerProperty(name="Attractor", type=bpy.types.Object, update=EFFECTS)
+    radius: FloatProperty(name="Radius", default=20.0, min=0.01, update=EFFECTS,
+                          description="Reach of the attractor, in millimetres")
+    falloff: EnumProperty(name="Falloff", update=EFFECTS, items=[
+        ("SMOOTH", "Smooth", ""), ("LINEAR", "Linear", ""), ("SHARP", "Sharp", ""),
+        ("CONSTANT", "Constant", "")])
+    attractor_3d: BoolProperty(name="3D Distance", default=True, update=EFFECTS)
+    z_from: FloatProperty(name="From Z", default=0.0, update=EFFECTS)
+    z_to: FloatProperty(name="To Z", default=50.0, update=EFFECTS)
+    layer_from: IntProperty(name="From Layer", default=0, min=0, update=EFFECTS)
+    layer_to: IntProperty(name="To Layer", default=10000, min=0, update=EFFECTS)
+    # ---- what / how ----
+    pattern: EnumProperty(name="Pattern", update=EFFECTS, items=[
+        ("CONSTANT", "Constant", "The same everywhere (the mask alone shapes it)", "MESH_PLANE", 0),
+        ("NOISE", "Fuzzy", "Rough random per point (fuzzy skin)", "RNDCURVE", 1),
+        ("SMOOTH_NOISE", "Smooth Noise", "Organic 3D noise", "FORCE_TURBULENCE", 2),
+        ("WAVE", "Wave", "Sine along the path or around the object", "IPO_SINE", 3),
+        ("ZIGZAG", "Zigzag", "Triangle wave", "IPO_LINEAR", 4),
+        ("SQUARE", "Square", "Square wave", "IPO_CONSTANT", 5),
+        ("IMAGE", "Image (UV)", "An image mapped by the source mesh's UVs", "IMAGE_DATA", 6),
+        ("TEXTURE", "Texture", "A Blender procedural texture at each point", "TEXTURE", 7),
+    ])
+    amount: FloatProperty(name="Amount", default=0.3, update=EFFECTS,
+                          description="Distance in mm (Displace/Z), multiplier at full weight (Flow/Speed/Width), or ms (Pause)")
+    direction: EnumProperty(name="Direction", update=EFFECTS, items=[
+        ("NORMAL", "Wall Normal", "Out of the wall, horizontal"),
+        ("MESH_NORMAL", "Mesh Normal", "The source surface normal (3D)"),
+        ("RADIAL", "Radial", "Away from the layer's centre"),
+        ("Z", "Z", ""), ("X", "X", ""), ("Y", "Y", "")])
+    bias: EnumProperty(name="Side", update=EFFECTS, items=[
+        ("BOTH", "In & Out", "Pattern swings both ways"),
+        ("OUT", "Out", "Only outwards"), ("IN", "In", "Only inwards")])
+    scale: FloatProperty(name="Size", default=1.0, min=0.01, update=EFFECTS,
+                         description="Noise cell / wavelength in mm")
+    count: IntProperty(name="Waves Around", default=24, min=1, update=EFFECTS)
+    wave_along: EnumProperty(name="Along", update=EFFECTS, items=[
+        ("PATH", "Path", "Wavelength in mm along the path"),
+        ("ANGLE", "Around", "A whole number of waves around the object (ribs line up)")])
+    phase: FloatProperty(name="Phase", default=0.0, update=EFFECTS, subtype='ANGLE')
+    layer_shift: FloatProperty(name="Shift / Layer", default=0.0, update=EFFECTS, subtype='ANGLE',
+                               description="Phase change per layer: twisted ribs, braids")
+    seed: IntProperty(name="Seed", default=0, min=0, update=EFFECTS)
+    octaves: IntProperty(name="Detail", default=2, min=1, max=6, update=EFFECTS)
+    image: PointerProperty(name="Image", type=bpy.types.Image, update=EFFECTS)
+    uv_map: StringProperty(name="UV Map", update=EFFECTS)
+    texture: PointerProperty(name="Texture", type=bpy.types.Texture, update=EFFECTS)
+    tex_scale: FloatProperty(name="Texture Scale", default=0.05, min=1e-5, update=EFFECTS,
+                             description="Texture coordinates per millimetre")
+    threshold: FloatProperty(name="Threshold", default=0.5, min=0.0, max=1.0, update=EFFECTS)
+    min_gap: FloatProperty(name="Min Gap", default=5.0, min=0.0, update=EFFECTS,
+                           description="Minimum path length between two pauses (mm)")
+    confirm: BoolProperty(name="Wait for Confirmation", default=False, update=EFFECTS)
+    iterations: IntProperty(name="Iterations", default=4, min=1, max=50, update=EFFECTS)
+    show_expanded: BoolProperty(default=True)
+
+
+class GCG_Settings(bpy.types.PropertyGroup):
+    # ---------------------------------------------------------------- printer
+    printer_slug: StringProperty(default="bambu_p1s")
+    printer: EnumProperty(name="Printer", items=printer_items, get=_get_printer, set=_set_printer)
+    bed_x: FloatProperty(name="Bed X", default=256.0, min=1.0, update=PREVIEW, unit='NONE')
+    bed_y: FloatProperty(name="Bed Y", default=256.0, min=1.0, update=PREVIEW)
+    bed_z: FloatProperty(name="Height", default=250.0, min=1.0, update=PREVIEW)
+    nozzle_diameter: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=2.0, step=10,
+                                   precision=2, update=_nozzle_update)
+    units: EnumProperty(name="Model Units", update=SLICE, items=[
+        ("MM", "1 unit = 1 mm", "Blender units are millimetres (recommended)"),
+        ("SCENE", "Scene Units", "Follow the scene's unit scale"),
+        ("CM", "1 unit = 1 cm", ""), ("M", "1 unit = 1 m", "")])
+    # ---------------------------------------------------------------- filament
+    filament: EnumProperty(name="Filament", update=_filament_update, items=[
+        (k, k, "") for k in FILAMENTS] + [("CUSTOM", "Custom", "")])
+    filament_diameter: FloatProperty(name="Diameter", default=1.75, min=0.5, max=3.5, update=STATS)
+    filament_density: FloatProperty(name="Density", default=1.24, min=0.5, max=3.0, update=STATS,
+                                    description="g/cm³")
+    filament_colour: FloatVectorProperty(name="Colour", subtype='COLOR', size=3, min=0, max=1,
+                                         default=(0.95, 0.95, 0.95))
+    nozzle_temp: IntProperty(name="Nozzle", default=215, min=0, max=450)
+    nozzle_temp_first: IntProperty(name="First Layer", default=220, min=0, max=450)
+    bed_temp: IntProperty(name="Bed", default=60, min=0, max=150)
+    bed_temp_first: IntProperty(name="First Layer", default=65, min=0, max=150)
+    fan_speed: FloatProperty(name="Fan", default=1.0, min=0.0, max=1.0, subtype='FACTOR')
+    fan_first_layer: IntProperty(name="Fan From Layer", default=1, min=0)
+    max_volumetric: FloatProperty(name="Max Flow", default=21.0, min=0.0, update=STATS,
+                                  description="Max volumetric speed in mm³/s; faster moves are slowed (0 = off)")
+    # ---------------------------------------------------------------- slicing
+    source: PointerProperty(name="Model", type=bpy.types.Object, update=SLICE,
+                            poll=lambda self, o: o.type in {'MESH', 'CURVE', 'CURVES', 'POINTCLOUD'}
+                            and not o.get("gcg_toolpath"))
+    toolpath: PointerProperty(name="Toolpath", type=bpy.types.Object)
+    mode: EnumProperty(name="Mode", update=SLICE, items=[
+        ("SPIRAL", "Spiral Vase", "One seamless spiral up the outer wall", "MOD_SCREW", 0),
+        ("SHELL", "Shell", "Walls only, planar layers", "MOD_SOLIDIFY", 1),
+        ("SOLID", "Solid", "Walls, skins and infill", "MESH_CUBE", 2),
+        ("WIRE_RINGS", "Wire Rings", "Contour rings joined by zig-zag struts (wireframe)", "MOD_WIREFRAME", 3),
+        ("WIRE_LATTICE", "Point Lattice", "Wireframe through the mesh's vertices (point cloud)", "OUTLINER_DATA_POINTCLOUD", 4),
+        ("CURVE", "Authored Path", "Use a curve / edge chain as the toolpath itself", "CURVE_DATA", 5),
+    ])
+    layer_height: FloatProperty(name="Layer Height", default=0.2, min=0.02, max=2.0, step=1,
+                                precision=3, update=SLICE)
+    first_layer_height: FloatProperty(name="First Layer", default=0.25, min=0.05, max=2.0, step=1,
+                                      precision=3, update=SLICE)
+    auto_width: BoolProperty(name="Width from Nozzle", default=True, update=_nozzle_update)
+    line_width: FloatProperty(name="Line Width", default=0.45, min=0.1, max=3.0, step=1,
+                              precision=3, update=_width_update)
+    point_spacing: FloatProperty(name="Point Spacing", default=0.5, min=0.05, max=10.0, update=SLICE,
+                                 description="Distance between path points: small enough for the "
+                                             "finest texture you want (fuzzy skin ~0.3-0.5 mm)")
+    walls: IntProperty(name="Walls", default=2, min=1, max=20, update=SLICE)
+    wall_order: EnumProperty(name="Wall Order", update=SLICE, items=[
+        ("INNER_FIRST", "Inner First", ""), ("OUTER_FIRST", "Outer First", "")])
+    top_layers: IntProperty(name="Top Layers", default=4, min=0, max=50, update=SLICE)
+    bottom_layers: IntProperty(name="Bottom Layers", default=3, min=0, max=50, update=SLICE)
+    infill_density: FloatProperty(name="Infill", default=0.15, min=0.0, max=1.0, subtype='FACTOR',
+                                  update=SLICE)
+    infill_pattern: EnumProperty(name="Pattern", update=SLICE, items=[
+        ("RECTILINEAR", "Rectilinear", "Parallel lines, turned 90° every layer (fast)"),
+        ("GRID", "Grid", "Both directions every layer (stronger, lines cross)"),
+        ("TRIANGLES", "Triangles", "Three directions, 60° apart"),
+        ("CUBIC", "Cubic", "Three directions shifting with height: 3D cubes, strong in every direction"),
+        ("GYROID", "Gyroid", "Smooth waves, strong and even in every direction"),
+        ("CONCENTRIC", "Concentric", "Rings following the outline (flexible parts)"),
+        ("LINES", "Lines", "One direction on every layer (fastest, weakest)"),
+    ])
+    infill_angle: FloatProperty(name="Infill Angle", default=45.0, update=SLICE)
+    infill_overlap: FloatProperty(name="Infill Overlap", default=0.15, min=0.0, max=0.5, update=SLICE)
+    close_gaps: FloatProperty(name="Close Gaps", default=2.0, min=0.0, max=20.0, update=SLICE,
+                              description="Sections a broken (not watertight) mesh leaves open are "
+                                          "closed across gaps up to this size (mm)")
+    # adhesion
+    adhesion: EnumProperty(name="Adhesion", update=SLICE, items=[
+        ("NONE", "None", "Nothing around the first layer"),
+        ("SKIRT", "Skirt", "Loops around the part, not touching it: primes the nozzle"),
+        ("BRIM", "Brim", "Lines around the part, touching it: holds it down"),
+        ("BOTH", "Skirt + Brim", "")])
+    skirt_loops: IntProperty(name="Skirt Loops", default=2, min=1, max=20, update=SLICE)
+    skirt_distance: FloatProperty(name="Skirt Distance", default=4.0, min=0.0, max=50.0, update=SLICE,
+                                  description="Gap between the skirt and the part (or its brim), mm")
+    brim_lines: IntProperty(name="Brim Lines", default=8, min=1, max=100, update=SLICE)
+    brim_gap: FloatProperty(name="Brim Gap", default=0.0, min=0.0, max=2.0, update=SLICE,
+                            description="Gap between brim and part, so it breaks off cleanly (mm)")
+    seam: EnumProperty(name="Seam", update=SLICE, items=[
+        ("NEAREST", "Aligned", "Each layer starts nearest the previous seam"),
+        ("SHORTEST", "Shortest Travel", "Wherever the nozzle arrives (fastest, seams scatter)"),
+        ("REAR", "Rear", "At the back (largest Y)"),
+        ("SHARPEST", "Sharpest Corner", "Hidden in a concave corner"),
+        ("RANDOM", "Random", ""),
+        ("OBJECT", "At Object", "Nearest the seam object")])
+    seam_object: PointerProperty(name="Seam Object", type=bpy.types.Object, update=SLICE)
+    corner_deg: FloatProperty(name="Keep Corners", default=35.0, min=0.0, max=180.0, update=SLICE,
+                              description="Corners sharper than this are kept exactly when resampling")
+    z_start: FloatProperty(name="Start Height", default=0.0, update=SLICE,
+                           description="Raise the whole path (print onto an object); 0 = from the model's base")
+    use_z_start: BoolProperty(name="Custom Start Height", default=False, update=SLICE)
+    flat_top: BoolProperty(name="Flat Last Round", default=True, update=SLICE)
+    taper_end: BoolProperty(name="Taper End", default=True, update=SLICE)
+    use_mesh_normals: BoolProperty(name="Sample Mesh", default=True, update=SLICE,
+                                   description="Sample vertex groups, attributes and normals from the source mesh onto the path")
+    auto_slice: BoolProperty(name="Live Slicing", default=False,
+                             description="Re-slice automatically when a slicing setting or the model changes")
+    # speeds (mm/s)
+    speed_base: FloatProperty(name="Base Speed", default=60.0, min=1.0, update=STATS,
+                              description="The speed the Grasshopper/merger format calls 100%")
+    speed_outer: FloatProperty(name="Outer Wall", default=40.0, min=1.0, update=SLICE)
+    speed_wall: FloatProperty(name="Inner Walls", default=60.0, min=1.0, update=SLICE)
+    speed_spiral: FloatProperty(name="Spiral", default=40.0, min=1.0, update=SLICE)
+    speed_first: FloatProperty(name="First Layer", default=20.0, min=1.0, update=SLICE)
+    speed_solid: FloatProperty(name="Solid", default=60.0, min=1.0, update=SLICE)
+    speed_infill: FloatProperty(name="Infill", default=80.0, min=1.0, update=SLICE)
+    travel_speed: FloatProperty(name="Travel", default=200.0, min=1.0, update=SLICE)
+    min_layer_time: FloatProperty(name="Min Layer Time", default=4.0, min=0.0, update=STATS,
+                                  description="Slow down layers faster than this (s) so they can cool")
+    min_speed: FloatProperty(name="Min Speed", default=10.0, min=1.0, update=STATS)
+    overhang_slowdown: BoolProperty(name="Slow Down Overhangs", default=True, update=STATS,
+                                    description="The further a line hangs over the layer below, "
+                                                "the slower it prints")
+    overhang_speed: FloatProperty(name="Overhang Speed", default=15.0, min=1.0, update=STATS,
+                                  description="Speed of a line with nothing below it (mm/s)")
+    overhang_threshold: FloatProperty(name="From Overhang", default=0.25, min=0.0, max=0.95,
+                                      subtype='FACTOR', update=STATS,
+                                      description="Share of the line width in the air where "
+                                                  "slowing starts")
+    max_speed: FloatProperty(name="Max Speed", default=300.0, min=10.0, update=STATS)
+    global_flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=STATS)
+    speed_factor: FloatProperty(name="Speed Factor", default=1.0, min=0.05, max=5.0, update=STATS)
+    # retraction
+    retract_travel: BoolProperty(name="Retract on Travel", default=True, update=STATS)
+    retract_length: FloatProperty(name="Length", default=0.8, min=0.0, max=15.0, update=STATS)
+    retract_speed: FloatProperty(name="Speed", default=35.0, min=1.0, update=STATS)
+    deretract_speed: FloatProperty(name="Prime Speed", default=30.0, min=1.0, update=STATS)
+    retract_min_dist: FloatProperty(name="Min Travel", default=1.5, min=0.0, update=STATS)
+    zhop: FloatProperty(name="Z Hop", default=0.4, min=0.0, max=10.0, update=SLICE)
+    hop_min: FloatProperty(name="Hop Above", default=2.0, min=0.0, update=SLICE,
+                           description="Only travels longer than this lift (mm)")
+    pause_retract: BoolProperty(name="Retract on Pauses", default=False, update=STATS)
+    pause_retract_length: FloatProperty(name="Length", default=0.4, min=0.0, update=STATS)
+    pause_retract_min_ms: FloatProperty(name="From (ms)", default=500.0, min=0.0, update=STATS)
+    retract_override: BoolProperty(name="Override Reference Retraction", default=False,
+                                   description="In reference mode, use these values instead of the reference's")
+    # wire modes
+    wire_height: FloatProperty(name="Ring Height", default=5.0, min=0.3, update=SLICE)
+    wire_segments: IntProperty(name="Segments", default=48, min=3, max=2000, update=SLICE)
+    dwell_ms: FloatProperty(name="Apex Dwell", default=600.0, min=0.0, update=SLICE,
+                            description="Pause at every apex while the strand freezes (ms)")
+    strand_width: FloatProperty(name="Strand Width", default=0.6, min=0.05, update=SLICE)
+    speed_ring: FloatProperty(name="Ring Speed", default=15.0, min=0.5, update=SLICE)
+    speed_strut: FloatProperty(name="Strut Speed", default=8.0, min=0.5, update=SLICE)
+    ring_flow: FloatProperty(name="Ring Flow", default=1.0, min=0.0, update=SLICE)
+    strut_flow: FloatProperty(name="Strut Flow", default=1.0, min=0.0, update=SLICE)
+    reorder: BoolProperty(name="Sort Rings by Angle", default=False, update=SLICE)
+    wire_mode: EnumProperty(name="Motif", update=SLICE, items=[
+        ("TRUSS", "Truss", "Warren truss between bands (recommended)"),
+        ("ZIGZAG", "Zigzag", "Square wave, mid-air bridges"),
+        ("SPIKE", "Spike", "Free-standing bristles"),
+        ("SPIKE_RETRACE", "Spike Retrace", "Demonstrates a collision (do not print)"),
+        ("LATTICE", "Lattice", "Experimental full graph walk")])
+    neighbors: IntProperty(name="Neighbours", default=6, min=1, max=26, update=SLICE)
+    triangulate: BoolProperty(name="Triangulate", default=True, update=SLICE)
+    tol: FloatProperty(name="Grouping Tolerance", default=0.5, min=0.001, update=SLICE)
+    clearance: FloatProperty(name="Clearance", default=5.0, min=0.0, update=SLICE)
+    nozzle_profile: StringProperty(name="Hot-End Profile", default="0, 0.5, 2, 3, 5, 6, 15, 12, 25, 18",
+                                   update=SLICE,
+                                   description="Pairs of height above the tip, radius (mm). MEASURE YOURS")
+    check_collisions: BoolProperty(name="Collision Check", default=True, update=SLICE)
+    # authored path attributes (CURVE mode)
+    attr_flow: StringProperty(name="Flow Attribute", default="flow", update=SLICE)
+    attr_speed: StringProperty(name="Speed Attribute", default="speed", update=SLICE)
+    attr_pause: StringProperty(name="Pause Attribute", default="pause", update=SLICE)
+    attr_travel: StringProperty(name="Travel Attribute", default="travel", update=SLICE)
+    curve_speed_is_factor: BoolProperty(name="Speed Is Multiplier", default=True, update=SLICE)
+    # ---------------------------------------------------------------- effects
+    effects: CollectionProperty(type=GCG_Effect)
+    effect_index: IntProperty(default=0)
+    effects_live: BoolProperty(name="Live", default=True)
+    # ---------------------------------------------------------------- preview
+    color_by: EnumProperty(name="Colour", update=PREVIEW, items=[
+        ("FEATURE", "Feature", "", "NODE_MATERIAL", 0),
+        ("SPEED", "Speed", "", "SORTTIME", 1),
+        ("FLOW", "Flow", "", "MOD_FLUIDSIM", 2),
+        ("VOLUMETRIC", "Volumetric", "mm³/s", "MOD_OCEAN", 3),
+        ("WIDTH", "Width", "", "ARROW_LEFTRIGHT", 4),
+        ("HEIGHT", "Height (Z)", "", "SORTSIZE", 5),
+        ("LAYER_TIME", "Layer Time", "", "TIME", 6),
+        ("DISPLACE", "Displacement", "", "MOD_DISPLACE", 7),
+        ("MASK", "Effect Mask", "Weight of the active effect", "MOD_MASK", 8),
+        ("OVERHANG", "Overhang", "How much of each line hangs over the layer below", "MOD_SOLIDIFY", 9),
+    ])
+    display: EnumProperty(name="Display", update=PREVIEW, items=[
+        ("EXTRUSION", "Extrusions", "Lines as wide and tall as they print (like a slicer)", "MESH_CYLINDER", 0),
+        ("LINES", "Lines", "Thin lines (fastest, for huge paths)", "IPO_LINEAR", 1),
+    ])
+    layer_lo: IntProperty(name="From", default=0, min=0, update=PREVIEW)
+    layer_hi: IntProperty(name="Layer", default=100000, min=0, update=PREVIEW,
+                          description="The top layer shown (scroll through the print)")
+    layer_scrub: FloatProperty(name="Layer", min=0.0, max=1.0, subtype='FACTOR',
+                               get=_get_scrub, set=_set_scrub,
+                               description="Drag to scroll through the layers")
+    layer_only: BoolProperty(name="Only This Layer", default=False, update=PREVIEW,
+                             description="Show just the current layer")
+    layer_progress: FloatProperty(name="Move", default=1.0, min=0.0, max=1.0,
+                                  subtype='FACTOR', update=PREVIEW,
+                                  description="Follow the nozzle through the current layer")
+    play_speed: FloatProperty(name="Speed", default=20.0, min=0.1, max=1000.0,
+                              description="Playback speed (x real time)")
+    show_overlay: BoolProperty(name="Show Toolpath", default=True, update=PREVIEW)
+    show_overhang_mesh: BoolProperty(name="Show Overhangs on Model", default=False, update=PREVIEW,
+                                     description="Colour the model's faces by how far they overhang")
+    show_travel: BoolProperty(name="Travel", default=False, update=PREVIEW)
+    show_bed: BoolProperty(name="Print Volume", default=True, update=PREVIEW)
+    show_markers: BoolProperty(name="Pauses", default=True, update=PREVIEW)
+    show_collisions: BoolProperty(name="Collisions", default=True, update=PREVIEW)
+    show_legend: BoolProperty(name="Legend", default=True, update=PREVIEW)
+    line_px: FloatProperty(name="Line Width", default=2.0, min=0.5, max=10.0, update=PREVIEW)
+    dim_lower: BoolProperty(name="Dim Lower Layers", default=False, update=PREVIEW)
+    on_top: BoolProperty(name="Draw on Top", default=False, update=PREVIEW,
+                         description="Draw the toolpath through the model")
+    # ---------------------------------------------------------------- export
+    export_mode: EnumProperty(name="Export", items=[
+        ("STANDALONE", "Standalone", "Complete G-code written by GCODE_GEN", "FILE_BLANK", 0),
+        ("REFERENCE", "Reference File", "Merged into a sliced reference (keeps the printer's own "
+                                        "start/end and calibration; best for Bambu)", "LINKED", 1),
+        ("GEOMETRY", "Geometry Only", "The ;GH geometry file for the external merger", "FILE_SCRIPT", 2),
+    ])
+    gcode_3mf: BoolProperty(name=".gcode.3mf", default=True,
+                            description="Bambu printers: pack the G-code as a plate sliced 3MF")
+    output_dir: StringProperty(name="Folder", subtype='DIR_PATH', default="//")
+    file_name: StringProperty(name="Name", default="")
+    reference_path: StringProperty(name="Reference", subtype='FILE_PATH', default="")
+    reference_info: StringProperty(default="")
+    bed_leveling: BoolProperty(name="Bed Leveling", default=True)
+    purge: BoolProperty(name="Purge Line", default=True)
+    origin_object: PointerProperty(name="0-Point", type=bpy.types.Object,
+                                   description="Drive here after the start sequence and wait, to place an object to print onto")
+    origin_confirm: BoolProperty(name="Wait for Confirmation", default=True)
+    origin_pause_ms: FloatProperty(name="Pause (ms)", default=5000.0, min=0.0)
+    pause_gcode: StringProperty(name="Pause Command", default="",
+                                description="Override the confirmation pause command (empty = printer default)")
+    start_text: PointerProperty(name="Start G-code", type=bpy.types.Text)
+    end_text: PointerProperty(name="End G-code", type=bpy.types.Text)
+    allow_outside: BoolProperty(name="Allow Outside Volume", default=False)
+    last_export: StringProperty(default="")
+
+
+class GCG_PrinterEdit(bpy.types.PropertyGroup):
+    """The printer being edited in the printer dialog (window manager, not
+    saved in the .blend: printers live in their own file)."""
+    slug: StringProperty()
+    is_new: BoolProperty()
+    label: StringProperty(name="Name", default="My Printer")
+    vendor: StringProperty(name="Maker", default="My Printers")
+    bed_x: FloatProperty(name="X", default=220.0, min=10.0, max=2000.0)
+    bed_y: FloatProperty(name="Y", default=220.0, min=10.0, max=2000.0)
+    height: FloatProperty(name="Z", default=250.0, min=10.0, max=2000.0)
+    nozzle: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=2.0, precision=2)
+    firmware: EnumProperty(name="Firmware", items=[(k, v, "") for k, v in printers.FIRMWARES])
+    model_id: StringProperty(name="Bambu Model ID",
+                             description="printer_model_id for .gcode.3mf (Bambu only, e.g. C12)")
+    use_exclude: BoolProperty(name="No-Print Corner",
+                              description="A rectangle on the bed that must stay free (purge / cutter)")
+    ex_x0: FloatProperty(name="X from", default=0.0)
+    ex_y0: FloatProperty(name="Y from", default=0.0)
+    ex_x1: FloatProperty(name="X to", default=18.0)
+    ex_y1: FloatProperty(name="Y to", default=28.0)
+    start_text: PointerProperty(name="Start G-code", type=bpy.types.Text)
+    end_text: PointerProperty(name="End G-code", type=bpy.types.Text)
+    start_source: StringProperty(default="")
+    temp_nozzle: FloatProperty(default=0.0)
+    temp_bed: FloatProperty(default=0.0)
+    pause_gcode: StringProperty(name="Pause Command", default="",
+                                description="Empty = the firmware's default (M400 U1, M601, PAUSE...)")
+
+
+CLASSES = (GCG_Effect, GCG_Settings, GCG_PrinterEdit)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.gcg = PointerProperty(type=GCG_Settings)
+    bpy.types.WindowManager.gcg_printer = PointerProperty(type=GCG_PrinterEdit)
+
+
+def unregister():
+    del bpy.types.WindowManager.gcg_printer
+    del bpy.types.Scene.gcg
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)

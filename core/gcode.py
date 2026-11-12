@@ -1,0 +1,587 @@
+"""From a Toolpath to G-code, three ways.
+
+1. write_geometry  -- the Grasshopper geometry file (';GH_CONFIG' header and
+   ';GH FLOW= SPEED= PAUSE= TRAVEL=' per point), byte-compatible with what
+   GCode_Generator.py writes, so the CustomGcode merger (CLI or web page)
+   accepts it unchanged.
+2. merge_reference -- that file merged into a sliced reference (BambuStudio
+   .gcode.3mf or a Marlin .gcode) by the vendored merger itself: the
+   reference's own start/end, calibration, Bambu container. The most faithful
+   route for Bambu printers.
+3. emit_standalone -- complete G-code with no reference: start/end from
+   printers.py, extrusion from the line cross-section, retraction, pauses,
+   fan and temperature changes, layer markers.
+
+No bpy in here.
+"""
+
+import io
+import math
+import os
+import shutil
+import tempfile
+import contextlib
+from datetime import datetime
+
+import numpy as np
+
+from . import printers
+from .toolpath import F
+
+SPEED_MIN_MMS = 3.0
+SPEED_MAX_MMS = 300.0
+EPS_DUP = 0.0005
+VERSION = "0.1.0"
+
+
+def line_area(w, h):
+    """Cross-section of a printed line (mm^2): a rectangle with round sides;
+    a round strand when it is as tall as it is wide."""
+    w = np.asarray(w, float)
+    h = np.asarray(h, float)
+    rect = (w - h) * h + math.pi * (h * 0.5) ** 2
+    round_ = math.pi * (np.minimum(w, h) * 0.5) ** 2
+    return np.where(w > h, rect, round_)
+
+
+def filament_area(d):
+    return math.pi * (d * 0.5) ** 2
+
+
+# --------------------------------------------------------------------------
+# Per-segment numbers shared by the exporters, the stats and the preview
+# --------------------------------------------------------------------------
+
+def segments(tp, s):
+    """Length, E, feedrate (mm/s), volumetric rate and time of every segment
+    (the one ARRIVING at each point; index 0 is the approach, no E)."""
+    n = len(tp.pos)
+    L = tp.seg_lengths()
+    pr = tp.printing()
+    # FLOW/SPEED averaged over the two endpoints of a printing segment, as the
+    # merger does; a segment starting at a travel landing uses its end value.
+    flow = tp.flow.copy()
+    spd = tp.speed.copy()
+    if n > 1:
+        f_avg = (tp.flow[:-1] + tp.flow[1:]) * 0.5
+        s_avg = (tp.speed[:-1] + tp.speed[1:]) * 0.5
+        both = pr[1:] & ~tp.travel[:-1]
+        flow[1:] = np.where(both, f_avg, tp.flow[1:])
+        spd[1:] = np.where(both, s_avg, tp.speed[1:])
+    area = line_area(tp.width, tp.height)
+    fa = filament_area(s["filament_diameter"])
+    e_per_mm = area * flow * s.get("global_flow", 1.0) / fa
+    E = np.where(pr & (L > 0.001), L * e_per_mm, 0.0)
+    v = np.clip(spd * s.get("speed_factor", 1.0), SPEED_MIN_MMS, s.get("max_speed", SPEED_MAX_MMS))
+    v = np.where(pr, v, np.maximum(spd, 1.0))
+    t_plain = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
+    # Overhang slowdown: the more of the line hangs in the air, the slower,
+    # down to overhang_speed for a line with nothing below it.
+    ov_slowed = np.zeros(n, bool)
+    if s.get("overhang_slowdown", True) and n and getattr(tp, "overhang", None) is not None:
+        ov = tp.overhang.copy()
+        if n > 1:
+            ov[1:] = np.maximum(tp.overhang[1:], np.where(pr[1:] & ~tp.travel[:-1], tp.overhang[:-1], 0.0))
+        thr = float(s.get("overhang_threshold", 0.25))
+        k = np.clip((ov - thr) / max(1.0 - thr, 1e-6), 0.0, 1.0)
+        target = v * (1.0 - k) + float(s.get("overhang_speed", 15.0)) * k
+        ov_slowed = pr & (k > 0) & (target < v)
+        v = np.where(ov_slowed, np.maximum(target, SPEED_MIN_MMS), v)
+    t_ov = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
+    # Volumetric limit: never ask more melt per second than the hot end gives.
+    vol = area * flow * s.get("global_flow", 1.0) * v
+    lim = s.get("max_volumetric", 0.0)
+    limited = np.zeros(n, bool)
+    if lim and lim > 0:
+        over = pr & (vol > lim)
+        if over.any():
+            v = np.where(over, np.maximum(lim / np.maximum(area * flow * s.get("global_flow", 1.0), 1e-9), SPEED_MIN_MMS), v)
+            limited = over
+            vol = area * flow * s.get("global_flow", 1.0) * v
+    # Min layer time: slow a whole layer that would print faster than it cools.
+    t = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
+    t_vol = t.copy()
+    mlt = s.get("min_layer_time", 0.0)
+    slowed = 0
+    if mlt and mlt > 0 and n:
+        lay = tp.layer.astype(np.int64)
+        nl = int(lay.max()) + 1
+        lt = np.bincount(lay, weights=np.where(pr, t, 0.0), minlength=nl)
+        fac = np.ones(nl)
+        need = (lt > 0) & (lt < mlt)
+        fac[need] = lt[need] / mlt
+        f_pt = fac[lay]
+        newv = np.where(pr, np.maximum(v * f_pt, s.get("min_speed", 10.0)), v)
+        slowed = int(need.sum())
+        v = newv
+        t = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
+        vol = np.where(pr, area * flow * s.get("global_flow", 1.0) * v, 0.0)
+    dwell = np.where(tp.pause > 0, tp.pause / 1000.0, 0.0)
+    # what each slowdown cost, in seconds (printing segments only)
+    extra = {
+        "overhang": float((t_ov - t_plain)[pr].sum()),
+        "volumetric": float((t_vol - t_ov)[pr].sum()),
+        "cooling": float((t - t_vol)[pr].sum()),
+    }
+    return {"L": L, "E": E, "v": v, "vol": np.where(pr, vol, 0.0), "t": t,
+            "dwell": dwell, "printing": pr, "limited": limited,
+            "slowed_layers": slowed, "e_per_mm": e_per_mm,
+            "overhang_slowed": ov_slowed, "extra": extra}
+
+
+# Groups for the time breakdown: label, feature codes
+TIME_GROUPS = [
+    ("Outer wall", ("OUTER", "SPIRAL")),
+    ("Inner walls", ("INNER",)),
+    ("Top/bottom", ("SOLID", "BOTTOM")),
+    ("Infill", ("INFILL",)),
+    ("Wireframe", ("RING", "STRUT")),
+    ("Custom path", ("CUSTOM",)),
+    ("Skirt/brim", ("SKIRT", "BRIM")),
+]
+
+
+def travel_runs(tp, L):
+    """(start, end, length) of every run of consecutive travel segments."""
+    n = len(tp.pos)
+    tr = tp.travel.copy()
+    if n:
+        tr[0] = False
+    if not tr.any():
+        return []
+    d = np.diff(np.concatenate([[0], tr.astype(np.int8), [0]]))
+    starts = np.nonzero(d == 1)[0]
+    ends = np.nonzero(d == -1)[0] - 1
+    cs = np.concatenate([[0.0], np.cumsum(L)])
+    return [(int(a), int(b), float(cs[b + 1] - cs[a])) for a, b in zip(starts, ends)]
+
+
+def estimate(tp, s, seg=None):
+    seg = seg or segments(tp, s)
+    fa = filament_area(s["filament_diameter"])
+    e_total = float(seg["E"].sum())
+    pr = seg["printing"]
+    t_print = float(seg["t"][pr].sum())
+    t_travel = float(seg["t"][~pr].sum())
+    t_dwell = float(seg["dwell"].sum())
+    lay = tp.layer.astype(np.int64) if len(tp.pos) else np.zeros(0, np.int64)
+    nl = int(lay.max()) + 1 if len(lay) else 0
+    layer_time = np.bincount(lay, weights=seg["t"] + seg["dwell"], minlength=nl) if nl else np.zeros(0)
+    # retractions: every travel run long enough (as the exporters do it)
+    runs = travel_runs(tp, seg["L"])
+    n_retract = 0
+    if s.get("retract_travel", True) and s.get("retract_length", 0) > 0:
+        n_retract = sum(1 for a, b, ln in runs if ln >= s.get("retract_min_dist", 1.5))
+    rl = float(s.get("retract_length", 0.0))
+    t_retract = n_retract * (rl / max(s.get("retract_speed", 35.0), 1e-6)
+                             + rl / max(s.get("deretract_speed", 30.0), 1e-6))
+    # travel split: z-hops (vertical moves) and the moves across
+    dz = np.zeros(len(tp.pos))
+    if len(tp.pos) > 1:
+        dz[1:] = np.abs(np.diff(tp.pos[:, 2]))
+    hop = (~pr) & (seg["L"] > 0) & (dz > seg["L"] * 0.95)
+    t_hop = float(seg["t"][hop].sum())
+    by_feature = []
+    feats = tp.feature
+    for label, codes in TIME_GROUPS:
+        m = pr & np.isin(feats, [F[c] for c in codes])
+        tt = float(seg["t"][m].sum())
+        if tt > 0:
+            by_feature.append((label, tt, codes[0]))
+    rest = t_print - sum(t for _, t, _ in by_feature)
+    if rest > 0.5:
+        by_feature.append(("Other", rest, "CUSTOM"))
+    total = t_print + t_travel + t_dwell + t_retract
+    return {
+        "time_s": total,
+        "print_s": t_print, "travel_s": t_travel - t_hop, "hop_s": t_hop, "dwell_s": t_dwell,
+        "retract_s": t_retract, "retractions": n_retract, "travels": len(runs),
+        "by_feature": by_feature, "extra": seg.get("extra", {}),
+        "overhang_moves": int(seg.get("overhang_slowed", np.zeros(0, bool)).sum()),
+        "filament_mm": e_total,
+        "filament_g": e_total * fa * s.get("filament_density", 1.24) / 1000.0,
+        "volume_mm3": e_total * fa,
+        "peak_vol": float(seg["vol"].max()) if len(seg["vol"]) else 0.0,
+        "limited": int(seg["limited"].sum()),
+        "slowed_layers": seg["slowed_layers"],
+        "layer_time": layer_time,
+    }
+
+
+def format_duration(seconds):
+    seconds = max(float(seconds), 0.0)
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {sec:02d}s"
+    return f"{sec}s"
+
+
+# --------------------------------------------------------------------------
+# Validation
+# --------------------------------------------------------------------------
+
+def check_volume(tp, bed_x, bed_y, height, exclude=None, tol=0.001):
+    """Problems as text lines; empty when the path fits the machine."""
+    out = []
+    if len(tp.pos) == 0:
+        return ["the toolpath is empty"]
+    lo = tp.pos.min(axis=0)
+    hi = tp.pos.max(axis=0)
+    if lo[0] < -tol or hi[0] > bed_x + tol:
+        out.append(f"X {lo[0]:.1f}..{hi[0]:.1f} mm leaves the bed 0..{bed_x:.0f}")
+    if lo[1] < -tol or hi[1] > bed_y + tol:
+        out.append(f"Y {lo[1]:.1f}..{hi[1]:.1f} mm leaves the bed 0..{bed_y:.0f}")
+    if lo[2] < -tol:
+        out.append(f"Z goes down to {lo[2]:.2f} mm, below the bed")
+    if hi[2] > height + tol:
+        out.append(f"Z reaches {hi[2]:.1f} mm, above the machine's {height:.0f} mm")
+    if exclude:
+        xs = [p[0] for p in exclude]
+        ys = [p[1] for p in exclude]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        pr = tp.printing()
+        inside = pr & (tp.pos[:, 0] > x0) & (tp.pos[:, 0] < x1) & \
+            (tp.pos[:, 1] > y0) & (tp.pos[:, 1] < y1) & (tp.pos[:, 2] < 5.0)
+        if inside.any():
+            out.append(f"{int(inside.sum())} printed point(s) inside the excluded corner "
+                       f"X{x0:.0f}-{x1:.0f} Y{y0:.0f}-{y1:.0f} (purge / cutter area)")
+    return out
+
+
+# --------------------------------------------------------------------------
+# 1. Grasshopper geometry file (for the merger)
+# --------------------------------------------------------------------------
+
+def _rule_b(tp):
+    """Per-segment travel -> per-point flags under rule (b), inserting a
+    duplicate (nudged by EPS_DUP) where a travel run starts after a printed
+    point. Returns index list into tp and per-entry (flag, nudge)."""
+    out = []
+    n = len(tp.pos)
+    for i in range(n):
+        if tp.travel[i] and i > 0 and not tp.travel[i - 1]:
+            # the run leaves from point i-1, which was reached by printing
+            out.append((i - 1, 1, True))
+        out.append((i, 1 if tp.travel[i] else 0, False))
+    # a point reached by printing but followed by a travel keeps flag 0 and
+    # its duplicate carries the 1; a point reached by travel and followed by
+    # printing carries 1 and the next segment still prints (needs both).
+    return out
+
+
+def write_geometry(tp, s):
+    """The ';GH' geometry text. Speeds become multipliers of the base speed;
+    width/height become part of FLOW, relative to the nominal line."""
+    base_speed = float(s.get("speed_base", 60.0))
+    nominal = float(line_area(s["line_width"], s["layer_height"]))
+    area = line_area(tp.width, tp.height)
+    flow_tag = tp.flow * np.where(tp.travel, 1.0, area / max(nominal, 1e-9))
+    spd_tag = tp.speed / max(base_speed, 1e-6)
+    lines = ["; Generated from Blender (GCODE_GEN %s) - FLOW + SPEED" % VERSION,
+             ";GH_CONFIG SPEED_MMS={:.4f} FLOW={:.4f} BED_LEVELING={}".format(
+                 base_speed, float(s.get("global_flow", 1.0)), 1 if s.get("bed_leveling", True) else 0)]
+    org = s.get("origin")
+    if org is not None:
+        if org.get("confirm", True):
+            lines.append(";GH_ORIGIN X{:.3f} Y{:.3f} Z{:.3f} CONFIRM=1".format(*org["xyz"]))
+        else:
+            lines.append(";GH_ORIGIN X{:.3f} Y{:.3f} Z{:.3f} PAUSE={:.0f}".format(
+                *org["xyz"], float(org.get("pause_ms", 0))))
+    lines.append("; Points: {}".format(len(tp.pos)))
+    lines.append(";GH_SETTINGS TRAVEL_RETRACTION={}".format(1 if s.get("retract_travel", True) else 0))
+    if s.get("retract_override", False):
+        lines.append(";GH_SETTINGS TRAVEL_RETRACT_LENGTH={:.4f} TRAVEL_RETRACT_SPEED={:.4f} "
+                     "TRAVEL_DERETRACT_SPEED={:.4f} TRAVEL_MIN_DIST={:.4f}".format(
+                         s["retract_length"], s["retract_speed"], s["deretract_speed"],
+                         s["retract_min_dist"]))
+    if s.get("pause_retract", False):
+        lines.append(";GH_SETTINGS PAUSE_RETRACT_LENGTH={:.4f} PAUSE_RETRACT_SPEED={:.4f} "
+                     "PAUSE_MIN_MS={:.4f}".format(s["pause_retract_length"],
+                                                  s["retract_speed"], s["pause_retract_min_ms"]))
+    lines.append("; Tags per line: ;GH FLOW=<mult> SPEED=<mult> PAUSE=<ms> TRAVEL=<0|1>")
+    lines.append("; TRAVEL: a segment is dry only when BOTH its endpoints are flagged")
+    lines.append("")
+    pos = tp.pos
+    for (i, flag, dup) in _rule_b(tp):
+        x, y, z = pos[i]
+        if dup:
+            z = z + EPS_DUP
+            lines.append("G1 X{:.3f} Y{:.3f} Z{:.4f} ;GH FLOW={:.4f} SPEED={:.4f} PAUSE=0 TRAVEL=1".format(
+                x, y, z, 1.0, spd_tag[i]))
+            continue
+        lines.append("G1 X{:.3f} Y{:.3f} Z{:.3f} ;GH FLOW={:.4f} SPEED={:.4f} PAUSE={:.0f} TRAVEL={}".format(
+            x, y, z, flow_tag[i], spd_tag[i], tp.pause[i], flag))
+    lines.append("")
+    lines.append("; End of geometry")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# 2. Merge into a reference (vendored merger)
+# --------------------------------------------------------------------------
+
+def merge_reference(tp, s, reference, out_path, overrides=None):
+    """Run the CustomGcode merger on this toolpath and a reference file.
+
+    Returns (output_path, report_dict, log_text). Raises on a fatal problem
+    (out of volume, unreadable reference) with the merger's own message.
+    """
+    merger = printers.load_merger()
+    work = tempfile.mkdtemp(prefix="gcode_gen_")
+    log = io.StringIO()
+    try:
+        name = os.path.splitext(os.path.basename(out_path))[0]
+        if name.endswith(".gcode"):
+            name = name[:-6]
+        name = name or "toolpath"
+        geo = os.path.join(work, name + ".gcode")
+        with open(geo, "w", newline="\n") as f:
+            f.write(write_geometry(tp, s))
+        ref_name = os.path.basename(reference)
+        if ref_name == name + ".gcode" or ref_name == name + ".gcode.3mf":
+            ref_name = "reference_" + ref_name
+        shutil.copy2(reference, os.path.join(work, ref_name))
+        config = {"custom_file": name + ".gcode", "reference_file": ref_name}
+        config.update(overrides or {})
+        with contextlib.redirect_stdout(log):
+            m = merger.GCodeMerger(work, None, config=config)
+            m.run()
+        produced = str(m.output_path)
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+        shutil.move(produced, out_path)
+        rep = getattr(m, "report_path", None)
+        if rep and os.path.exists(str(rep)):
+            shutil.move(str(rep), os.path.splitext(out_path)[0].replace(".gcode", "") + "_merge_report.txt")
+        return out_path, m.report, log.getvalue()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 3. Standalone G-code
+# --------------------------------------------------------------------------
+
+def emit_standalone(tp, s, slug):
+    """Complete G-code for printer 'slug'. Returns (text, info)."""
+    p = printers.get(slug)
+    fw = p["firmware"]
+    bambu = fw == "bambu"
+    seg = segments(tp, s)
+    est = estimate(tp, s, seg)
+    n = len(tp.pos)
+    out = []
+    w = out.append
+    max_z = float(tp.pos[:, 2].max()) if n else 0.0
+    nl = int(tp.layer.max()) + 1 if n else 0
+    if bambu:
+        w("; HEADER_BLOCK_START")
+        w(f"; GCODE_GEN {VERSION} (Blender)")
+        w(f"; model printing time: {format_duration(est['time_s'])}; total estimated time: {format_duration(est['time_s'])}")
+        w(f"; total layer number: {nl}")
+        w(f"; total filament length [mm] : {est['filament_mm']:.2f}")
+        w(f"; total filament volume [cm^3] : {est['volume_mm3'] / 1000.0:.2f}")
+        w(f"; total filament weight [g] : {est['filament_g']:.2f}")
+        w(f"; filament_density: {s.get('filament_density', 1.24)}")
+        w(f"; filament_diameter: {s['filament_diameter']}")
+        w(f"; max_z_height: {max_z:.2f}")
+        w("; HEADER_BLOCK_END")
+        w("")
+        w("; CONFIG_BLOCK_START")
+        bx, by = p["bed"]
+        w(f"; printer_model = {p['label']}")
+        w(f"; printable_area = 0x0,{bx}x0,{bx}x{by},0x{by}")
+        w(f"; printable_height = {s.get('printable_height', p['height'])}")
+        w(f"; nozzle_diameter = {s.get('nozzle_diameter', 0.4)}")
+        w(f"; layer_height = {s['layer_height']}")
+        w(f"; filament_type = {s.get('filament_type', 'PLA')}")
+        w(f"; filament_diameter = {s['filament_diameter']}")
+        w(f"; filament_density = {s.get('filament_density', 1.24)}")
+        w(f"; nozzle_temperature = {s['nozzle_temp']}")
+        w(f"; bed_temperature = {s['bed_temp']}")
+        w(f"; retraction_length = {s['retract_length']}")
+        w(f"; retraction_speed = {s['retract_speed']}")
+        w(f"; machine_pause_gcode = {printers.pause_gcode(slug) or 'M400 U1'}")
+        w("; CONFIG_BLOCK_END")
+        w("")
+        w("; EXECUTABLE_BLOCK_START")
+    else:
+        w(f";FLAVOR:{'Marlin' if fw != 'klipper' else 'Klipper'}")
+        w(f";TIME:{int(round(est['time_s']))}")
+        w(f";Filament used: {est['filament_mm'] / 1000.0:.4f}m")
+        w(f";Layer height: {s['layer_height']}")
+        lo = tp.pos.min(axis=0) if n else np.zeros(3)
+        hi = tp.pos.max(axis=0) if n else np.zeros(3)
+        for k, a in zip("XYZ", range(3)):
+            w(f";MIN{k}:{lo[a]:.3f}")
+            w(f";MAX{k}:{hi[a]:.3f}")
+        w(f";Generated with GCODE_GEN {VERSION} (Blender) {datetime.now():%Y-%m-%d %H:%M}")
+        w(f";TARGET_MACHINE.NAME:{p['label']}")
+        w(f";LAYER_COUNT:{nl}")
+    use_m73 = fw in ("bambu", "marlin", "prusa_buddy", "prusa_einsy")
+    if use_m73:
+        w(f"M73 P0 R{int(est['time_s'] // 60)}")
+    start = s.get("start_gcode_override")
+    w(start if start else "\n".join(printers.start_gcode(slug, s)))
+    w("M83 ; relative extrusion for the toolpath")
+    w("G92 E0")
+    # ---- origin ("0-Point") ----
+    org = s.get("origin")
+    pause_cmd = s.get("pause_gcode") or printers.pause_gcode(slug)
+    parks = bool(printers.firmware(fw).get("parks_on_pause"))
+    warnings = []
+    if org is not None:
+        x, y, z = org["xyz"]
+        w("; [ORIGIN] 0-Point - place the object to print on, then confirm")
+        w(f"G0 Z{max(z, 10.0):.3f} F1200")
+        w(f"G0 X{x:.3f} Y{y:.3f} F{s['travel_speed'] * 60:.0f}")
+        w(f"G0 Z{z:.3f} F1200")
+        w("M400")
+        if org.get("confirm", True):
+            if not pause_cmd:
+                raise ValueError("The 0-Point waits for confirmation, but no pause command "
+                                 f"is known for {p['label']}. Set one in Export > Pause Command.")
+            w(f"{pause_cmd} ; [ORIGIN] wait for confirmation")
+        elif org.get("pause_ms", 0) > 0:
+            w(f"G4 P{int(org['pause_ms'])} ; [ORIGIN] timed pause")
+    # ---- the path ----
+    retract_on = s.get("retract_travel", True)
+    rl, rs, ds = s["retract_length"], s["retract_speed"], s["deretract_speed"]
+    min_d = s["retract_min_dist"]
+    # travel runs: contiguous travel segments
+    travel = tp.travel.copy()
+    L = seg["L"]
+    run_len = np.zeros(n)
+    i = 0
+    runs = []
+    while i < n:
+        if travel[i] and i > 0:
+            j = i
+            while j + 1 < n and travel[j + 1]:
+                j += 1
+            runs.append((i, j, float(L[i:j + 1].sum())))
+            i = j + 1
+        else:
+            i += 1
+    run_start = {a: (b, ln) for a, b, ln in runs}
+    run_end = {b for a, b, ln in runs}
+    retracting = set(a for a, b, ln in runs if retract_on and ln >= min_d and rl > 0)
+    retract_end = set(b for a, b, ln in runs if a in retracting)
+    fan_layer = int(s.get("fan_first_layer", 1))
+    fan_val = int(round(max(min(s.get("fan_speed", 1.0), 1.0), 0.0) * 255))
+    temp_first, temp = int(round(s["nozzle_temp_first"])), int(round(s["nozzle_temp"]))
+    bed_first, bed = int(round(s["bed_temp_first"])), int(round(s["bed_temp"]))
+    cur_layer = -1
+    elapsed = 0.0
+    total_t = max(est["time_s"], 1e-6)
+    pos = tp.pos
+    E = seg["E"]
+    V = seg["v"]
+    feats = tp.feature
+    last_feat = None
+    first_move = True
+    pause_retract = s.get("pause_retract", False)
+    prl = s.get("pause_retract_length", 0.4)
+    p_min_ms = s.get("pause_retract_min_ms", 500.0)
+    if n:
+        # safe approach: lift, cross, descend (no extrusion)
+        x0, y0, z0 = pos[0]
+        w(f"G0 Z{max(z0 + 5.0, 10.0) if org is None else z0 + 2.0:.3f} F1200 ; [SAFETY] lift before the first travel")
+        w(f"G0 X{x0:.3f} Y{y0:.3f} F{s['travel_speed'] * 60:.0f}")
+        w(f"G1 Z{z0:.3f} F1200")
+        if s.get("purge", True) and not start and not p.get("start_gcode"):
+            # the built-in start sequence ends 0.5 mm retracted after the purge
+            w(f"G1 E0.5 F{ds * 60:.0f} ; prime back the purge retraction")
+    for i in range(n):
+        L_i = tp.layer[i]
+        if L_i != cur_layer:
+            cur_layer = int(L_i)
+            z = pos[i, 2]
+            if bambu:
+                w("; CHANGE_LAYER")
+                w(f"; Z_HEIGHT: {z:.3f}")
+                w(f"; LAYER_HEIGHT: {tp.height[i]:.3f}")
+                w(f"M73 L{cur_layer + 1}")
+                w("M991 S0 P{} ;notify layer change".format(cur_layer))
+            else:
+                w(";LAYER_CHANGE")
+                w(f";Z:{z:.3f}")
+                w(f";LAYER:{cur_layer}")
+            if use_m73 and cur_layer > 0:
+                w(f"M73 P{min(int(100 * elapsed / total_t), 99)} R{int(max(total_t - elapsed, 0) // 60)}")
+            if cur_layer == 1:
+                if temp != temp_first:
+                    w(f"M104 S{temp}")
+                if bed != bed_first:
+                    w(f"M140 S{bed}")
+            if cur_layer == fan_layer:
+                w(f"M106 S{fan_val}")
+                if bambu and s.get("aux_fan", False):
+                    w("M106 P2 S{}".format(fan_val))
+        if i == 0:
+            continue
+        x, y, z = pos[i]
+        if travel[i]:
+            if i in run_start and i in retracting:
+                w(f"G1 E-{rl:.5f} F{rs * 60:.0f}")
+            w(f"G0 X{x:.3f} Y{y:.3f} Z{z:.3f} F{V[i] * 60:.0f}")
+            if i in retract_end:
+                w(f"G1 E{rl:.5f} F{ds * 60:.0f}")
+        else:
+            f = feats[i]
+            if f != last_feat:
+                last_feat = f
+                w(f";TYPE:{_TYPE.get(int(f), 'Custom')}")
+            if E[i] > 0:
+                w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} E{E[i]:.5f} F{V[i] * 60:.0f}")
+            elif L[i] > 0:
+                w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} F{V[i] * 60:.0f}")
+        elapsed += seg["t"][i]
+        pz = tp.pause[i]
+        if pz == -1:
+            if not pause_cmd:
+                warnings.append(f"confirmation pause at point {i} dropped: no pause command known")
+            else:
+                w("M400 ; [PAUSE]")
+                if pause_retract:
+                    w(f"G1 E-{prl:.4f} F{rs * 60:.0f}")
+                w(f"{pause_cmd} ; [PAUSE] wait for confirmation")
+                if pause_retract:
+                    w(f"G1 E{prl:.4f} F{ds * 60:.0f}")
+                if parks:
+                    w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} F{V[i] * 60:.0f} ; back to the pause point")
+        elif pz >= 1:
+            ms = int(round(pz))
+            w("M400 ; [PAUSE]")
+            wrap = pause_retract and ms >= p_min_ms
+            if wrap:
+                w(f"G1 E-{prl:.4f} F{rs * 60:.0f}")
+            w(f"G4 P{ms} ; [PAUSE] dwell")
+            if wrap:
+                w(f"G1 E{prl:.4f} F{ds * 60:.0f}")
+            elapsed += ms / 1000.0
+    if use_m73:
+        w("M73 P100 R0")
+    end = s.get("end_gcode_override")
+    w(end if end else "\n".join(printers.end_gcode(slug, s, max_z)))
+    if bambu:
+        w("; EXECUTABLE_BLOCK_END")
+    text = "\n".join(out) + "\n"
+    info = dict(est)
+    st = printers.gcode_status(slug)
+    if start:
+        st = {"verified": True, "start": "override", "text": "Start/end G-code: your text block."}
+    info["gcode_status"] = st
+    info["warnings"] = warnings
+    info["layers"] = nl
+    info["max_z"] = max_z
+    return text, info
+
+
+_TYPE = {F["OUTER"]: "WALL-OUTER", F["INNER"]: "WALL-INNER", F["INFILL"]: "FILL",
+         F["SOLID"]: "SKIN", F["SPIRAL"]: "WALL-OUTER", F["STRUT"]: "SUPPORT",
+         F["RING"]: "WALL-OUTER", F["CUSTOM"]: "WALL-OUTER", F["BOTTOM"]: "SKIN",
+         F["SKIRT"]: "SKIRT", F["BRIM"]: "SKIRT"}

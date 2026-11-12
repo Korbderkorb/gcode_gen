@@ -1,0 +1,931 @@
+"""The sidebar, tab "GCODE GEN". One numbered, coloured panel per step:
+
+1 Printer  2 Analyze  3 Settings  4 Slice  5 Modify  6 Preview  7 Export
+
+Pictures are kept for what a picture says better than text: the print
+volume with the model in it, and a sketch of the chosen slicing mode whose
+numbered markers stand in front of the matching settings. Everything else is
+short text with icons, red where something needs attention.
+"""
+
+import bpy
+import numpy as np
+
+from ..core import gcode, printers
+from ..core.effects import profile_curve
+from ..core.toolpath import F, FEATURES
+from . import bridge, graphs, state
+from .operators import PRESETS
+
+
+_MASKS = {}
+
+
+class Tab:
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GCODE GEN"
+
+
+class Step(Tab):
+    digit = '1'
+    colour = 'PRINTER'
+
+    def draw_header(self, context):
+        key = f"badge {self.digit} {self.colour}"
+        self.layout.label(text="", icon_value=graphs.icon(
+            key, lambda: graphs.badge(self.digit, graphs.COLOURS[self.colour])))
+
+
+def _split(layout):
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+
+
+def tiles(layout, context, pictures):
+    """A row of square pictures across the sidebar, captions underneath."""
+    ui = context.preferences.system.ui_scale or 1.0
+    room = context.region.width - 44 * ui
+    count = max(len(pictures), 1)
+    scale = max(room / count / (20 * ui) - 0.35, 1.5)
+    row = layout.row(align=True)
+    for pic, _ in pictures:
+        row.template_icon(icon_value=pic, scale=scale)
+    if any(cap for _, cap in pictures):
+        row = layout.row(align=True)
+        row.scale_y = 0.7
+        for _, cap in pictures:
+            c = row.row()
+            c.alignment = 'CENTER'
+            c.label(text=cap)
+
+
+def picture(layout, context, pic, fraction=1.0):
+    """One square picture, as wide as the sidebar (times fraction)."""
+    ui = context.preferences.system.ui_scale or 1.0
+    room = (context.region.width - 44 * ui) * fraction
+    row = layout.row()
+    row.alignment = 'CENTER'
+    row.template_icon(icon_value=pic, scale=max(room / (20 * ui) - 0.35, 3.0))
+
+
+def num(n):
+    """Icon: the numbered marker n (as drawn in the mode sketch)."""
+    return graphs.icon(f"num {n}", lambda: graphs.badge(str(n), graphs.MARK))
+
+
+def swatch(code):
+    col = dict((c, rgb) for c, _, rgb in FEATURES).get(code, (0.7, 0.7, 0.7))
+
+    def make():
+        img = np.zeros((32, 32, 4), np.float32)
+        img[4:28, 4:28, :3] = col
+        img[4:28, 4:28, 3] = 1.0
+        return img
+    return graphs.icon(f"swatch {code}", make)
+
+
+def marked(layout, n, data, prop, **kw):
+    """A setting with its marker number in front."""
+    row = layout.row(align=True)
+    row.label(text="", icon_value=num(n))
+    row.prop(data, prop, **kw)
+    return row
+
+
+def item(layout, icon, text, alert=False):
+    r = layout.row()
+    r.alert = alert
+    r.label(text=text, icon=icon)
+    return r
+
+
+def bar(layout, factor, text):
+    """A native progress bar (Blender 4+), plain text otherwise."""
+    if hasattr(layout, "progress"):
+        layout.progress(factor=float(np.clip(factor, 0.0, 1.0)), type='BAR', text=text)
+    else:
+        layout.label(text=text)
+
+
+def _big(layout, op, icon, text=None):
+    row = layout.row()
+    row.scale_y = 1.5
+    if text is None:
+        row.operator(op, icon=icon)
+    else:
+        row.operator(op, icon=icon, text=text)
+
+
+def _messages(layout):
+    for level, text in state.MESSAGES[-3:]:
+        layout.label(text=text, icon='ERROR' if level == 'ERROR' else 'INFO')
+
+
+def model_bbox(context):
+    """Bounding box of what will be printed (the path if sliced, else the
+    analysed model), in mm, or None."""
+    tp = state.FINAL
+    if tp is not None and len(tp.pos):
+        pr = tp.printing()
+        if pr.any():
+            P = tp.pos[pr]
+            return P.min(axis=0), P.max(axis=0)
+    a = state.ANALYSIS
+    if a and not a.get("empty"):
+        return np.array(a["bbox_min"]), np.array(a["bbox_max"])
+    return None
+
+
+# ------------------------------------------------------------------ 1 Printer
+class GCG_PT_printer(Step, bpy.types.Panel):
+    bl_label = "Printer"
+    bl_order = 0
+    digit, colour = '1', 'PRINTER'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        p = printers.get(g.printer_slug)
+        row = lay.row(align=True)
+        row.prop(g, "printer", text="")
+        row.operator("gcg.printer_edit", text="", icon='PREFERENCES').new = False
+        row.operator("gcg.printer_edit", text="", icon='ADD').new = True
+        if p.get("user"):
+            row.operator("gcg.printer_remove", text="",
+                         icon='LOOP_BACK' if p.get("builtin") else 'TRASH')
+        bb = model_bbox(context)
+        key = ("vol", g.bed_x, g.bed_y, g.bed_z, g.printer_slug,
+               None if bb is None else tuple(np.round(np.concatenate(bb), 1)))
+        pic = graphs.icon(str(key), lambda: graphs.volume_axo(
+            g.bed_x, g.bed_y, g.bed_z, None if bb is None else (tuple(bb[0]), tuple(bb[1])),
+            p.get("exclude")))
+        picture(lay, context, pic, 0.82)
+        if bb is not None:
+            size = bb[1] - bb[0]
+            fits = (bb[0][0] >= -0.01 and bb[0][1] >= -0.01 and bb[1][0] <= g.bed_x + 0.01
+                    and bb[1][1] <= g.bed_y + 0.01 and bb[1][2] <= g.bed_z + 0.01)
+            item(lay, 'CHECKMARK' if fits else 'ERROR',
+                 (f"Fits: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm" if fits else
+                  f"Does not fit: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm "
+                  f"(or not on the bed)"), alert=not fits)
+        col = lay.column(align=True)
+        row = col.row(align=True)
+        row.prop(g, "bed_x", text="X")
+        row.prop(g, "bed_y", text="Y")
+        row.prop(g, "bed_z", text="Z")
+        row = lay.row(align=True)
+        row.prop(g, "nozzle_diameter")
+        row.label(text=printers.firmware(p["firmware"])["label"], icon='SETTINGS')
+        st = printers.gcode_status(g.printer_slug)
+        if st["verified"]:
+            item(lay, 'CHECKMARK', "Start/end G-code: " + ("from a sliced file" if st["start"] == "sliced"
+                                                           else "your own"))
+        else:
+            r = lay.row(align=True)
+            r.label(text="Generic start G-code", icon='INFO')
+            r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
+        row = lay.row(align=True)
+        row.prop(g, "units", text="")
+        row.operator("gcg.setup_scene", text="", icon='PREFERENCES')
+        row.operator("gcg.view_bed", text="", icon='VIEW_PERSPECTIVE')
+
+
+class GCG_PT_filament(Tab, bpy.types.Panel):
+    bl_label = "Filament"
+    bl_parent_id = "GCG_PT_printer"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        _split(lay)
+        lay.prop(g, "filament")
+        col = lay.column(align=True)
+        col.prop(g, "nozzle_temp", text="Nozzle °C")
+        col.prop(g, "nozzle_temp_first", text="First Layer")
+        col = lay.column(align=True)
+        col.prop(g, "bed_temp", text="Bed °C")
+        col.prop(g, "bed_temp_first", text="First Layer")
+        col = lay.column(align=True)
+        col.prop(g, "fan_speed")
+        col.prop(g, "fan_first_layer")
+        col = lay.column(align=True)
+        col.prop(g, "filament_diameter")
+        col.prop(g, "filament_density")
+        col.prop(g, "max_volumetric")
+        lay.prop(g, "filament_colour")
+
+
+# ------------------------------------------------------------------ 2 Analyze
+class GCG_PT_analyze(Step, bpy.types.Panel):
+    bl_label = "Analyze"
+    bl_order = 1
+    digit, colour = '2', 'ANALYZE'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        row = lay.row(align=True)
+        row.prop(g, "source", text="")
+        row.operator("gcg.use_selected", text="", icon='EYEDROPPER')
+        row = lay.row(align=True)
+        row.operator("gcg.place_on_bed", icon='SNAP_FACE_CENTER')
+        row.operator("gcg.analyze", icon='VIEWZOOM')
+        a = state.ANALYSIS
+        if not a or a.get("empty"):
+            lay.label(text="Pick a model and press Analyze", icon='INFO')
+            return
+        sx, sy, sz = a["size"]
+        col = lay.column(align=True)
+        lo, hi = np.array(a["bbox_min"]), np.array(a["bbox_max"])
+        fits = sx <= g.bed_x and sy <= g.bed_y and sz <= g.bed_z
+        placed = lo[0] >= -0.01 and lo[1] >= -0.01 and hi[0] <= g.bed_x + 0.01 and hi[1] <= g.bed_y + 0.01
+        item(col, 'CUBE', f"{sx:.1f} x {sy:.1f} x {sz:.1f} mm, {a['volume'] / 1000:.1f} cm³")
+        if not fits:
+            item(col, 'ERROR', "Larger than the print volume", alert=True)
+        elif not placed or abs(lo[2]) > 0.01:
+            item(col, 'INFO', "Fits, but is not on the bed: Place on Bed")
+        else:
+            item(col, 'CHECKMARK', "Fits the print volume and stands on the bed")
+        if a["watertight"]:
+            item(col, 'CHECKMARK', f"Closed mesh ({a['tris']:,} triangles)")
+        else:
+            n_bad = a['boundary_edges'] + a['nonmanifold_edges']
+            item(col, 'ERROR', f"Mesh not closed ({n_bad:,} bad edges)", alert=True)
+        if a["inside_out"]:
+            item(col, 'ERROR', "Normals point inwards", alert=True)
+        if a.get("small_contact"):
+            item(col, 'ERROR', f"Tiny bed contact ({a['footprint']:.0f} mm²): use a brim",
+                 alert=True)
+        else:
+            item(col, 'CHECKMARK', f"Bed contact {a['footprint'] / 100:.1f} cm²")
+        # overhangs
+        box = lay.box()
+        bc = box.column(align=True)
+        share = a["overhang_share"]
+        hdr = bc.row(align=True)
+        hdr.alert = a.get("needs_support", False)
+        hdr.label(text=(f"Overhangs {share * 100:.0f}% of surface"
+                        + (", needs support" if a.get("needs_support") else "")),
+                  icon='ERROR' if a.get("needs_support") else 'MOD_SOLIDIFY')
+        total = max(a["area"], 1e-9)
+        for b in a.get("overhang_bands", []):
+            if b["area"] <= 0:
+                continue
+            bar(bc, b["area"] / total / max(share, 1e-9) if share > 0 else 0,
+                f"{b['from']:.0f}-{b['to']:.0f}°  {b['label']}  {b['area'] / 100:.1f} cm²")
+        if a.get("overhang_z"):
+            z0, z1 = a["overhang_z"]
+            bc.label(text=f"Between Z {z0:.1f} and {z1:.1f} mm, steepest {a['max_overhang']:.0f}°")
+        bc.prop(g, "show_overhang_mesh", toggle=True, icon='HIDE_OFF')
+        col = lay.column(align=True)
+        if a["multi_island_sections"]:
+            item(col, 'INFO', "No vase mode (several islands)")
+        else:
+            item(col, 'CHECKMARK', "Vase mode possible")
+        item(col, 'SORTTIME', f"~{a['est_layers']} layers")
+        item(col, 'MOD_FLUIDSIM', f"Shell {a['est_shell_g']:.0f} g, solid {a['est_solid_g']:.0f} g")
+
+
+# ------------------------------------------------------------------ 3 Settings
+def diagram_params(g):
+    return {
+        "layer_height": g.layer_height, "first_layer_height": g.first_layer_height,
+        "line_width": g.line_width if g.mode not in ("WIRE_RINGS", "WIRE_LATTICE") else g.strand_width,
+        "walls": g.walls, "bottom_layers": g.bottom_layers, "top_layers": g.top_layers,
+        "infill_density": g.infill_density, "infill_pattern": g.infill_pattern,
+        "point_spacing": g.point_spacing, "wire_height": g.wire_height,
+        "wire_segments": g.wire_segments, "neighbors": g.neighbors,
+    }
+
+
+class GCG_PT_settings(Step, bpy.types.Panel):
+    bl_label = "Slice Settings"
+    bl_order = 2
+    digit, colour = '3', 'SETTINGS'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        grid = lay.grid_flow(columns=3, even_columns=True, align=True)
+        grid.prop(g, "mode", expand=True)
+        m = g.mode
+        dp = diagram_params(g)
+        key = "mode " + m + " " + str(sorted((k, round(v, 4) if isinstance(v, float) else v)
+                                             for k, v in dp.items()))
+        picture(lay, context, graphs.icon(key, lambda: graphs.mode_diagram(m, dp)), 0.9)
+        _split(lay)
+        col = lay.column(align=True)
+        if m in ("SHELL", "SOLID", "SPIRAL"):
+            marked(col, 1, g, "layer_height")
+            marked(col, 2, g, "first_layer_height")
+            if m == "SPIRAL":
+                marked(col, 3, g, "bottom_layers")
+                marked(col, 4, g, "seam")
+                if g.seam == "OBJECT":
+                    col.prop(g, "seam_object")
+                marked(col, 5, g, "point_spacing")
+                col = lay.column(align=True)
+                col.prop(g, "auto_width")
+                sub = col.column(align=True)
+                sub.enabled = not g.auto_width
+                sub.prop(g, "line_width")
+                col.prop(g, "flat_top")
+                col.prop(g, "taper_end")
+            else:
+                r = marked(col, 3, g, "line_width")
+                r.enabled = not g.auto_width
+                col.prop(g, "auto_width")
+                marked(col, 4, g, "walls")
+                col.prop(g, "wall_order")
+                if m == "SOLID":
+                    col = lay.column(align=True)
+                    marked(col, 5, g, "infill_density")
+                    col.prop(g, "infill_pattern")
+                    col.prop(g, "infill_angle")
+                    marked(col, 6, g, "top_layers")
+                    marked(col, 7, g, "bottom_layers")
+                    marked(col, 8, g, "seam")
+                else:
+                    marked(col, 5, g, "bottom_layers")
+                    marked(col, 6, g, "seam")
+                if g.seam == "OBJECT":
+                    col.prop(g, "seam_object")
+                col = lay.column(align=True)
+                col.prop(g, "point_spacing")
+            col = lay.column(align=True)
+            col.prop(g, "corner_deg")
+            col.prop(g, "close_gaps")
+        elif m == "WIRE_RINGS":
+            marked(col, 1, g, "wire_height")
+            marked(col, 2, g, "wire_segments")
+            marked(col, 3, g, "dwell_ms")
+            marked(col, 4, g, "strand_width")
+            col.prop(g, "layer_height")
+            col.prop(g, "seam")
+        elif m == "WIRE_LATTICE":
+            marked(col, 1, g, "wire_mode")
+            marked(col, 2, g, "neighbors")
+            marked(col, 3, g, "clearance")
+            marked(col, 4, g, "dwell_ms")
+            col.prop(g, "strand_width")
+        else:
+            marked(col, 1, g, "attr_flow", text="Flow")
+            marked(col, 2, g, "attr_speed", text="Speed")
+            marked(col, 3, g, "attr_pause", text="Pause (ms)")
+            marked(col, 4, g, "attr_travel", text="Travel (0/1)")
+            col.prop(g, "curve_speed_is_factor")
+            col.prop(g, "layer_height")
+            col.prop(g, "line_width")
+        if m in ("SPIRAL", "SHELL", "SOLID", "WIRE_RINGS"):
+            row = lay.row(heading="Start Height")
+            row.prop(g, "use_z_start", text="")
+            sub = row.row()
+            sub.enabled = g.use_z_start
+            sub.prop(g, "z_start", text="")
+        lay.prop(g, "use_mesh_normals")
+
+
+class GCG_PT_adhesion(Tab, bpy.types.Panel):
+    bl_label = "Skirt & Brim"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode in ("SPIRAL", "SHELL", "SOLID")
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.row().prop(g, "adhesion", expand=True)
+        _split(lay)
+        if g.adhesion in ("SKIRT", "BOTH"):
+            col = lay.column(align=True)
+            col.prop(g, "skirt_loops")
+            col.prop(g, "skirt_distance")
+        if g.adhesion in ("BRIM", "BOTH"):
+            col = lay.column(align=True)
+            col.prop(g, "brim_lines")
+            col.prop(g, "brim_gap")
+            col.label(text=f"Brim width {g.brim_lines * g.line_width:.1f} mm", icon='INFO')
+
+
+class GCG_PT_speeds(Tab, bpy.types.Panel):
+    bl_label = "Speeds"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        _split(lay)
+        col = lay.column(align=True)
+        m = g.mode
+        if m == "SPIRAL":
+            col.prop(g, "speed_spiral")
+        if m in ("SHELL", "SOLID", "SPIRAL", "CURVE"):
+            col.prop(g, "speed_outer")
+            col.prop(g, "speed_wall")
+        if m == "SOLID":
+            col.prop(g, "speed_solid")
+            col.prop(g, "speed_infill")
+        if m in ("WIRE_RINGS", "WIRE_LATTICE"):
+            col.prop(g, "speed_ring")
+            col.prop(g, "speed_strut")
+        col.prop(g, "speed_first")
+        col.prop(g, "travel_speed")
+        col = lay.column(heading="Overhangs", align=True)
+        col.prop(g, "overhang_slowdown", text="Slow Down")
+        sub = col.column(align=True)
+        sub.enabled = g.overhang_slowdown
+        sub.prop(g, "overhang_speed")
+        sub.prop(g, "overhang_threshold")
+        col = lay.column(align=True)
+        col.prop(g, "min_layer_time")
+        col.prop(g, "min_speed")
+        col.prop(g, "max_speed")
+        col = lay.column(align=True)
+        col.prop(g, "speed_factor")
+        col.prop(g, "global_flow")
+        col.prop(g, "speed_base")
+        area = float(gcode.line_area(g.line_width, g.layer_height))
+        if g.max_volumetric > 0:
+            lay.label(text=f"Hot end limit: {g.max_volumetric / area:.0f} mm/s at "
+                           f"{g.line_width:.2f} x {g.layer_height:.2f} mm", icon='INFO')
+
+
+class GCG_PT_retraction(Tab, bpy.types.Panel):
+    bl_label = "Retraction & Travel"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        _split(lay)
+        lay.prop(g, "retract_travel")
+        col = lay.column(align=True)
+        col.enabled = g.retract_travel
+        col.prop(g, "retract_length")
+        col.prop(g, "retract_speed")
+        col.prop(g, "deretract_speed")
+        col.prop(g, "retract_min_dist")
+        col = lay.column(align=True)
+        col.prop(g, "zhop")
+        col.prop(g, "hop_min")
+        lay.prop(g, "pause_retract")
+        col = lay.column(align=True)
+        col.enabled = g.pause_retract
+        col.prop(g, "pause_retract_length")
+        col.prop(g, "pause_retract_min_ms")
+        lay.prop(g, "retract_override")
+
+
+class GCG_PT_wire(Tab, bpy.types.Panel):
+    bl_label = "Wireframe"
+    bl_parent_id = "GCG_PT_settings"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode in ("WIRE_RINGS", "WIRE_LATTICE")
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        _split(lay)
+        if g.mode == "WIRE_RINGS":
+            lay.prop(g, "reorder")
+        else:
+            col = lay.column(align=True)
+            col.prop(g, "triangulate")
+            col.prop(g, "tol")
+        col = lay.column(align=True)
+        col.prop(g, "ring_flow")
+        col.prop(g, "strut_flow")
+        lay.prop(g, "check_collisions")
+        lay.prop(g, "nozzle_profile", text="Hot End")
+
+
+# ------------------------------------------------------------------ 4 Slice
+class GCG_PT_slice(Step, bpy.types.Panel):
+    bl_label = "Slice"
+    bl_order = 3
+    digit, colour = '4', 'SLICE'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        P = state.PROGRESS
+        row = lay.row(align=True)
+        row.scale_y = 1.9
+        if P["active"]:
+            bar(row, P["frac"], f"{P['text']}   {P['frac'] * 100:.0f}%")
+            row.operator("gcg.slice_cancel", text="", icon='X')
+        else:
+            sub = row.row(align=True)
+            sub.alert = state.STALE
+            sub.operator("gcg.slice", text="Slice again" if state.STALE else "Slice",
+                         icon='PLAY', depress=not state.STALE)
+            row.prop(g, "auto_slice", text="", icon='AUTO' if g.auto_slice else 'PAUSE', toggle=True)
+        if state.STALE and not P["active"]:
+            lay.label(text="Settings changed since the last slice", icon='ERROR')
+        if state.SLICE_ERROR:
+            lay.label(text=state.SLICE_ERROR, icon='CANCEL')
+        tp = state.FINAL
+        if tp is None:
+            if bridge.toolpath_object(context.scene, create=False) is not None:
+                lay.operator("gcg.refresh", text="Load Saved Toolpath", icon='FILE_REFRESH')
+            return
+        st = tp.stats()
+        e = state.EST or {}
+        col = lay.column(align=True)
+        col.label(text=f"{st['points']:,} points, {st['layers']} layers "
+                       f"(sliced in {state.SLICE_INFO.get('time', 0):.1f} s)",
+                  icon='OUTLINER_DATA_POINTCLOUD')
+        if e:
+            col.label(text=f"Filament {e['filament_mm'] / 1000:.2f} m, {e['filament_g']:.1f} g",
+                      icon='MOD_FLUIDSIM')
+            peak = e["peak_vol"]
+            over = g.max_volumetric and peak > g.max_volumetric + 0.1
+            r = col.row()
+            r.alert = bool(over)
+            r.label(text=f"Peak flow {peak:.1f} mm³/s"
+                         + (f" ({e['limited']:,} moves slowed to the limit)" if e["limited"] else ""),
+                    icon='ERROR' if over else 'MOD_OCEAN')
+            self._time(lay, e)
+        if st["pauses"] or st["confirm_pauses"]:
+            lay.label(text=f"{st['pauses']} dwells ({st['pause_ms'] / 1000:.1f} s), "
+                           f"{st['confirm_pauses']} confirmations", icon='PAUSE')
+        status = (state.BASE.meta.get("status") if state.BASE is not None else None)
+        if status:
+            box = lay.box()
+            for line in status.splitlines()[-3:]:
+                box.label(text=line)
+        for w in state.SLICE_INFO.get("warnings", [])[:4]:
+            lay.label(text=w, icon='INFO')
+        for prob in (state.PROBLEMS or [])[:3]:
+            item(lay, 'ERROR', prob, alert=True)
+
+    def _time(self, lay, e):
+        fmt = gcode.format_duration
+        total = max(e["time_s"], 1e-9)
+        box = lay.box()
+        box.label(text=f"Print time {fmt(e['time_s'])} (plus heat-up)", icon='TIME')
+        col = box.column(align=True)
+
+        def row(icon_value, label, t, extra=""):
+            if t <= 0.05:
+                return
+            r = col.row(align=True)
+            sp = r.split(factor=0.46, align=True)
+            if icon_value:
+                sp.label(text=label, icon_value=icon_value)
+            else:
+                sp.label(text=label, icon='BLANK1')
+            bar(sp, t / total, f"{fmt(t)}  {t / total * 100:.0f}%{extra}")
+        for label, t, code in e.get("by_feature", []):
+            row(swatch(code), label, t)
+        row(swatch("TRAVEL"), "Travel", e.get("travel_s", 0.0), f"  ({e.get('travels', 0):,})")
+        row(swatch("TRAVEL"), "Z-hops", e.get("hop_s", 0.0))
+        row(swatch("TRAVEL"), "Retracts", e.get("retract_s", 0.0),
+            f"  ({e.get('retractions', 0):,})")
+        row(swatch("STRUT"), "Dwell", e.get("dwell_s", 0.0))
+        ex = e.get("extra") or {}
+        notes = []
+        if ex.get("overhang", 0) > 0.5:
+            notes.append(f"overhangs +{fmt(ex['overhang'])}")
+        if ex.get("cooling", 0) > 0.5:
+            notes.append(f"cooling +{fmt(ex['cooling'])}")
+        if ex.get("volumetric", 0) > 0.5:
+            notes.append(f"flow limit +{fmt(ex['volumetric'])}")
+        if notes:
+            for n_ in notes:
+                box.label(text="Slower: " + n_, icon='SORTTIME')
+
+
+# ------------------------------------------------------------------ 5 Modify
+class GCG_UL_effects(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active, prop):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        ic = item.bl_rna.properties["type"].enum_items[item.type].icon
+        row.prop(item, "name", text="", emboss=False, icon=ic)
+        if item.mask in ("VGROUP", "ATTRIBUTE") and item.mask_name:
+            row.label(text=item.mask_name, icon='GROUP_VERTEX' if item.mask == "VGROUP" else 'SPREADSHEET')
+
+
+class GCG_MT_add_effect(bpy.types.Menu):
+    bl_label = "Add Effect"
+    bl_idname = "GCG_MT_add_effect"
+
+    def draw(self, context):
+        for ident, label, desc, icon in PRESETS:
+            self.layout.operator("gcg.effect_add", text=label, icon=icon).preset = ident
+
+
+class GCG_PT_modify(Step, bpy.types.Panel):
+    bl_label = "Modify Path"
+    bl_order = 4
+    digit, colour = '5', 'MODIFY'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        row = lay.row()
+        row.template_list("GCG_UL_effects", "", g, "effects", g, "effect_index", rows=4)
+        col = row.column(align=True)
+        col.menu("GCG_MT_add_effect", text="", icon='ADD')
+        col.operator("gcg.effect_remove", text="", icon='REMOVE')
+        col.separator()
+        col.operator("gcg.effect_move", text="", icon='TRIA_UP').direction = "UP"
+        col.operator("gcg.effect_move", text="", icon='TRIA_DOWN').direction = "DOWN"
+        col.separator()
+        col.operator("gcg.effect_duplicate", text="", icon='DUPLICATE')
+        row = lay.row(align=True)
+        row.prop(g, "effects_live", toggle=True, icon='AUTO')
+        row.operator("gcg.refresh", text="Refresh", icon='FILE_REFRESH')
+        if not len(g.effects):
+            lay.label(text="Add an effect: fuzzy skin, ribs, flow by", icon='INFO')
+            lay.label(text="vertex group, attractor, image texture...")
+        else:
+            self._effect(context, lay, g, g.effects[min(g.effect_index, len(g.effects) - 1)])
+        _messages(lay)
+        box = lay.box()
+        box.label(text="Blender's own tools on the path", icon='MODIFIER')
+        r = box.row(align=True)
+        r.operator("gcg.select_toolpath", icon='RESTRICT_SELECT_OFF')
+        r.operator("gcg.hide_toolpath", text="", icon='HIDE_ON')
+        box.operator("gcg.copy_weights", icon='GROUP_VERTEX')
+        obj = bridge.toolpath_object(context.scene, create=False)
+        if obj is not None and bridge.has_modifiers(obj):
+            box.label(text=f"{len(obj.modifiers)} modifier(s) on the toolpath are exported",
+                      icon='CHECKMARK')
+
+    def _effect(self, context, lay, g, e):
+        box = lay.box()
+        _split(box)
+        box.prop(e, "type")
+        src = g.source
+        # -- where
+        col = box.column(align=True)
+        col.prop(e, "mask")
+        if e.mask == "VGROUP":
+            row = col.row(align=True)
+            if src is not None and src.type == 'MESH':
+                row.prop_search(e, "mask_name", src, "vertex_groups", text="Group")
+            else:
+                row.prop(e, "mask_name", text="Group")
+            op = row.operator("gcg.paint_group", text="", icon='BRUSH_DATA')
+            op.index = g.effect_index
+        elif e.mask == "ATTRIBUTE":
+            if src is not None and src.type == 'MESH':
+                col.prop_search(e, "mask_name", src.data, "attributes", text="Attribute")
+            else:
+                col.prop(e, "mask_name", text="Attribute")
+        elif e.mask == "ATTRACTOR":
+            col.prop(e, "attractor")
+            col.prop(e, "radius")
+            col.prop(e, "falloff")
+            col.prop(e, "attractor_3d")
+        elif e.mask == "HEIGHT":
+            col.prop(e, "z_from")
+            col.prop(e, "z_to")
+        elif e.mask == "LAYERS":
+            col.prop(e, "layer_from")
+            col.prop(e, "layer_to")
+        if e.mask != "ALL":
+            sub = box.column(align=True)
+            sub.prop(e, "remap_lo")
+            sub.prop(e, "remap_hi")
+            sub.prop(e, "gamma")
+            sub.prop(e, "invert")
+        box.prop(e, "strength")
+        hd = box.column(heading="Acts On")
+        hd.prop(e, "features")
+        # -- what
+        col = box.column(align=True)
+        t = e.type
+        if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE"):
+            col.prop(e, "pattern")
+        p = e.pattern
+        amount_name = {"DISPLACE": "Distance (mm)", "ZOFFSET": "Height (mm)", "FLOW": "Flow at 1",
+                       "SPEED": "Speed at 1", "WIDTH": "Width at 1", "PAUSE": "Dwell (ms)"}.get(t)
+        if amount_name:
+            col.prop(e, "amount", text=amount_name)
+        if t == "DISPLACE":
+            col.prop(e, "direction")
+        if t in ("DISPLACE", "ZOFFSET") and p != "CONSTANT":
+            col.prop(e, "bias")
+        if p in ("NOISE", "SMOOTH_NOISE"):
+            col.prop(e, "scale")
+            col.prop(e, "seed")
+            if p == "SMOOTH_NOISE":
+                col.prop(e, "octaves")
+        elif p in ("WAVE", "ZIGZAG", "SQUARE"):
+            col.prop(e, "wave_along")
+            if e.wave_along == "ANGLE":
+                col.prop(e, "count")
+            else:
+                col.prop(e, "scale", text="Wavelength (mm)")
+            col.prop(e, "phase")
+            col.prop(e, "layer_shift")
+        elif p == "IMAGE":
+            col.template_ID(e, "image", open="image.open")
+            if src is not None and src.type == 'MESH':
+                col.prop_search(e, "uv_map", src.data, "uv_layers", text="UV Map")
+        elif p == "TEXTURE":
+            col.template_ID(e, "texture", new="texture.new")
+            col.prop(e, "tex_scale")
+        if t == "PAUSE":
+            col.prop(e, "threshold")
+            col.prop(e, "min_gap")
+            col.prop(e, "confirm")
+        if t == "SMOOTH":
+            col.prop(e, "iterations")
+        # -- pictures
+        pics = []
+        if t != "SMOOTH" and p != "CONSTANT":
+            d = {"pattern": p, "scale": e.scale, "seed": e.seed, "octaves": e.octaves,
+                 "wave_along": e.wave_along, "count": e.count, "bias": e.bias,
+                 "phase": e.phase * 57.2958}
+            key = "pat " + str(sorted(d.items()))
+            pics.append((graphs.icon(key, lambda: graphs.pattern_curve(profile_curve(d))), "Pattern"))
+        if state.BASE is not None and e.mask != "ALL":
+            key = (f"mask {state.VERSION} {e.uid} {e.mask} {e.mask_name} {e.remap_lo} "
+                   f"{e.remap_hi} {e.gamma} {e.invert} {e.radius} {e.strength}")
+            hit = _MASKS.get(key)
+            if hit is None:
+                try:
+                    m = bridge.active_mask(context.scene, sample=False)
+                except Exception:
+                    m = None
+                if m is not None:
+                    sel = m[m > 0] if (m > 0).any() else m
+                    hit = (sel, float((m > 0.01).mean()))
+                    _MASKS.clear()
+                    _MASKS[key] = hit
+            if hit is not None:
+                pics.append((graphs.icon(key, lambda: graphs.mask_hist(hit[0])),
+                             f"{hit[1] * 100:.0f}% of points"))
+            elif e.mask in ("VGROUP", "ATTRIBUTE"):
+                box.label(text="Weights not sampled yet: Refresh", icon='INFO')
+        if pics:
+            tiles(box, context, pics)
+
+
+# ------------------------------------------------------------------ 6 Preview
+class GCG_PT_preview(Step, bpy.types.Panel):
+    bl_label = "Preview"
+    bl_order = 5
+    digit, colour = '6', 'PREVIEW'
+
+    def draw(self, context):
+        from .operators import GCG_OT_play
+        g = context.scene.gcg
+        lay = self.layout
+        row = lay.row(align=True)
+        row.prop(g, "show_overlay", toggle=True, icon='HIDE_OFF')
+        row.prop(g, "show_bed", toggle=True, icon='MESH_GRID')
+        row.prop(g, "show_legend", toggle=True, icon='INFO')
+        lay.row().prop(g, "display", expand=True)
+        lay.prop(g, "color_by")
+        tp = state.FINAL
+        if tp is None or not len(tp.pos):
+            lay.label(text="Slice to see the toolpath", icon='INFO')
+            return
+        nl = int(tp.layer.max()) + 1
+        hi = min(g.layer_hi, nl - 1)
+        zs = tp.pos[tp.layer == hi, 2]
+        z = float(zs.max()) if len(zs) else 0.0
+        box = lay.box()
+        head = box.row(align=True)
+        head.label(text=f"Z {z:.2f} mm", icon='ALIGN_JUSTIFY')
+        head.prop(g, "layer_only", text="Only", icon='SNAP_FACE', toggle=True)
+        head.prop(g, "dim_lower", text="Dim", icon='MOD_MASK', toggle=True)
+        # the layer scroller: jump, step, drag
+        r = box.row(align=True)
+        r.scale_y = 1.4
+        r.operator("gcg.layer_jump", text="", icon='REW').to = "FIRST"
+        r.operator("gcg.layer_step", text="", icon='TRIA_LEFT').delta = -1
+        r.prop(g, "layer_scrub", text=f"Layer {hi + 1} / {nl}", slider=True)
+        r.operator("gcg.layer_step", text="", icon='TRIA_RIGHT').delta = 1
+        r.operator("gcg.layer_jump", text="", icon='FF').to = "LAST"
+        # the move scroller: follow the nozzle through this layer
+        e = state.EST
+        r = box.row(align=True)
+        r.scale_y = 1.4
+        r.operator("gcg.play", text="", icon='PAUSE' if GCG_OT_play.running else 'PLAY')
+        r.prop(g, "layer_progress", text="Move", slider=True)
+        if e is not None and len(e["layer_time"]) > hi:
+            lt = float(e["layer_time"][hi])
+            sub = box.row()
+            sub.label(text=f"{gcode.format_duration(lt * g.layer_progress)} / "
+                           f"{gcode.format_duration(lt)}", icon='TIME')
+            sub.prop(g, "play_speed", text="x")
+        sub = box.row(align=True)
+        sub.enabled = not g.layer_only
+        sub.prop(g, "layer_lo", text="Show From Layer")
+        row = lay.row(align=True)
+        row.prop(g, "show_travel", toggle=True)
+        row.prop(g, "show_markers", toggle=True)
+        row.prop(g, "show_collisions", toggle=True)
+        row = lay.row(align=True)
+        row.prop(g, "on_top", toggle=True)
+        if g.display == "LINES":
+            row.prop(g, "line_px")
+
+
+# ------------------------------------------------------------------ 7 Export
+class GCG_PT_export(Step, bpy.types.Panel):
+    bl_label = "Export"
+    bl_order = 6
+    digit, colour = '7', 'EXPORT'
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.row().prop(g, "export_mode", expand=True)
+        _split(lay)
+        bambu = printers.is_bambu(g.printer_slug)
+        if g.export_mode == "REFERENCE":
+            row = lay.row(align=True)
+            row.prop(g, "reference_path", text="Reference")
+            row.operator("gcg.load_reference", text="", icon='FILEBROWSER')
+            if g.reference_info:
+                lay.label(text=g.reference_info, icon='CHECKMARK')
+            col = lay.column(align=True)
+            col.label(text="Start/end, calibration and the filament / AMS slot", icon='INFO')
+            col.label(text="come from the reference: slice it with the filament")
+            col.label(text="and slot you want. E is recalculated from its lines.")
+        elif g.export_mode == "STANDALONE":
+            st = printers.gcode_status(g.printer_slug)
+            box = lay.box()
+            if g.start_text is not None or st["verified"]:
+                box.label(text="Start/end G-code: " + ("your text block" if g.start_text is not None
+                                                       else st["text"]), icon='CHECKMARK')
+            else:
+                r = box.row()
+                r.alert = True
+                r.label(text="Generic start G-code", icon='ERROR')
+                box.label(text="Not verified on this printer.")
+                box.label(text="Better: 'Reference File' mode,")
+                box.label(text="or Printer > Set Up > Take from")
+                box.label(text="a Sliced File (once).")
+                if bambu:
+                    box.label(text="Bambu: no wipe or calibration.")
+            if bambu:
+                lay.prop(g, "gcode_3mf")
+                if g.gcode_3mf:
+                    lay.label(text="Filament slot: pick it when sending", icon='INFO')
+            col = lay.column(align=True)
+            col.prop(g, "purge")
+            row = lay.row(align=True)
+            row.prop(g, "start_text", text="Start")
+            row.operator("gcg.edit_gcode", text="", icon='TEXT').which = "START"
+            row = lay.row(align=True)
+            row.prop(g, "end_text", text="End")
+            row.operator("gcg.edit_gcode", text="", icon='TEXT').which = "END"
+        else:
+            lay.label(text="The ;GH file for gcode_merger(.py/_web.html)", icon='INFO')
+        lay.prop(g, "bed_leveling")
+        col = lay.column(align=True)
+        col.prop(g, "origin_object")
+        if g.origin_object is not None:
+            col.prop(g, "origin_confirm")
+            if not g.origin_confirm:
+                col.prop(g, "origin_pause_ms")
+        lay.prop(g, "pause_gcode")
+        col = lay.column(align=True)
+        col.prop(g, "output_dir")
+        col.prop(g, "file_name", text="Name")
+        for prob in (state.PROBLEMS or [])[:3]:
+            item(lay, 'ERROR', prob, alert=True)
+        if state.PROBLEMS:
+            lay.prop(g, "allow_outside")
+        ext = {"GEOMETRY": "geometry .gcode",
+               "REFERENCE": ".gcode.3mf" if g.reference_path.lower().endswith(".3mf") else "merged .gcode",
+               "STANDALONE": ".gcode.3mf" if bambu and g.gcode_3mf else ".gcode"}[g.export_mode]
+        _big(lay, "gcg.export", 'EXPORT', f"Export {ext}")
+        row = lay.row(align=True)
+        row.operator("gcg.open_folder", icon='FILE_FOLDER')
+        row.operator("gcg.show_report", icon='TEXT')
+        row.operator("gcg.export_mesh_3mf", icon='MESH_DATA')
+        if g.last_export:
+            lay.label(text=g.last_export, icon='FILE')
+
+
+CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
+           GCG_PT_settings, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction, GCG_PT_wire,
+           GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)

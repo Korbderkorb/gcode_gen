@@ -1,0 +1,957 @@
+"""Between Blender and the core.
+
+* settings(scene)       -> the plain dict the core functions take
+* source_mesh(...)      -> the model as millimetre triangles (evaluated: its
+                           modifiers count)
+* slice_scene(scene)    -> BASE, then effects, then the toolpath object
+* apply_effects(scene)  -> RESULT from BASE (fast, numpy) and write it
+* final(scene)          -> what the printer gets: RESULT, or the toolpath
+                           object as its own Blender modifiers leave it
+
+The toolpath object is a mesh of points joined by edges in print order. Its
+point attributes hold every channel (gcg_flow, gcg_speed, ...) so Geometry
+Nodes can read and change them, and so a saved file keeps the path.
+"""
+
+import math
+import time
+
+import bpy
+import numpy as np
+from mathutils.bvhtree import BVHTree
+
+from ..core import effects as fx
+from ..core import gcode, printers, slicer, wireframe
+from ..core.toolpath import F, Toolpath, from_points
+from . import state
+
+TOOLPATH_NAME = "GCG Toolpath"
+COLLECTION = "GCODE_GEN"
+
+
+# --------------------------------------------------------------------------
+# Units and settings
+# --------------------------------------------------------------------------
+
+def mm_per_unit(scene):
+    u = scene.gcg.units
+    if u == "MM":
+        return 1.0
+    if u == "CM":
+        return 10.0
+    if u == "M":
+        return 1000.0
+    us = scene.unit_settings
+    if us.system == 'NONE':
+        return 1.0
+    return us.scale_length * 1000.0
+
+
+def settings(scene):
+    g = scene.gcg
+    k = mm_per_unit(scene)
+    s = {
+        "mode": g.mode,
+        "layer_height": g.layer_height, "first_layer_height": g.first_layer_height,
+        "line_width": g.line_width, "point_spacing": g.point_spacing,
+        "walls": g.walls, "wall_order": g.wall_order,
+        "top_layers": g.top_layers, "bottom_layers": g.bottom_layers,
+        "infill_density": g.infill_density, "infill_angle": g.infill_angle,
+        "infill_overlap": g.infill_overlap, "infill_pattern": g.infill_pattern,
+        "close_gaps": g.close_gaps,
+        "adhesion": g.adhesion, "skirt_loops": g.skirt_loops, "skirt_distance": g.skirt_distance,
+        "brim_lines": g.brim_lines, "brim_gap": g.brim_gap,
+        "overhang_slowdown": g.overhang_slowdown, "overhang_speed": g.overhang_speed,
+        "overhang_threshold": g.overhang_threshold,
+        "seam": "NEAREST" if g.seam == "OBJECT" else g.seam,
+        "corner_deg": g.corner_deg, "flat_top": g.flat_top, "taper_end": g.taper_end,
+        "speed_base": g.speed_base, "speed_outer": g.speed_outer, "speed_wall": g.speed_wall,
+        "speed_spiral": g.speed_spiral, "speed_first": g.speed_first,
+        "speed_solid": g.speed_solid, "speed_infill": g.speed_infill,
+        "travel_speed": g.travel_speed, "speed_ring": g.speed_ring,
+        "speed_strut": g.speed_strut,
+        "min_layer_time": g.min_layer_time, "min_speed": g.min_speed, "max_speed": g.max_speed,
+        "global_flow": g.global_flow, "speed_factor": g.speed_factor,
+        "max_volumetric": g.max_volumetric,
+        "zhop": g.zhop, "hop_min": g.hop_min,
+        "retract_travel": g.retract_travel, "retract_length": g.retract_length,
+        "retract_speed": g.retract_speed, "deretract_speed": g.deretract_speed,
+        "retract_min_dist": g.retract_min_dist, "retract_override": g.retract_override,
+        "pause_retract": g.pause_retract, "pause_retract_length": g.pause_retract_length,
+        "pause_retract_min_ms": g.pause_retract_min_ms,
+        "wire_height": g.wire_height, "wire_segments": g.wire_segments,
+        "dwell_ms": g.dwell_ms, "strand_width": g.strand_width,
+        "ring_flow": g.ring_flow, "strut_flow": g.strut_flow, "reorder": g.reorder,
+        "wire_mode": g.wire_mode, "neighbors": g.neighbors, "triangulate": g.triangulate,
+        "tol": g.tol, "clearance": g.clearance, "check": g.check_collisions,
+        "nozzle_profile": _floats(g.nozzle_profile),
+        "filament_diameter": g.filament_diameter, "filament_density": g.filament_density,
+        "filament_type": g.filament if g.filament != "CUSTOM" else "PLA",
+        "filament_colour": "#%02X%02X%02X" % tuple(int(c * 255) for c in g.filament_colour),
+        "nozzle_temp": g.nozzle_temp, "nozzle_temp_first": g.nozzle_temp_first,
+        "bed_temp": g.bed_temp, "bed_temp_first": g.bed_temp_first,
+        "fan_speed": g.fan_speed, "fan_first_layer": g.fan_first_layer,
+        "nozzle_diameter": g.nozzle_diameter, "printable_height": g.bed_z,
+        "bed_leveling": g.bed_leveling, "purge": g.purge,
+        "pause_gcode": g.pause_gcode.strip() or None,
+        "seed": 0,
+    }
+    if g.use_z_start:
+        s["z_start"] = g.z_start
+    if g.seam == "OBJECT" and g.seam_object is not None:
+        s["seam_point"] = np.array(g.seam_object.matrix_world.translation[:2]) * k
+    if g.origin_object is not None:
+        s["origin"] = {"xyz": tuple(np.array(g.origin_object.matrix_world.translation) * k),
+                       "confirm": g.origin_confirm, "pause_ms": g.origin_pause_ms}
+    if g.start_text is not None:
+        s["start_gcode_override"] = g.start_text.as_string()
+    if g.end_text is not None:
+        s["end_gcode_override"] = g.end_text.as_string()
+    return s
+
+
+def _floats(text):
+    out = []
+    for t in str(text).replace(";", ",").split(","):
+        t = t.strip()
+        if t:
+            try:
+                out.append(float(t))
+            except ValueError:
+                pass
+    return out
+
+
+def effect_dicts(scene, only_enabled=True):
+    g = scene.gcg
+    k = mm_per_unit(scene)
+    out = []
+    for e in g.effects:
+        if only_enabled and not e.enabled:
+            continue
+        d = {
+            "type": e.type, "enabled": e.enabled, "uid": e.uid or e.name,
+            "mask": e.mask, "mask_name": e.mask_name, "invert": e.invert,
+            "strength": e.strength, "remap_lo": e.remap_lo, "remap_hi": e.remap_hi,
+            "gamma": e.gamma, "falloff": e.falloff, "attractor_3d": e.attractor_3d,
+            "radius": e.radius, "z_from": e.z_from, "z_to": e.z_to,
+            "layer_from": e.layer_from, "layer_to": e.layer_to,
+            "pattern": e.pattern, "amount": e.amount, "direction": e.direction,
+            "bias": e.bias, "scale": e.scale, "count": e.count, "wave_along": e.wave_along,
+            "phase": math.degrees(e.phase), "layer_shift": math.degrees(e.layer_shift),
+            "seed": e.seed, "octaves": e.octaves, "threshold": e.threshold,
+            "min_gap": e.min_gap, "confirm": e.confirm, "iterations": e.iterations,
+            "features": {F[f] for f in e.features},
+        }
+        if e.attractor is not None:
+            d["attractor"] = tuple(np.array(e.attractor.matrix_world.translation) * k)
+        elif e.mask == "ATTRACTOR":
+            d["mask"] = "ALL"
+            d["strength"] = 0.0
+        out.append(d)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Reading the source
+# --------------------------------------------------------------------------
+
+class SourceMesh:
+    """The evaluated source as numpy arrays, in mm (world space x k)."""
+
+    def __init__(self, obj, depsgraph, k):
+        self.obj = obj
+        ev = obj.evaluated_get(depsgraph)
+        self.ev = ev
+        me = ev.to_mesh()
+        try:
+            me.calc_loop_triangles()
+            n = len(me.vertices)
+            co = np.empty(n * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3).astype(np.float64)
+            M = np.array(ev.matrix_world)
+            self.verts = (co @ M[:3, :3].T + M[:3, 3]) * k
+            nt = len(me.loop_triangles)
+            tv = np.empty(nt * 3, np.int32)
+            me.loop_triangles.foreach_get("vertices", tv)
+            self.tris = tv.reshape(-1, 3).astype(np.int64)
+            tl = np.empty(nt * 3, np.int32)
+            me.loop_triangles.foreach_get("loops", tl)
+            self.tri_loops = tl.reshape(-1, 3)
+            tp_ = np.empty(nt, np.int32)
+            me.loop_triangles.foreach_get("polygon_index", tp_)
+            self.tri_poly = tp_
+            vn = np.empty(n * 3, np.float32)
+            try:
+                me.vertex_normals.foreach_get("vector", vn)
+            except AttributeError:
+                me.vertices.foreach_get("normal", vn)
+            nrm = vn.reshape(-1, 3).astype(np.float64) @ np.linalg.inv(M[:3, :3]).T
+            self.vnormals = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+            self.edges = None
+            if len(me.edges):
+                ev_ = np.empty(len(me.edges) * 2, np.int32)
+                me.edges.foreach_get("vertices", ev_)
+                self.edges = ev_.reshape(-1, 2)
+            self.n_verts = n
+            self.n_loops = len(me.loops)
+            self.n_polys = len(me.polygons)
+            # vertex groups in one pass (Python, once per sample request)
+            self._me = me
+        except Exception:
+            ev.to_mesh_clear()
+            raise
+
+    def weights(self, names):
+        """{name: (V,) weights} for vertex groups of the source."""
+        out = {}
+        groups = {vg.name: vg.index for vg in self.obj.vertex_groups}
+        want = {groups[n]: n for n in names if n in groups}
+        if not want:
+            return {n: np.zeros(self.n_verts) for n in names}
+        arrs = {gi: np.zeros(self.n_verts) for gi in want}
+        for v in self._me.vertices:
+            for ge in v.groups:
+                a = arrs.get(ge.group)
+                if a is not None:
+                    a[v.index] = ge.weight
+        for gi, n in want.items():
+            out[n] = arrs[gi]
+        for n in names:
+            out.setdefault(n, np.zeros(self.n_verts))
+        return out
+
+    def attribute(self, name):
+        """A float per vertex (POINT) / per triangle corner, as
+        ('POINT'|'CORNER'|'FACE', array)."""
+        a = self._me.attributes.get(name)
+        if a is None:
+            return None
+        dom = a.domain
+        size = {"POINT": self.n_verts, "CORNER": self.n_loops, "FACE": self.n_polys}.get(dom)
+        if size is None:
+            return None
+        dt = a.data_type
+        if dt in ("FLOAT", "INT", "INT8", "BOOLEAN"):
+            buf = np.empty(size, np.float64 if dt == "FLOAT" else (np.int32 if dt != "BOOLEAN" else bool))
+            a.data.foreach_get("value", buf)
+            vals = buf.astype(np.float64)
+        elif dt in ("FLOAT_COLOR", "BYTE_COLOR"):
+            buf = np.empty(size * 4, np.float32)
+            a.data.foreach_get("color", buf)
+            c = buf.reshape(-1, 4)
+            vals = (0.2126 * c[:, 0] + 0.7152 * c[:, 1] + 0.0722 * c[:, 2]).astype(np.float64)
+        elif dt in ("FLOAT_VECTOR", "FLOAT2"):
+            m = 3 if dt == "FLOAT_VECTOR" else 2
+            buf = np.empty(size * m, np.float32)
+            a.data.foreach_get("vector", buf)
+            vals = np.linalg.norm(buf.reshape(-1, m), axis=1).astype(np.float64)
+        else:
+            return None
+        return dom, vals
+
+    def uv(self, name):
+        uvl = self._me.uv_layers.get(name) if name else self._me.uv_layers.active
+        if uvl is None:
+            return None
+        buf = np.empty(self.n_loops * 2, np.float32)
+        uvl.uv.foreach_get("vector", buf)
+        return buf.reshape(-1, 2).astype(np.float64)
+
+    def free(self):
+        try:
+            self.ev.to_mesh_clear()
+        except Exception:
+            pass
+
+
+def depsgraph():
+    return bpy.context.evaluated_depsgraph_get()
+
+
+def source_signature(obj, depsgraph_):
+    ev = obj.evaluated_get(depsgraph_)
+    M = tuple(round(x, 6) for row in ev.matrix_world for x in row)
+    return (obj.name, M, getattr(ev.data, "session_uid", 0), len(getattr(ev.data, "vertices", [])))
+
+
+# --------------------------------------------------------------------------
+# Building the path
+# --------------------------------------------------------------------------
+
+def _curve_toolpath(src, s, scene):
+    """CURVE mode: the source's edges (or curve) in order are the path."""
+    if src.edges is None or len(src.edges) == 0:
+        raise ValueError("The source has no edges: use a curve or an edge chain.")
+    n = src.n_verts
+    adj = [[] for _ in range(n)]
+    for a, b in src.edges.tolist():
+        adj[a].append(b)
+        adj[b].append(a)
+    seen = np.zeros(n, bool)
+    chains = []
+    ends = [i for i in range(n) if len(adj[i]) == 1]
+    starts = ends + [i for i in range(n) if len(adj[i]) > 0]
+    for st in starts:
+        if seen[st] or not adj[st]:
+            continue
+        chain = [st]
+        seen[st] = True
+        cur = st
+        while True:
+            nxt = [j for j in adj[cur] if not seen[j]]
+            if not nxt:
+                break
+            cur = nxt[0]
+            seen[cur] = True
+            chain.append(cur)
+        if len(chain) > 1:
+            chains.append(chain)
+    if not chains:
+        raise ValueError("No edge chain found in the source.")
+    g = scene.gcg
+
+    def attr(name, default):
+        if not name:
+            return None
+        r = src.attribute(name)
+        if r is None or r[0] != "POINT":
+            return None
+        return r[1]
+
+    fl = attr(g.attr_flow, 1.0)
+    sp = attr(g.attr_speed, 1.0)
+    pa = attr(g.attr_pause, 0.0)
+    tr = attr(g.attr_travel, 0.0)
+    order = np.concatenate(chains)
+    pts = src.verts[order]
+    # chain starts are reached by travel: flag the join under rule (b)
+    trav = np.zeros(len(order))
+    if tr is not None:
+        trav = tr[order]
+    base_speed = s["speed_wall"]
+    speed = None
+    if sp is not None:
+        speed = sp[order] * (base_speed if g.curve_speed_is_factor else 1.0)
+    tp = from_points(pts, flow=None if fl is None else fl[order], speed=speed,
+                     pause=None if pa is None else pa[order], travel=trav,
+                     width=s["line_width"], height=s["layer_height"], base_speed=base_speed)
+    # every chain after the first is reached by a dry move
+    starts = np.cumsum([len(c) for c in chains])[:-1]
+    tp.travel[starts] = True
+    tp.feature[starts] = F["CUSTOM"]
+    tp.speed[tp.travel] = s["travel_speed"]
+    # layers from Z bands of one layer height, normals from the curve's turn
+    z = tp.pos[:, 2]
+    tp.layer = np.floor((z - z.min()) / max(s["layer_height"], 1e-6)).astype(np.int32)
+    d = np.zeros_like(tp.pos)
+    if len(tp.pos) > 2:
+        t = np.gradient(tp.pos[:, :2], axis=0)
+        nrm = np.column_stack([t[:, 1], -t[:, 0]])
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        d[:, :2] = nrm
+    tp.normal = d
+    tp.meta = {"mode": "CURVE", "warnings": []}
+    return tp
+
+
+class Job:
+    """A slice split in three: prepare (main thread, reads Blender), run
+    (pure numpy core, may run in a background thread), finish (main thread,
+    writes Blender). run() on its own needs nothing from bpy."""
+
+    def __init__(self, scene):
+        g = scene.gcg
+        obj = g.source
+        if obj is None:
+            raise ValueError("Pick a model first (2 Analyze).")
+        self.k = mm_per_unit(scene)
+        self.s = settings(scene)
+        self.mode = g.mode
+        self.t0 = time.time()
+        self.result = None      # a core Toolpath, once run() is done
+        self.ready = None       # a Toolpath built on the main thread already
+        self.mesh = None
+        dg = depsgraph()
+        if obj.type == 'POINTCLOUD':
+            pc = obj.evaluated_get(dg).data
+            n = len(pc.points)
+            co = np.empty(n * 3, np.float32)
+            pc.points.foreach_get("co", co)
+            M = np.array(obj.matrix_world)
+            pts = (co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]) * self.k
+            if g.mode != "WIRE_LATTICE":
+                raise ValueError("A point cloud can only be printed as a Point Lattice.")
+            self.lattice = pts.tolist()
+            return
+        src = SourceMesh(obj, dg, self.k)
+        try:
+            if g.mode == "CURVE":
+                self.ready = _curve_toolpath(src, self.s, scene)
+                return
+            if g.mode == "WIRE_LATTICE":
+                pts = np.unique(np.round(src.verts, 4), axis=0)
+                if len(pts) > 20000:
+                    raise ValueError(f"{len(pts):,} points is too many for a lattice (max 20,000): "
+                                     f"decimate or use a coarser point grid.")
+                self.lattice = pts.tolist()
+                return
+            if len(src.tris) == 0:
+                raise ValueError("The model has no faces to slice.")
+            self.mesh = slicer.TriMesh(src.verts, src.tris)
+        finally:
+            src.free()
+
+    def run(self, progress=None):
+        """The heavy part. No bpy in here."""
+        if self.ready is not None:
+            self.result = self.ready
+        elif self.mesh is None:
+            self.result = wireframe.lattice_toolpath(self.lattice, self.s)
+        elif self.mode == "SPIRAL":
+            self.result = slicer.build_spiral(self.mesh, self.s, progress)
+        elif self.mode == "WIRE_RINGS":
+            self.result = wireframe.rings_path(self.mesh, self.s, progress)
+        else:
+            self.result = slicer.build_layers(self.mesh, self.s, progress)
+        return self.result
+
+
+def build_base(scene, progress=None):
+    job = Job(scene)
+    return job.run(progress), None
+
+
+def slice_scene(scene, progress=None, job=None):
+    """Slice (or take a finished background job), sample nothing yet
+    (lazy), apply effects, write the object."""
+    g = scene.gcg
+    t0 = job.t0 if job is not None else time.time()
+    state.SLICE_ERROR = ""
+    try:
+        if job is None:
+            job = Job(scene)
+            job.run(progress)
+        base = job.result
+    except Exception as e:
+        state.SLICE_ERROR = str(e)
+        state.MESSAGES = [("ERROR", str(e))]
+        raise
+    if base is None or len(base.pos) == 0:
+        state.SLICE_ERROR = "Slicing produced no path."
+        raise ValueError(state.SLICE_ERROR)
+    # The object stores the path as float32 attributes. Rounding BASE to what
+    # a saved file holds keeps position-hashed patterns (fuzzy skin) identical
+    # after reopening: a 1e-5 mm difference can flip a noise cell.
+    k = mm_per_unit(scene)
+    base.pos = (base.pos / k).astype(np.float32).astype(np.float64) * k
+    base.normal = base.normal.astype(np.float32).astype(np.float64)
+    state.BASE = base
+    state.CHANNELS = {}
+    state.SAMPLE = None
+    state.STALE = False
+    # settings changed before this slice started are in it already
+    from . import live
+    live._pending.discard("slice")
+    state.SLICE_INFO = {"time": time.time() - t0, "mode": g.mode,
+                        "warnings": list(base.meta.get("warnings", []))}
+    if g.layer_hi >= 100000 or g.layer_hi > int(base.layer.max()):
+        g.layer_hi = int(base.layer.max())
+    apply_effects(scene)
+    return base
+
+
+# --------------------------------------------------------------------------
+# Sampling the source onto the path (lazy)
+# --------------------------------------------------------------------------
+
+def _ensure_sample(scene, src):
+    """Nearest triangle + barycentric weights of every BASE point on src.
+
+    Only numpy arrays are kept: an evaluated mesh can be freed by Blender at
+    the next depsgraph update, so it is never held between calls. A sample is
+    reused while the source keeps the same topology.
+    """
+    smp = state.SAMPLE
+    if smp is not None and smp["n_verts"] == src.n_verts and smp["n_tris"] == len(src.tris):
+        smp["tris"], smp["tri_loops"], smp["tri_poly"] = src.tris, src.tri_loops, src.tri_poly
+        return smp
+    if len(src.tris) == 0 or state.BASE is None:
+        return None
+    bvh = BVHTree.FromPolygons(src.verts.tolist(), src.tris.tolist(), all_triangles=True)
+    P = state.BASE.pos
+    n = len(P)
+    tri = np.zeros(n, np.int64)
+    loc = np.zeros((n, 3))
+    fn = bvh.find_nearest
+    for i in range(n):
+        r = fn(P[i])
+        if r[0] is not None:
+            loc[i] = r[0]
+            tri[i] = r[2]
+        else:
+            loc[i] = P[i]
+    a = src.verts[src.tris[tri, 0]]
+    b = src.verts[src.tris[tri, 1]]
+    c = src.verts[src.tris[tri, 2]]
+    v0, v1, v2 = b - a, c - a, loc - a
+    d00 = (v0 * v0).sum(1)
+    d01 = (v0 * v1).sum(1)
+    d11 = (v1 * v1).sum(1)
+    d20 = (v2 * v0).sum(1)
+    d21 = (v2 * v1).sum(1)
+    den = d00 * d11 - d01 * d01
+    den = np.where(np.abs(den) < 1e-18, 1.0, den)
+    bv = (d11 * d20 - d01 * d21) / den
+    bw = (d00 * d21 - d01 * d20) / den
+    bu = 1.0 - bv - bw
+    bary = np.clip(np.column_stack([bu, bv, bw]), 0, 1)
+    bary /= np.maximum(bary.sum(1, keepdims=True), 1e-12)
+    state.SAMPLE = {"tri": tri, "bary": bary, "tris": src.tris, "n_verts": src.n_verts,
+                    "n_tris": len(src.tris), "tri_loops": src.tri_loops,
+                    "tri_poly": src.tri_poly}
+    return state.SAMPLE
+
+
+def _interp_vertex(sample, per_vertex):
+    vi = sample["tris"][sample["tri"]]          # (n,3) vertex ids
+    v = per_vertex[vi]
+    if v.ndim == 2:
+        return (v * sample["bary"]).sum(1)
+    return (v * sample["bary"][:, :, None]).sum(1)
+
+
+def _interp_corner(sample, per_corner):
+    li = sample["tri_loops"][sample["tri"]]
+    v = per_corner[li]
+    if v.ndim == 2:
+        return (v * sample["bary"]).sum(1)
+    return (v * sample["bary"][:, :, None]).sum(1)
+
+
+def _bilinear(img, w, h, uv):
+    x = (uv[:, 0] % 1.0) * w - 0.5
+    y = (uv[:, 1] % 1.0) * h - 0.5
+    x0 = np.floor(x).astype(np.int64)
+    y0 = np.floor(y).astype(np.int64)
+    fx, fy = x - x0, y - y0
+    x0 %= w
+    y0 %= h
+    x1 = (x0 + 1) % w
+    y1 = (y0 + 1) % h
+    def at(xx, yy):
+        return img[yy, xx]
+    return (at(x0, y0) * (1 - fx) * (1 - fy) + at(x1, y0) * fx * (1 - fy)
+            + at(x0, y1) * (1 - fx) * fy + at(x1, y1) * fx * fy)
+
+
+_IMAGE_CACHE = {}
+
+
+def _image_lum(image):
+    key = (image.name, image.size[0], image.size[1], getattr(image, "is_dirty", False))
+    hit = _IMAGE_CACHE.get(image.name)
+    if hit and hit[0] == key:
+        return hit[1]
+    w, h = image.size
+    if w == 0 or h == 0:
+        return None
+    buf = np.empty(w * h * image.channels, np.float32)
+    image.pixels.foreach_get(buf)
+    px = buf.reshape(h, w, image.channels)
+    lum = (0.2126 * px[..., 0] + 0.7152 * px[..., 1] + 0.0722 * px[..., 2]) \
+        if image.channels >= 3 else px[..., 0]
+    _IMAGE_CACHE[image.name] = (key, lum.astype(np.float64))
+    return _IMAGE_CACHE[image.name][1]
+
+
+def ensure_channels(scene, eds):
+    """Make sure every channel the effects read exists in state.CHANNELS."""
+    ch = state.CHANNELS
+    need_vg = [e["mask_name"] for e in eds if e["mask"] == "VGROUP" and e["mask_name"]
+               and ("vg:" + e["mask_name"]) not in ch]
+    need_at = [e["mask_name"] for e in eds if e["mask"] == "ATTRIBUTE" and e["mask_name"]
+               and ("at:" + e["mask_name"]) not in ch]
+    need_n = any(e["type"] == "DISPLACE" and e["direction"] == "MESH_NORMAL" for e in eds) \
+        and "mesh_normal" not in ch
+    need_img = [e for e in eds if e["pattern"] == "IMAGE" and f"image:{e['uid']}" not in ch]
+    need_tex = [e for e in eds if e["pattern"] == "TEXTURE" and f"texture:{e['uid']}" not in ch]
+    if not (need_vg or need_at or need_n or need_img or need_tex):
+        return
+    g = scene.gcg
+    if need_tex:
+        k = mm_per_unit(scene)
+        for e in need_tex:
+            prop = _effect_by_uid(scene, e["uid"])
+            tex = prop.texture if prop else None
+            if tex is None:
+                continue
+            P = state.BASE.pos * prop.tex_scale
+            vals = np.empty(len(P))
+            ev = tex.evaluate
+            for i in range(len(P)):
+                r = ev(P[i])
+                vals[i] = r[3] if len(r) > 3 else r[0]
+            ch[f"texture:{e['uid']}"] = np.clip(vals, 0, 1)
+    if not (need_vg or need_at or need_n or need_img):
+        return
+    if not g.use_mesh_normals:
+        state.MESSAGES = [("WARNING", "Sampling from the mesh is off (Slice > Sample Mesh)")]
+        return
+    obj = g.source
+    if obj is None or obj.type != 'MESH' or state.BASE is None:
+        state.MESSAGES = [("WARNING", "Vertex groups, attributes and images need a mesh source")]
+        return
+    src = SourceMesh(obj, depsgraph(), mm_per_unit(scene))
+    try:
+        sample = _ensure_sample(scene, src)
+        if sample is None:
+            state.MESSAGES = [("WARNING", "The source has no faces to sample from")]
+            return
+        _sample_into(ch, src, sample, need_vg, need_at, need_n, need_img, scene)
+    finally:
+        src.free()
+
+
+def _sample_into(ch, src, sample, need_vg, need_at, need_n, need_img, scene):
+    if need_vg:
+        W = src.weights(need_vg)
+        for name, arr in W.items():
+            ch["vg:" + name] = np.clip(_interp_vertex(sample, arr), 0, 1)
+    for name in need_at:
+        r = src.attribute(name)
+        if r is None:
+            ch["at:" + name] = np.zeros(len(state.BASE.pos))
+            continue
+        dom, vals = r
+        if dom == "POINT":
+            v = _interp_vertex(sample, vals)
+        elif dom == "CORNER":
+            v = _interp_corner(sample, vals)
+        else:
+            v = vals[sample["tri_poly"][sample["tri"]]]
+        ch["at:" + name] = v
+    if need_n:
+        ch["mesh_normal"] = _interp_vertex(sample, src.vnormals)
+    for e in need_img:
+        prop = _effect_by_uid(scene, e["uid"])
+        if prop is None or prop.image is None:
+            continue
+        lum = _image_lum(prop.image)
+        uvs = src.uv(prop.uv_map)
+        if lum is None or uvs is None:
+            continue
+        uv = _interp_corner(sample, uvs)
+        ch[f"image:{e['uid']}"] = np.clip(_bilinear(lum, lum.shape[1], lum.shape[0], uv), 0, 1)
+
+
+def _effect_by_uid(scene, uid):
+    for e in scene.gcg.effects:
+        if (e.uid or e.name) == uid:
+            return e
+    return None
+
+
+def drop_channels(prefix=None):
+    if prefix is None:
+        state.CHANNELS = {}
+    else:
+        for k in [k for k in state.CHANNELS if k.startswith(prefix)]:
+            del state.CHANNELS[k]
+
+
+# --------------------------------------------------------------------------
+# Effects -> object -> final
+# --------------------------------------------------------------------------
+
+def apply_effects(scene):
+    if state.BASE is None:
+        return None
+    eds = effect_dicts(scene)
+    ensure_channels(scene, eds)
+    rep = {}
+    state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep)
+    state.SLICE_INFO["moved"] = rep.get("moved", 0.0)
+    write_object(scene, state.RESULT)
+    refresh_final(scene)
+    return state.RESULT
+
+
+def active_mask(scene, sample=True):
+    """Weight of the active effect per point (for the Mask colour mode).
+    sample=False never reads the source (safe inside a panel's draw)."""
+    g = scene.gcg
+    if state.BASE is None or not len(g.effects):
+        return None
+    i = min(max(g.effect_index, 0), len(g.effects) - 1)
+    eds = effect_dicts(scene, only_enabled=False)
+    e = eds[i]
+    if sample:
+        ensure_channels(scene, [e])
+    elif e["mask"] in ("VGROUP", "ATTRIBUTE"):
+        key = ("vg:" if e["mask"] == "VGROUP" else "at:") + e["mask_name"]
+        if key not in state.CHANNELS:
+            return None
+    m = fx.mask(e, state.BASE, state.CHANNELS)
+    return np.clip(m, 0, 1)
+
+
+def _collection(scene):
+    col = bpy.data.collections.get(COLLECTION)
+    if col is None:
+        col = bpy.data.collections.new(COLLECTION)
+    if col.name not in scene.collection.children:
+        try:
+            scene.collection.children.link(col)
+        except RuntimeError:
+            pass
+    return col
+
+
+ATTRS_F = ("gcg_flow", "gcg_speed", "gcg_pause", "gcg_width", "gcg_height", "gcg_overhang",
+           "gcg_base_flow", "gcg_base_speed", "gcg_base_pause", "gcg_base_width")
+ATTRS_I = ("gcg_layer", "gcg_feature", "gcg_travel")
+ATTRS_V = ("gcg_normal", "gcg_base")
+
+
+def toolpath_object(scene, create=True):
+    g = scene.gcg
+    obj = g.toolpath
+    if obj is not None and obj.name in bpy.data.objects and obj.type == 'MESH':
+        return obj
+    obj = bpy.data.objects.get(TOOLPATH_NAME)
+    if obj is not None and obj.type == 'MESH':
+        g.toolpath = obj
+        return obj
+    if not create:
+        return None
+    me = bpy.data.meshes.new(TOOLPATH_NAME)
+    obj = bpy.data.objects.new(TOOLPATH_NAME, me)
+    obj["gcg_toolpath"] = 1
+    _collection(scene).objects.link(obj)
+    obj.hide_render = True
+    obj.display_type = 'WIRE'
+    g.toolpath = obj
+    # The overlay draws the path in colour; the plain object would draw it
+    # again in black. Eye-hidden objects are still evaluated (checked on
+    # Blender 5.2), so modifiers on it keep working while it is hidden.
+    try:
+        obj.hide_set(True)
+    except RuntimeError:
+        pass
+    return obj
+
+
+def _set_attr(me, name, kind, values):
+    a = me.attributes.get(name)
+    want = {"F": "FLOAT", "I": "INT", "V": "FLOAT_VECTOR"}[kind]
+    if a is not None and (a.data_type != want or a.domain != 'POINT'):
+        me.attributes.remove(a)
+        a = None
+    if a is None:
+        a = me.attributes.new(name, want, 'POINT')
+    if kind == "V":
+        a.data.foreach_set("vector", np.ascontiguousarray(values, np.float32).ravel())
+    elif kind == "I":
+        a.data.foreach_set("value", np.ascontiguousarray(values, np.int32).ravel())
+    else:
+        a.data.foreach_set("value", np.ascontiguousarray(values, np.float32).ravel())
+
+
+def write_object(scene, tp):
+    """Points + edges in print order, every channel as an attribute."""
+    obj = toolpath_object(scene)
+    me = obj.data
+    k = mm_per_unit(scene)
+    n = len(tp.pos)
+    state.WRITING = True
+    try:
+        if len(me.vertices) != n or len(me.edges) != max(n - 1, 0):
+            me.clear_geometry()
+            me.vertices.add(n)
+            if n > 1:
+                me.edges.add(n - 1)
+                e = np.empty((n - 1, 2), np.int32)
+                e[:, 0] = np.arange(n - 1)
+                e[:, 1] = np.arange(1, n)
+                me.edges.foreach_set("vertices", e.ravel())
+        me.vertices.foreach_set("co", (tp.pos / k).astype(np.float32).ravel())
+        b = state.BASE if state.BASE is not None and len(state.BASE.pos) == n else tp
+        _set_attr(me, "gcg_flow", "F", tp.flow)
+        _set_attr(me, "gcg_speed", "F", tp.speed)
+        _set_attr(me, "gcg_pause", "F", tp.pause)
+        _set_attr(me, "gcg_width", "F", tp.width)
+        _set_attr(me, "gcg_height", "F", tp.height)
+        _set_attr(me, "gcg_layer", "I", tp.layer)
+        _set_attr(me, "gcg_feature", "I", tp.feature)
+        _set_attr(me, "gcg_travel", "I", tp.travel.astype(np.int32))
+        _set_attr(me, "gcg_normal", "V", tp.normal)
+        _set_attr(me, "gcg_overhang", "F", tp.overhang)
+        _set_attr(me, "gcg_base", "V", b.pos / k)
+        _set_attr(me, "gcg_base_flow", "F", b.flow)
+        _set_attr(me, "gcg_base_speed", "F", b.speed)
+        _set_attr(me, "gcg_base_pause", "F", b.pause)
+        _set_attr(me, "gcg_base_width", "F", b.width)
+        me.update()
+        obj.matrix_world.identity()
+        obj["gcg_units_mm"] = k
+    finally:
+        state.WRITING = False
+
+
+def _read_attr(me, name, kind, n):
+    a = me.attributes.get(name)
+    if a is None or a.domain != 'POINT' or len(a.data) != n:
+        return None
+    if kind == "V":
+        buf = np.empty(n * 3, np.float32)
+        a.data.foreach_get("vector", buf)
+        return buf.reshape(-1, 3).astype(np.float64)
+    buf = np.empty(n, np.float32 if a.data_type == "FLOAT" else np.int32)
+    try:
+        a.data.foreach_get("value", buf)
+    except Exception:
+        return None
+    return buf.astype(np.float64)
+
+
+def has_modifiers(obj):
+    return obj is not None and any(m.show_viewport for m in obj.modifiers)
+
+
+def refresh_final(scene):
+    """FINAL = what the printer gets. With Blender modifiers on the toolpath
+    object, its evaluated points (and any gcg_* attributes Geometry Nodes
+    changed) are read back; the point count must stay the same."""
+    obj = toolpath_object(scene, create=False)
+    res = state.RESULT
+    if res is None:
+        state.FINAL = None
+        return None
+    k = mm_per_unit(scene)
+    moved = obj is not None and not np.allclose(np.array(obj.matrix_world), np.eye(4))
+    if obj is None or (not has_modifiers(obj) and not moved):
+        state.FINAL = res
+    else:
+        ev = obj.evaluated_get(depsgraph())
+        me = ev.data
+        n = len(me.vertices)
+        if n != len(res.pos):
+            state.MESSAGES = [("ERROR", f"Modifiers on the toolpath changed its point count "
+                                        f"({len(res.pos):,} -> {n:,}). Only modifiers that move "
+                                        f"points can be used; the result without them is shown.")]
+            state.FINAL = res
+        else:
+            co = np.empty(n * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            M = np.array(ev.matrix_world)
+            P = (co.reshape(-1, 3).astype(np.float64) @ M[:3, :3].T + M[:3, 3]) * k
+            fin = res.copy()
+            fin.pos = P
+            for name, ch in (("gcg_flow", "flow"), ("gcg_speed", "speed"),
+                             ("gcg_pause", "pause"), ("gcg_width", "width")):
+                v = _read_attr(me, name, "F", n)
+                if v is not None:
+                    setattr(fin, ch, v)
+            state.FINAL = fin
+    update_stats(scene)
+    return state.FINAL
+
+
+def update_stats(scene):
+    if state.FINAL is None:
+        if state.RESULT is None:
+            return
+        state.FINAL = state.RESULT
+    s = settings(scene)
+    state.SEG = gcode.segments(state.FINAL, s)
+    state.EST = gcode.estimate(state.FINAL, s, state.SEG)
+    g = scene.gcg
+    state.PROBLEMS = gcode.check_volume(state.FINAL, g.bed_x, g.bed_y, g.bed_z,
+                                        printers.get(g.printer_slug).get("exclude"))
+    state.bump()
+
+
+def restore_from_object(scene):
+    """After opening a file: rebuild BASE/RESULT from the toolpath object."""
+    obj = toolpath_object(scene, create=False)
+    if obj is None or obj.type != 'MESH':
+        return False
+    me = obj.data
+    n = len(me.vertices)
+    if n == 0 or me.attributes.get("gcg_base") is None:
+        return False
+    k = obj.get("gcg_units_mm", mm_per_unit(scene))
+    base = Toolpath(n)
+    res = Toolpath(n)
+    co = np.empty(n * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    res.pos = co.reshape(-1, 3).astype(np.float64) * k
+    bp = _read_attr(me, "gcg_base", "V", n)
+    base.pos = bp * k if bp is not None else res.pos.copy()
+    for name, ch, dst in (("gcg_flow", "flow", res), ("gcg_speed", "speed", res),
+                          ("gcg_pause", "pause", res), ("gcg_width", "width", res),
+                          ("gcg_base_flow", "flow", base), ("gcg_base_speed", "speed", base),
+                          ("gcg_base_pause", "pause", base), ("gcg_base_width", "width", base)):
+        v = _read_attr(me, name, "F", n)
+        if v is not None:
+            setattr(dst, ch, v)
+    for name, ch, conv in (("gcg_height", "height", float), ("gcg_layer", "layer", np.int32),
+                           ("gcg_feature", "feature", np.int32), ("gcg_overhang", "overhang", float)):
+        v = _read_attr(me, name, "F" if ch in ("height", "overhang") else "I", n)
+        if v is not None:
+            setattr(base, ch, v.astype(conv) if conv is not float else v)
+            setattr(res, ch, v.astype(conv) if conv is not float else v)
+    tr = _read_attr(me, "gcg_travel", "I", n)
+    if tr is not None:
+        base.travel = tr.astype(bool)
+        res.travel = tr.astype(bool)
+    nr = _read_attr(me, "gcg_normal", "V", n)
+    if nr is not None:
+        base.normal = nr
+        res.normal = nr.copy()
+    state.BASE, state.RESULT = base, res
+    state.CHANNELS, state.SAMPLE = {}, None
+    refresh_final(scene)
+    return True
+
+
+# --------------------------------------------------------------------------
+# Odds and ends
+# --------------------------------------------------------------------------
+
+def redraw():
+    wm = bpy.context.window_manager
+    if wm is None:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type in ('VIEW_3D', 'PROPERTIES'):
+                area.tag_redraw()
+
+
+def copy_weights_to_toolpath(scene, names):
+    """Real vertex groups on the toolpath object (for Blender's own
+    modifiers: Displace, Smooth, Geometry Nodes with 'vertex group')."""
+    obj = toolpath_object(scene, create=False)
+    if obj is None or state.BASE is None:
+        return 0
+    eds = [{"mask": "VGROUP", "mask_name": n, "type": "FLOW", "pattern": "CONSTANT",
+            "direction": "NORMAL", "uid": n} for n in names]
+    ensure_channels(scene, eds)
+    made = 0
+    for n in names:
+        w = state.CHANNELS.get("vg:" + n)
+        if w is None or len(w) != len(obj.data.vertices):
+            continue
+        vg = obj.vertex_groups.get(n) or obj.vertex_groups.new(name=n)
+        q = np.round(np.clip(w, 0, 1) * 255).astype(np.int32)
+        vg.remove(list(range(len(w))))
+        for level in np.unique(q):
+            if level == 0:
+                continue
+            idx = np.where(q == level)[0].tolist()
+            vg.add(idx, float(level) / 255.0, 'REPLACE')
+        made += 1
+    return made

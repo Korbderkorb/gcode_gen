@@ -1,0 +1,144 @@
+"""Registration and app handlers of the add-on (kept out of the package
+__init__ so the core can be imported without Blender)."""
+
+import bpy
+from bpy.app.handlers import persistent
+
+from . import bridge, draw, graphs, live, operators, panels, props, state
+
+
+def _is(idb, obj):
+    try:
+        return obj is not None and idb.original == obj
+    except ReferenceError:
+        return False
+
+
+@persistent
+def _on_depsgraph(scene, depsgraph):
+    if state.WRITING or live.SUSPEND:
+        return
+    g = getattr(scene, "gcg", None)
+    if g is None:
+        return
+    src = g.source
+    tp = g.toolpath
+    src_data = src.data if src is not None else None
+    for u in depsgraph.updates:
+        idb = u.id
+        if isinstance(idb, bpy.types.Object):
+            if _is(idb, src):
+                if bpy.context.mode == 'PAINT_WEIGHT':
+                    # painting: the path stays, only the weights change
+                    bridge.drop_channels("vg:")
+                    live.request("effects")
+                elif u.is_updated_geometry or u.is_updated_transform:
+                    if state.BASE is not None or g.auto_slice:
+                        live.request("slice")
+            elif _is(idb, tp) and (u.is_updated_geometry or u.is_updated_transform):
+                if bridge.has_modifiers(tp) or u.is_updated_transform:
+                    live.request("final")
+            elif state.BASE is not None and any(
+                    e.attractor is not None and _is(idb, e.attractor) for e in g.effects):
+                live.request("effects")
+            elif g.seam == "OBJECT" and _is(idb, g.seam_object):
+                live.request("slice")
+        elif isinstance(idb, bpy.types.Image) and state.BASE is not None:
+            bridge.drop_channels("image:")
+            live.request("effects")
+        elif isinstance(idb, bpy.types.Texture) and state.BASE is not None:
+            bridge.drop_channels("texture:")
+            live.request("effects")
+        elif isinstance(idb, bpy.types.Mesh) and src_data is not None and _is(idb, src_data):
+            if bpy.context.mode == 'PAINT_WEIGHT':
+                bridge.drop_channels("vg:")
+                live.request("effects")
+
+
+def _restore():
+    try:
+        scene = bpy.context.scene
+        if scene is not None and state.BASE is None:
+            bridge.restore_from_object(scene)
+            draw.invalidate()
+            bridge.redraw()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    return None
+
+
+@persistent
+def _on_load(_dummy):
+    live.cancel()
+    state.clear()
+    state.ANALYSIS = None
+    state.MESSAGES = []
+    draw.invalidate()
+    bpy.app.timers.register(_restore, first_interval=0.2)
+
+
+@persistent
+def _on_undo(scene, _dummy=None):
+    """Undo/redo swaps the toolpath mesh under us: rebuild memory from it."""
+    live.cancel()
+    try:
+        sc = bpy.context.scene
+        if bridge.restore_from_object(sc):
+            draw.invalidate()
+        else:
+            state.clear()
+    except Exception:
+        state.clear()
+
+
+HANDLERS = (("depsgraph_update_post", "_on_depsgraph"), ("load_post", "_on_load"),
+            ("undo_post", "_on_undo"), ("redo_post", "_on_undo"))
+
+
+def _user_printer_file():
+    """printers.json in the extension's user folder (kept across updates);
+    a legacy add-on install falls back to Blender's config folder."""
+    import os
+    pkg = __package__.rsplit(".", 1)[0]
+    try:
+        d = bpy.utils.extension_path_user(pkg, path="", create=True)
+    except Exception:
+        d = bpy.utils.user_resource('CONFIG', path="gcode_gen", create=True)
+    return os.path.join(d, "printers.json")
+
+
+def register():
+    from ..core import printers
+    try:
+        printers.set_user_file(_user_printer_file())
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    props.refresh_printer_items()
+    props.register()
+    operators.register()
+    panels.register()
+    graphs.register()
+    draw.register()
+    for lst, fn in HANDLERS:
+        getattr(bpy.app.handlers, lst).append(globals()[fn])
+    bpy.app.timers.register(_restore, first_interval=0.5)
+
+
+def unregister():
+    live.cancel()
+    for lst, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
+                    (bpy.app.handlers.load_post, _on_load),
+                    (bpy.app.handlers.undo_post, _on_undo),
+                    (bpy.app.handlers.redo_post, _on_undo)):
+        if fn in lst:
+            lst.remove(fn)
+    if bpy.app.timers.is_registered(_restore):
+        bpy.app.timers.unregister(_restore)
+    draw.unregister()
+    graphs.unregister()
+    panels.unregister()
+    operators.unregister()
+    props.unregister()
+    state.clear()

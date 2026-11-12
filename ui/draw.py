@@ -1,0 +1,701 @@
+"""The viewport: print volume, bed, and the toolpath in colour, like a slicer.
+
+Two looks for the path:
+
+* EXTRUSION: every printed segment as a lit 3D bead, as wide and as tall as
+  the line it prints (width and layer height made visible). Built ONCE per
+  path/colour; scrolling the layers or following the nozzle only changes
+  which index range is drawn (draw_range), so the sliders are instant.
+* LINES: thin lines, rebuilt for the visible range (for huge paths).
+
+Batches are rebuilt only when what they show changes (state.VERSION plus the
+preview settings); every redraw just draws them.
+"""
+
+import math
+
+import blf
+import bpy
+import gpu
+import mathutils
+import numpy as np
+from gpu_extras.batch import batch_for_shader
+
+from ..core import printers
+from ..core.toolpath import FEATURES, F
+from . import state
+
+_handles = []
+_cache = {"key": None}
+_tube = {"key": None}
+_bed_cache = {"key": None}
+_ovh = {"key": None}
+_shader = {}
+
+# (perspective matrix, view direction) for offscreen renders; None = viewport
+VIEW_OVERRIDE = None
+
+# beyond this many printed segments the extrusion look falls back to lines
+TUBE_BUDGET = 1_600_000
+
+# A perceptual-ish ramp (blue -> cyan -> green -> yellow -> red)
+RAMP = np.array([[0.19, 0.24, 0.85], [0.10, 0.62, 0.95], [0.15, 0.85, 0.55],
+                 [0.95, 0.88, 0.20], [0.95, 0.35, 0.15]])
+
+
+def ramp(t):
+    t = np.clip(np.nan_to_num(t), 0, 1)
+    x = np.linspace(0, 1, len(RAMP))
+    return np.column_stack([np.interp(t, x, RAMP[:, i]) for i in range(3)])
+
+
+def _k(scene):
+    from .bridge import mm_per_unit
+    return mm_per_unit(scene)
+
+
+# --------------------------------------------------------------------------
+# What to colour by
+# --------------------------------------------------------------------------
+
+UNITS = {"SPEED": "mm/s", "FLOW": "x", "VOLUMETRIC": "mm³/s", "WIDTH": "mm",
+         "HEIGHT": "mm", "LAYER_TIME": "s", "DISPLACE": "mm", "MASK": "", "OVERHANG": "%"}
+
+
+def values(scene, mode):
+    tp = state.FINAL
+    seg = state.SEG
+    if tp is None:
+        return None
+    if mode == "SPEED" and seg is not None:
+        return seg["v"]
+    if mode == "FLOW":
+        return tp.flow
+    if mode == "VOLUMETRIC" and seg is not None:
+        return seg["vol"]
+    if mode == "WIDTH":
+        return tp.width
+    if mode == "HEIGHT":
+        return tp.pos[:, 2]
+    if mode == "LAYER_TIME" and state.EST is not None:
+        lt = state.EST["layer_time"]
+        return lt[np.clip(tp.layer, 0, len(lt) - 1)] if len(lt) else None
+    if mode == "DISPLACE" and state.BASE is not None and len(state.BASE.pos) == len(tp.pos):
+        return np.linalg.norm(tp.pos - state.BASE.pos, axis=1)
+    if mode == "OVERHANG":
+        return tp.overhang * 100.0
+    if mode == "MASK":
+        from .bridge import active_mask
+        try:
+            return active_mask(scene, sample=False)
+        except Exception:
+            return None
+    return None
+
+
+def legend_range(v, mask):
+    sel = v[mask] if mask is not None and mask.any() else v
+    if len(sel) == 0:
+        return 0.0, 1.0
+    lo, hi = float(np.percentile(sel, 1)), float(np.percentile(sel, 99))
+    if hi - lo < 1e-9:
+        hi = lo + 1e-6
+    return lo, hi
+
+
+def segment_colours(scene, idx, pr_all):
+    """Colour of each printed segment idx (arriving at point idx)."""
+    g = scene.gcg
+    tp = state.FINAL
+    mode = g.color_by
+    pal = np.array([c for _, _, c in FEATURES], np.float32)
+    if mode == "FEATURE":
+        return pal[np.clip(tp.feature[idx], 0, len(pal) - 1)], ("FEATURE", None, None)
+    v = values(scene, mode)
+    if v is None:
+        return pal[np.clip(tp.feature[idx], 0, len(pal) - 1)], ("FEATURE", None, None)
+    if mode in ("FLOW", "WIDTH", "MASK", "OVERHANG"):
+        vs = (v[idx] + v[idx - 1]) * 0.5
+    else:
+        vs = v[idx]
+    if mode == "MASK":
+        a, b = 0.0, 1.0
+    elif mode == "OVERHANG":
+        a, b = 0.0, 100.0
+    else:
+        a, b = legend_range(v, pr_all)
+    return ramp((vs - a) / (b - a)).astype(np.float32), (mode, a, b)
+
+
+# --------------------------------------------------------------------------
+# The extrusion look: a lit bead per printed segment
+# --------------------------------------------------------------------------
+
+_VERT = """
+void main()
+{
+    fcol = color;
+    fnrm = nrm;
+    gl_Position = viewProjectionMatrix * vec4(pos, 1.0);
+}
+"""
+
+_FRAG = """
+void main()
+{
+    vec3 n = normalize(fnrm);
+    float head = abs(dot(n, viewDir));
+    float up = max(n.z, 0.0);
+    float l = 0.30 + 0.55 * pow(head, 0.7) + 0.20 * up;
+    FragColor = vec4(fcol.rgb * l * dim, 1.0);
+}
+"""
+
+
+def tube_shader():
+    if "tube" in _shader:
+        return _shader["tube"]
+    info = gpu.types.GPUShaderCreateInfo()
+    info.push_constant('MAT4', "viewProjectionMatrix")
+    info.push_constant('VEC3', "viewDir")
+    info.push_constant('FLOAT', "dim")
+    info.vertex_in(0, 'VEC3', "pos")
+    info.vertex_in(1, 'VEC3', "nrm")
+    info.vertex_in(2, 'VEC3', "color")
+    iface = gpu.types.GPUStageInterfaceInfo("gcg_tube_iface")
+    iface.smooth('VEC3', "fcol")
+    iface.smooth('VEC3', "fnrm")
+    info.vertex_out(iface)
+    info.fragment_out(0, 'VEC4', "FragColor")
+    info.vertex_source(_VERT)
+    info.fragment_source(_FRAG)
+    sh = gpu.shader.create_from_info(info)
+    _shader["tube"] = sh
+    _shader["iface"] = iface      # keep alive with the shader
+    return sh
+
+
+def tube_arrays(P, W, H, idx, col):
+    """Vertices, normals, colours and triangle indices of a diamond-section
+    bead for each printed segment idx (from P[idx-1] to P[idx]). P is the
+    point position (the TOP of the line, where the nozzle is); W/H are the
+    line width and height per segment, in the same units as P."""
+    m = len(idx)
+    a = P[idx - 1]
+    b = P[idx]
+    d = b - a
+    s = np.column_stack([-d[:, 1], d[:, 0], np.zeros(m)])
+    ln = np.linalg.norm(s, axis=1, keepdims=True)
+    s = np.where(ln > 1e-12, s / np.maximum(ln, 1e-12), np.array([1.0, 0.0, 0.0]))
+    up = np.array([0.0, 0.0, 1.0])
+    hw = (W * 0.5)[:, None]
+    hh = (H * 0.5)[:, None]
+    verts = np.empty((m, 8, 3), np.float32)
+    nrms = np.empty((m, 8, 3), np.float32)
+    for e, base in ((0, a), (1, b)):
+        c = base - up * hh
+        o = e * 4
+        verts[:, o + 0] = c + up * hh          # top
+        verts[:, o + 1] = c + s * hw           # side
+        verts[:, o + 2] = c - up * hh          # bottom
+        verts[:, o + 3] = c - s * hw           # other side
+        nrms[:, o + 0] = up
+        nrms[:, o + 1] = s
+        nrms[:, o + 2] = -up
+        nrms[:, o + 3] = -s
+    cols = np.repeat(col[:, None, :3], 8, axis=1).astype(np.float32)
+    # 4 quads around: (k, k+1) at the start ring, same at the end ring
+    quad = []
+    for k in range(4):
+        k1 = (k + 1) % 4
+        quad += [(k, k1, 4 + k1), (k, 4 + k1, 4 + k)]
+    q = np.array(quad, np.int64)                          # (8,3)
+    tris = (np.arange(m, dtype=np.int64)[:, None, None] * 8 + q[None]).reshape(-1, 3)
+    return verts.reshape(-1, 3), nrms.reshape(-1, 3), cols.reshape(-1, 3), tris.astype(np.uint32)
+
+
+def _build_tubes(scene):
+    g = scene.gcg
+    tp = state.FINAL
+    k = _k(scene)
+    out = {"batch": None, "seg_point": None, "legend": None, "monotonic": True}
+    pr = tp.printing()
+    idx = np.nonzero(pr)[0]
+    idx = idx[idx > 0]
+    if len(idx) == 0 or len(idx) > TUBE_BUDGET:
+        out["too_many"] = len(idx) > TUBE_BUDGET
+        return out
+    col, legend = segment_colours(scene, idx, pr)
+    out["legend"] = legend
+    W = np.maximum(tp.width[idx], 0.05) / k
+    Hh = np.maximum(tp.height[idx], 0.03) / k
+    v, n, c, t = tube_arrays(tp.pos / k, W, Hh, idx, col)
+    sh = tube_shader()
+    out["batch"] = batch_for_shader(sh, 'TRIS', {"pos": v, "nrm": n, "color": c}, indices=t)
+    out["seg_point"] = idx                # segment j ends at point seg_point[j]
+    out["seg_layer"] = tp.layer[idx]
+    out["monotonic"] = bool(np.all(np.diff(out["seg_layer"]) >= 0))
+    return out
+
+
+def visible_points(scene):
+    """(first, last+1) point index range shown, the top layer's first point
+    and the point the nozzle is at (for the move simulation)."""
+    g = scene.gcg
+    tp = state.FINAL
+    lay = tp.layer
+    nl = int(lay.max()) + 1
+    hi = min(g.layer_hi, nl - 1)
+    lo = hi if g.layer_only else min(g.layer_lo, hi)
+    top = np.nonzero(lay == hi)[0]
+    vis = (lay >= lo) & (lay <= hi)
+    if len(top):
+        cut = top[0] + int(round((len(top) - 1) * g.layer_progress)) + 1
+    else:
+        cut = len(lay)
+    return lo, hi, vis, cut
+
+
+# --------------------------------------------------------------------------
+# The lines look (and travel, markers) for the visible range
+# --------------------------------------------------------------------------
+
+def _build(scene):
+    g = scene.gcg
+    tp = state.FINAL
+    k = _k(scene)
+    out = {"lines": None, "travel": None, "points": None, "coll": None, "legend": None,
+           "counts": (0, 0), "nozzle": None}
+    if tp is None or len(tp.pos) < 2:
+        return out
+    P = (tp.pos / k).astype(np.float32)
+    lo, hi, vis, cut = visible_points(scene)
+    vis = vis.copy()
+    vis[0] = False
+    vis[cut:] = False
+    pr = tp.printing()
+    pseg = vis & pr
+    idx = np.where(pseg)[0]
+    if g.display == "LINES" or _tube.get("too_many") or _tube.get("monotonic") is False:
+        col, legend = segment_colours(scene, idx, pr)
+        out["legend"] = legend
+        nrm = tp.normal[idx]
+        light = np.array([-0.45, -0.75, 0.0])
+        light /= np.linalg.norm(light)
+        lit = np.clip((nrm * light).sum(axis=1), -1, 1)
+        has_n = np.linalg.norm(nrm, axis=1) > 0.5
+        shade = np.where(has_n, 0.62 + 0.38 * (lit * 0.5 + 0.5), 0.9).astype(np.float32)
+        col = col * shade[:, None]
+        if g.dim_lower and hi > lo:
+            below = tp.layer[idx] < hi
+            col = col.copy()
+            col[below] *= 0.45
+        if len(idx):
+            pos = np.empty((len(idx) * 2, 3), np.float32)
+            pos[0::2] = P[idx - 1]
+            pos[1::2] = P[idx]
+            c4 = np.ones((len(idx) * 2, 4), np.float32)
+            c4[0::2, :3] = col
+            c4[1::2, :3] = col
+            sh = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
+            out["lines"] = (sh, batch_for_shader(sh, 'LINES', {"pos": pos, "color": c4}))
+    if g.show_travel:
+        tidx = np.where(vis & ~pr)[0]
+        if len(tidx):
+            pos = np.empty((len(tidx) * 2, 3), np.float32)
+            pos[0::2] = P[tidx - 1]
+            pos[1::2] = P[tidx]
+            sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+            out["travel"] = (sh, batch_for_shader(sh, 'LINES', {"pos": pos}))
+    lay = tp.layer
+    if g.show_markers:
+        pi = np.where((tp.pause != 0) & vis)[0]
+        if len(pi):
+            ms = tp.pause[pi]
+            t = np.clip(ms / 10000.0, 0, 1)[:, None]
+            c = (np.array([0.98, 0.78, 0.24]) * (1 - t) + np.array([0.80, 0.12, 0.12]) * t)
+            c[ms == -1] = (0.75, 0.24, 0.80)
+            c4 = np.ones((len(pi), 4), np.float32)
+            c4[:, :3] = c
+            sh = gpu.shader.from_builtin('POINT_FLAT_COLOR')
+            out["points"] = (sh, batch_for_shader(sh, 'POINTS', {"pos": P[pi], "color": c4}))
+    coll = (state.BASE.meta.get("collisions") if state.BASE is not None else None) or []
+    if g.show_collisions and coll:
+        cp = (np.asarray(coll, float) / k).astype(np.float32)
+        sh = gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
+        out["coll"] = (sh, batch_for_shader(sh, 'POINTS', {"pos": cp}))
+    # the nozzle, while following the print through a layer
+    if g.layer_progress < 0.999 and cut > 0:
+        out["nozzle"] = _nozzle(P[min(cut - 1, len(P) - 1)], 1.0 / k)
+    out["counts"] = (len(idx), int(vis.sum()))
+    return out
+
+
+def _nozzle(p, unit):
+    """A small cone with its tip at p (8 mm tall)."""
+    hgt, r = 8.0 * unit, 3.0 * unit
+    n = 16
+    t = np.linspace(0, 2 * math.pi, n, endpoint=False)
+    ring = np.column_stack([p[0] + r * np.cos(t), p[1] + r * np.sin(t), np.full(n, p[2] + hgt)])
+    verts = np.vstack([p[None, :], ring]).astype(np.float32)
+    tris = [(0, 1 + i, 1 + (i + 1) % n) for i in range(n)]
+    tris += [(1, 1 + i, 1 + (i + 1) % n) for i in range(1, n - 1)]
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    return sh, batch_for_shader(sh, 'TRIS', {"pos": verts}, indices=tris)
+
+
+def _bed(scene):
+    g = scene.gcg
+    k = _k(scene)
+    bx, by, bz = g.bed_x / k, g.bed_y / k, g.bed_z / k
+    p = printers.get(g.printer_slug)
+    sh_u = gpu.shader.from_builtin('UNIFORM_COLOR')
+    sh_l = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    plate = batch_for_shader(sh_u, 'TRIS', {"pos": [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)]},
+                             indices=[(0, 1, 2), (0, 2, 3)])
+    step = 10.0 / k
+    grid = []
+    x = step
+    while x < bx - 1e-6:
+        grid += [(x, 0, 0), (x, by, 0)]
+        x += step
+    y = step
+    while y < by - 1e-6:
+        grid += [(0, y, 0), (bx, y, 0)]
+        y += step
+    gridb = batch_for_shader(sh_l, 'LINES', {"pos": grid}) if grid else None
+    c = [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0),
+         (0, 0, bz), (bx, 0, bz), (bx, by, bz), (0, by, bz)]
+    box_idx = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+               (0, 4), (1, 5), (2, 6), (3, 7)]
+    box = batch_for_shader(sh_l, 'LINES', {"pos": c}, indices=box_idx)
+    outline = batch_for_shader(sh_l, 'LINES', {"pos": c[:4]}, indices=box_idx[:4])
+    excl = None
+    ex = p.get("exclude") or []
+    if ex:
+        xs = [e[0] / k for e in ex]
+        ys = [e[1] / k for e in ex]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        excl = batch_for_shader(sh_u, 'TRIS', {"pos": [(x0, y0, 0.001), (x1, y0, 0.001),
+                                                        (x1, y1, 0.001), (x0, y1, 0.001)]},
+                                indices=[(0, 1, 2), (0, 2, 3)])
+    a = 15.0 / k
+    axes = batch_for_shader(gpu.shader.from_builtin('POLYLINE_FLAT_COLOR'), 'LINES',
+                            {"pos": [(0, 0, 0), (a, 0, 0), (0, 0, 0), (0, a, 0), (0, 0, 0), (0, 0, a)],
+                             "color": [(1, .25, .25, 1)] * 2 + [(.3, 1, .3, 1)] * 2 + [(.3, .5, 1, 1)] * 2})
+    return {"plate": (sh_u, plate), "grid": (sh_l, gridb), "box": (sh_l, box),
+            "outline": (sh_l, outline), "excl": (sh_u, excl),
+            "axes": (gpu.shader.from_builtin('POLYLINE_FLAT_COLOR'), axes)}
+
+
+def _overhang_batch(scene):
+    """The model's faces coloured by overhang (analysis), slightly lifted
+    off the surface so they do not flicker."""
+    am = state.ANALYSIS_MESH
+    if am is None:
+        return None
+    verts, tris, ang, limit = am["verts"], am["tris"], am["angle"], am["limit"]
+    sel = ang > max(limit - 10.0, 1.0)
+    if not sel.any():
+        return None
+    t = tris[sel]
+    a = verts[t[:, 0]]
+    b = verts[t[:, 1]]
+    c = verts[t[:, 2]]
+    n = np.cross(b - a, c - a)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    lift = n * am["unit"] * 0.05
+    pos = np.stack([a + lift, b + lift, c + lift], axis=1).reshape(-1, 3).astype(np.float32)
+    x = np.clip((ang[sel] - (limit - 10.0)) / (90.0 - (limit - 10.0)), 0, 1)
+    col = np.column_stack([np.ones_like(x) * 0.98, 0.85 - 0.65 * x, 0.15 * (1 - x),
+                           0.35 + 0.45 * x]).astype(np.float32)
+    col = np.repeat(col, 3, axis=0)
+    sh = gpu.shader.from_builtin('SMOOTH_COLOR')
+    return sh, batch_for_shader(sh, 'TRIS', {"pos": pos, "color": col})
+
+
+def _key(scene):
+    g = scene.gcg
+    return (state.VERSION, g.color_by, g.layer_lo, g.layer_hi, g.layer_only,
+            round(g.layer_progress, 4), g.show_travel, g.show_markers, g.show_collisions,
+            g.dim_lower, g.units, g.display, g.effect_index if g.color_by == "MASK" else -1)
+
+
+def _tube_key(scene):
+    g = scene.gcg
+    return (state.VERSION, g.color_by, g.units, g.effect_index if g.color_by == "MASK" else -1)
+
+
+def invalidate():
+    _cache["key"] = None
+    _tube["key"] = None
+    _bed_cache["key"] = None
+    _ovh["key"] = None
+
+
+# --------------------------------------------------------------------------
+# Draw callbacks
+# --------------------------------------------------------------------------
+
+def _polyline(sh, batch, width, colour=None):
+    if batch is None:
+        return
+    region = bpy.context.region
+    sh.bind()
+    sh.uniform_float("viewportSize", (region.width, region.height))
+    sh.uniform_float("lineWidth", width)
+    if colour is not None:
+        sh.uniform_float("color", colour)
+    batch.draw(sh)
+
+
+def _draw_tubes(scene, g):
+    t = _tube
+    if t.get("batch") is None:
+        return False
+    tp = state.FINAL
+    lo, hi, vis, cut = visible_points(scene)
+    sp = t["seg_point"]
+    if not t["monotonic"]:
+        return False
+    # printed segments whose end point is in [first point of lo, cut)
+    first_pt = int(np.argmax(tp.layer >= lo))
+    s0 = int(np.searchsorted(sp, first_pt, side="left"))
+    s1 = int(np.searchsorted(sp, cut, side="left"))
+    if s1 <= s0:
+        return True
+    top_pt = int(np.argmax(tp.layer >= hi))
+    sm = int(np.searchsorted(sp, top_pt, side="left")) if (g.dim_lower and hi > lo) else s0
+    sh = tube_shader()
+    sh.bind()
+    if VIEW_OVERRIDE is not None:          # offscreen renders (tests)
+        pm, vd = VIEW_OVERRIDE
+    else:
+        rd = bpy.context.region_data
+        pm = rd.perspective_matrix
+        vd = rd.view_rotation @ mathutils.Vector((0.0, 0.0, 1.0))
+    sh.uniform_float("viewProjectionMatrix", pm)
+    sh.uniform_float("viewDir", tuple(vd))
+    if sm > s0:
+        sh.uniform_float("dim", 0.45)
+        t["batch"].draw_range(sh, elem_start=s0 * 24, elem_count=(sm - s0) * 24)
+    sh.uniform_float("dim", 1.0)
+    t["batch"].draw_range(sh, elem_start=max(sm, s0) * 24, elem_count=(s1 - max(sm, s0)) * 24)
+    return True
+
+
+def draw_view():
+    scene = bpy.context.scene
+    g = getattr(scene, "gcg", None)
+    if g is None:
+        return
+    try:
+        gpu.state.blend_set('ALPHA')
+        if g.show_bed:
+            key = (g.bed_x, g.bed_y, g.bed_z, g.printer_slug, g.units)
+            if _bed_cache["key"] != key:
+                _bed_cache.update(_bed(scene))
+                _bed_cache["key"] = key
+            b = _bed_cache
+            gpu.state.depth_test_set('LESS_EQUAL')
+            gpu.state.depth_mask_set(False)
+            sh, plate = b["plate"]
+            sh.bind()
+            sh.uniform_float("color", (0.16, 0.17, 0.19, 0.55))
+            plate.draw(sh)
+            sh, ex = b["excl"]
+            if ex is not None:
+                sh.bind()
+                sh.uniform_float("color", (0.85, 0.20, 0.18, 0.45))
+                ex.draw(sh)
+            _polyline(*b["grid"], 1.0, (0.45, 0.47, 0.52, 0.35))
+            _polyline(*b["outline"], 2.0, (0.75, 0.78, 0.85, 0.9))
+            _polyline(*b["box"], 1.2, (0.55, 0.62, 0.75, 0.55))
+            _polyline(*b["axes"], 2.5)
+            gpu.state.depth_mask_set(True)
+        am = state.ANALYSIS_MESH
+        if g.show_overhang_mesh and am is not None and g.source is not None \
+                and g.source.name == am.get("name") \
+                and np.allclose(np.array(g.source.matrix_world), am["matrix"], atol=1e-6):
+            key = (id(state.ANALYSIS_MESH),)
+            if _ovh["key"] != key:
+                _ovh["batch"] = _overhang_batch(scene)
+                _ovh["key"] = key
+            if _ovh.get("batch"):
+                gpu.state.depth_test_set('LESS_EQUAL')
+                gpu.state.depth_mask_set(False)
+                sh, bt = _ovh["batch"]
+                sh.bind()
+                bt.draw(sh)
+        if g.show_overlay and state.FINAL is not None and len(state.FINAL.pos) > 1:
+            tubes = g.display == "EXTRUSION"
+            if tubes:
+                tk = _tube_key(scene)
+                if _tube["key"] != tk:
+                    _tube.clear()
+                    _tube.update(_build_tubes(scene))
+                    _tube["key"] = tk
+            key = _key(scene)
+            if _cache["key"] != key:
+                _cache.update(_build(scene))
+                _cache["key"] = key
+            c = _cache
+            gpu.state.depth_test_set('ALWAYS' if g.on_top else 'LESS_EQUAL')
+            gpu.state.depth_mask_set(True)
+            drawn = False
+            if tubes and not _tube.get("too_many"):
+                # (a path whose layers go up and down is drawn as lines)
+                drawn = _draw_tubes(scene, g)
+            if not drawn and c.get("lines"):
+                _polyline(*c["lines"], g.line_px)
+            if c.get("travel"):
+                _polyline(*c["travel"], 1.0, (0.62, 0.64, 0.70, 0.7))
+            if c.get("nozzle"):
+                sh, bt = c["nozzle"]
+                sh.bind()
+                sh.uniform_float("color", (0.95, 0.35, 0.25, 0.85))
+                bt.draw(sh)
+            gpu.state.depth_test_set('ALWAYS')
+            if c.get("points"):
+                gpu.state.point_size_set(7.0)
+                sh, bt = c["points"]
+                sh.bind()
+                bt.draw(sh)
+            if c.get("coll"):
+                gpu.state.point_size_set(6.0)
+                sh, bt = c["coll"]
+                sh.bind()
+                sh.uniform_float("color", (1.0, 0.1, 0.1, 1.0))
+                bt.draw(sh)
+            gpu.state.point_size_set(1.0)
+    finally:
+        gpu.state.depth_test_set('NONE')
+        gpu.state.depth_mask_set(False)
+        gpu.state.blend_set('NONE')
+
+
+def _rect(sh, x0, y0, x1, y1, colour):
+    b = batch_for_shader(sh, 'TRIS', {"pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]},
+                         indices=[(0, 1, 2), (0, 2, 3)])
+    sh.bind()
+    sh.uniform_float("color", colour)
+    b.draw(sh)
+
+
+def _left_margin(ui):
+    """Clear of the toolbar when it overlaps the viewport."""
+    area = bpy.context.area
+    x = 14 * ui
+    if area is not None:
+        for r in area.regions:
+            if r.type == 'TOOLS' and r.width > 1:
+                x = max(x, r.width + 10 * ui)
+    return x
+
+
+def hud_lines(scene):
+    """The text lines of the HUD (also used by the tests)."""
+    from ..core.gcode import format_duration
+    g = scene.gcg
+    p = printers.get(g.printer_slug)
+    lines = [(f"{p['label']}  {g.bed_x:.0f} x {g.bed_y:.0f} x {g.bed_z:.0f} mm", (0.85, 0.87, 0.92, 1))]
+    tp = state.FINAL
+    if tp is not None and len(tp.pos) and state.EST is not None:
+        e = state.EST
+        nl = int(tp.layer.max()) + 1
+        lines.append((f"{len(tp.pos):,} points  {nl} layers  {format_duration(e['time_s'])}  "
+                      f"{e['filament_g']:.1f} g  {e['filament_mm'] / 1000:.2f} m", (0.75, 0.78, 0.84, 1)))
+        hi = min(g.layer_hi, nl - 1)
+        zs = tp.pos[tp.layer == hi, 2]
+        z = float(zs.max()) if len(zs) else 0.0
+        lt = e["layer_time"][hi] if len(e["layer_time"]) > hi else 0.0
+        move = "" if g.layer_progress >= 0.999 else f"  {g.layer_progress * 100:.0f}% of the layer"
+        lines.append((f"Layer {hi + 1} / {nl}   Z {z:.2f} mm   {format_duration(lt)}{move}",
+                      (0.95, 0.80, 0.45, 1)))
+        for prob in (state.PROBLEMS or [])[:3]:
+            lines.append(("OUTSIDE: " + prob, (1.0, 0.35, 0.3, 1)))
+    if state.STALE:
+        lines.append(("Settings changed - press Slice", (1.0, 0.75, 0.3, 1)))
+    if _tube.get("too_many") and g.display == "EXTRUSION":
+        lines.append((f"Over {TUBE_BUDGET // 1000}k segments: drawn as lines", (0.75, 0.78, 0.84, 1)))
+    return lines
+
+
+def draw_hud(height=None):
+    """Legend and numbers in the bottom-left corner of the viewport."""
+    scene = bpy.context.scene
+    g = getattr(scene, "gcg", None)
+    if g is None or not (g.show_legend and (g.show_overlay or g.show_bed)):
+        return
+    ui = bpy.context.preferences.system.ui_scale or 1.0
+    font = 0
+    blf.size(font, 11 * ui)
+    x = _left_margin(ui)
+    lines = hud_lines(scene)
+    leg = (_tube.get("legend") if g.display == "EXTRUSION" and _tube.get("legend") else
+           _cache.get("legend")) if g.show_overlay else None
+    if state.FINAL is None:
+        leg = None
+    present = []
+    if leg and leg[0] == "FEATURE":
+        pf = set(np.unique(state.FINAL.feature[state.FINAL.printing()]).tolist())
+        present = [(label, col) for i, (code, label, col) in enumerate(FEATURES)
+                   if i in pf and code != "TRAVEL"]
+    line_h = 16 * ui
+    leg_h = 0
+    if leg:
+        leg_h = (len(present) * 15 * ui if leg[0] == "FEATURE" else 30 * ui) + 8 * ui
+    y = 22 * ui + leg_h + line_h * (len(lines) - 1)
+    for txt, col in lines:
+        blf.color(font, *col)
+        blf.position(font, x, y, 0)
+        blf.draw(font, txt)
+        y -= line_h
+    if not leg:
+        return
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    gpu.state.blend_set('ALPHA')
+    y -= 4 * ui
+    mode, a, b = leg
+    if mode == "FEATURE":
+        for label, col in present:
+            _rect(sh, x, y - 2 * ui, x + 12 * ui, y + 8 * ui, (*col, 1))
+            blf.color(font, 0.85, 0.87, 0.92, 1)
+            blf.position(font, x + 18 * ui, y - 1 * ui, 0)
+            blf.draw(font, label)
+            y -= 15 * ui
+    else:
+        w, h = 160 * ui, 10 * ui
+        y -= 4 * ui
+        steps = 32
+        cols = ramp(np.linspace(0, 1, steps))
+        for i in range(steps):
+            _rect(sh, x + w * i / steps, y, x + w * (i + 1) / steps, y + h, (*cols[i], 1))
+        blf.color(font, 0.85, 0.87, 0.92, 1)
+        blf.position(font, x, y - 14 * ui, 0)
+        u = UNITS.get(mode, "")
+        blf.draw(font, f"{a:.3g} {u}")
+        tw = blf.dimensions(font, f"{b:.3g} {u}")[0]
+        blf.position(font, x + w - tw, y - 14 * ui, 0)
+        blf.draw(font, f"{b:.3g} {u}")
+        blf.position(font, x + w + 8 * ui, y, 0)
+        name = {it.identifier: it.name for it in
+                g.bl_rna.properties["color_by"].enum_items}.get(mode, mode)
+        blf.draw(font, name)
+    gpu.state.blend_set('NONE')
+
+
+def register():
+    _handles.append((bpy.types.SpaceView3D.draw_handler_add(draw_view, (), 'WINDOW', 'POST_VIEW'), 'WINDOW'))
+    _handles.append((bpy.types.SpaceView3D.draw_handler_add(draw_hud, (), 'WINDOW', 'POST_PIXEL'), 'WINDOW'))
+
+
+def unregister():
+    for h, r in _handles:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(h, r)
+        except Exception:
+            pass
+    _handles.clear()
+    invalidate()
+    _shader.clear()
