@@ -541,6 +541,8 @@ CLASSES = (GCG_Effect, GCG_Settings, GCG_PrinterEdit)
 
 
 def register():
+    from . import tips
+    tips.apply(CLASSES)
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.gcg = PointerProperty(type=GCG_Settings)

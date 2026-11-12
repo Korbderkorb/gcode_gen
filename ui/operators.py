@@ -854,7 +854,7 @@ class GCG_OT_printer_edit(bpy.types.Operator):
 
 
 class GCG_OT_printer_dialog(bpy.types.Operator):
-    """The printer's settings"""
+    """Edit the printer: build volume, nozzle, firmware, no-print corner and start/end G-code"""
     bl_idname = "gcg.printer_dialog"
     bl_label = "Printer"
     bl_options = {'INTERNAL'}
@@ -1133,7 +1133,7 @@ def output_path(context, ext):
 
 
 class GCG_OT_export(bpy.types.Operator):
-    """Write the print file"""
+    """Write the print file to the folder below, in the chosen export mode. Refused when the path leaves the build volume (see Allow Outside Volume)"""
     bl_idname = "gcg.export"
     bl_label = "Export"
 

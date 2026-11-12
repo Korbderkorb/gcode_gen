@@ -335,8 +335,9 @@ def _carry(base, old, new, follow):
     return old + delta
 
 
-def apply(base, effects, ch, report=None):
-    """Run every enabled effect on a COPY of base, in order."""
+def apply(base, effects, ch, report=None, zhop=None):
+    """Run every enabled effect on a COPY of base, in order. When the effects
+    moved anything up or down, travels are lifted over it (safe_travel)."""
     tp = base.copy()
     for e in effects:
         if not e.get("enabled", True):
@@ -388,9 +389,130 @@ def apply(base, effects, ch, report=None):
             if len(breaks):
                 breaks[0] = True
             tp.pos = _smooth(tp.pos, np.clip(m, 0, 1), breaks, int(e.get("iterations", 4)))
+    if len(tp.pos):
+        _anchor_hops(base, tp)
+    dz = np.abs(tp.pos[:, 2] - base.pos[:, 2]) if len(tp.pos) else np.zeros(0)
+    if len(dz) and dz.max() > 1e-6:
+        raised = safe_travel(tp, zhop, lift=float(dz.max()))
+        if report is not None:
+            report["raised_travels"] = raised
     if report is not None:
         report["moved"] = float(np.linalg.norm(tp.pos - base.pos, axis=1).max()) if len(tp.pos) else 0.0
     return tp
+
+
+def travel_runs(tp):
+    """(first, last) point index of every run of travel segments: point
+    first-1 is where the travel leaves, point last is where it lands."""
+    tr = tp.travel.copy()
+    if len(tr):
+        tr[0] = False
+    d = np.diff(np.concatenate([[0], tr.astype(np.int8), [0]]))
+    return list(zip(np.nonzero(d == 1)[0].tolist(), (np.nonzero(d == -1)[0] - 1).tolist()))
+
+
+def _hop_anchors(base):
+    """(hop point indices, the run end each stands above). Cached per BASE."""
+    key = ("anchors", id(base), len(base.pos))
+    if _cache.get("anchors_key") == key:
+        return _cache["anchors"]
+    hi, an = [], []
+    for a, b in travel_runs(base):
+        if a == 0 or b <= a:
+            continue
+        idx = np.arange(a, b)
+        xy = base.pos[idx, :2]
+        at_start = np.all(np.abs(xy - base.pos[a - 1, :2]) < 1e-9, axis=1)
+        at_end = np.all(np.abs(xy - base.pos[b, :2]) < 1e-9, axis=1) & ~at_start
+        hi += [idx[at_start], idx[at_end]]
+        an += [np.full(int(at_start.sum()), a - 1), np.full(int(at_end.sum()), b)]
+    res = (np.concatenate(hi).astype(np.int64) if hi else np.zeros(0, np.int64),
+           np.concatenate(an).astype(np.int64) if an else np.zeros(0, np.int64))
+    _cache["anchors_key"] = key
+    _cache["anchors"] = res
+    return res
+
+
+def _anchor_hops(base, tp):
+    """Lift points stand straight above the point a travel leaves from or
+    lands on; effects move those points (fuzzy skin, textures) but not the
+    lift points, so they are carried along here (XY only: their height is
+    the travel's own)."""
+    hi, an = _hop_anchors(base)
+    if len(hi):
+        tp.pos[hi, :2] = tp.pos[an, :2]
+
+
+def safe_travel(tp, zhop=None, clearance=None, lift=0.0):
+    """Lift travels over what is already printed. Effects that move lines up
+    (Z offset, non-planar displacement) can put printed lines above the
+    height a travel was planned at. For every travel, the highest printed
+    point near its way across (within 'clearance' of the line, printed
+    before it) is found, and the travel's lift points are raised to clear it
+    by zhop. Only the lift points move (the point count stays), so the
+    landing and the printed path are untouched. Returns how many travels
+    were raised."""
+    n = len(tp.pos)
+    if n < 3:
+        return 0
+    zhop = float(tp.meta.get("zhop", 0.4) if zhop is None else zhop)
+    zhop = max(zhop, 0.2)
+    w = _line_width(tp)
+    clearance = max(2.0 * w, 1.0) if clearance is None else float(clearance)
+    pr = tp.printing()
+    pidx = np.nonzero(pr)[0]
+    if len(pidx) == 0:
+        return 0
+    P = tp.pos
+    lay = tp.layer.astype(np.int64)
+    # printed points by layer (index ranges into pidx, layers ascend)
+    order = np.argsort(lay[pidx], kind="stable")
+    pl = pidx[order]
+    nl = int(lay.max()) + 1
+    starts = np.searchsorted(lay[pl], np.arange(nl + 1))
+    hmed = max(float(np.median(tp.height[pidx])), 0.05)
+    span = int(np.ceil((abs(lift) + 2.0 * zhop) / hmed)) + 2
+    raised = 0
+    for a, b in travel_runs(tp):
+        if a == 0:
+            continue
+        hops = np.arange(a, b)          # the lift / cross points (not the landing)
+        if len(hops) == 0:
+            continue
+        path = P[a - 1:b + 1]
+        z_way = float(path[:, 2].min())
+        # which layers can stand above this travel: the ones near it
+        L = int(lay[b])
+        lo_l, hi_l = max(L - span, 0), min(L + 1, nl)
+        cand = pl[starts[lo_l]:starts[hi_l]]
+        cand = cand[cand < a]
+        if len(cand) == 0:
+            continue
+        cand = cand[P[cand, 2] > z_way - zhop]
+        if len(cand) == 0:
+            continue
+        # distance of the candidates to the travel's way across (XY)
+        A = path[:-1, :2]
+        B = path[1:, :2]
+        q = P[cand, :2]
+        d = np.full(len(cand), np.inf)
+        for s0, s1 in zip(A, B):
+            e = s1 - s0
+            L2 = float(e @ e)
+            t = np.clip(((q - s0) @ e) / L2, 0.0, 1.0) if L2 > 1e-12 else np.zeros(len(q))
+            d = np.minimum(d, np.hypot(*(q - (s0 + t[:, None] * e)).T))
+        near = d <= clearance
+        if not near.any():
+            continue
+        need = float(P[cand[near], 2].max()) + zhop
+        cur = float(P[hops, 2].min())
+        if need <= cur + 1e-6:
+            continue
+        # raise: the lift points go up to 'need' (vertical out, across, and
+        # straight down onto the landing)
+        P[hops, 2] = np.maximum(P[hops, 2], need)
+        raised += 1
+    return raised
 
 
 # --------------------------------------------------------------------------

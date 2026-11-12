@@ -675,7 +675,7 @@ def apply_effects(scene):
     eds = effect_dicts(scene)
     ensure_channels(scene, eds)
     rep = {}
-    state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep)
+    state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep, zhop=scene.gcg.zhop)
     state.SLICE_INFO["moved"] = rep.get("moved", 0.0)
     write_object(scene, state.RESULT)
     refresh_final(scene)

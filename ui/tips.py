@@ -1,0 +1,495 @@
+"""Tooltips: what every setting does, in plain words.
+
+Blender shows a property's name and then its description. A description
+that only repeats the name tells nobody anything, so every setting gets one
+here: what it does, when to change it, and a typical value. They are put on
+the properties before registration (apply()), so props.py stays readable
+and this file is the one place to edit the wording.
+
+TIPS:  class name -> {property: description}
+ENUMS: class name -> {property: {item: description}}
+"""
+
+TIPS = {
+    "GCG_Settings": {
+        # ---- 1 printer
+        "printer": "The printer you print on. It sets the build volume, the nozzle, the firmware "
+                   "flavour and the start/end G-code",
+        "bed_x": "Width of the build plate (X), in mm. Set by the printer; change it only for a "
+                 "custom machine",
+        "bed_y": "Depth of the build plate (Y), in mm. Set by the printer; change it only for a "
+                 "custom machine",
+        "bed_z": "Highest printable height (Z), in mm. The export refuses paths that go above it",
+        "nozzle_diameter": "Diameter of the nozzle's hole, in mm (usually 0.4). With 'Width from "
+                           "Nozzle' on, the line width follows it",
+        "units": "How long one Blender unit is. GCODE GEN works in millimetres: '1 unit = 1 mm' "
+                 "is the simplest; pick the others if your model was made in cm or m",
+        "filament": "The material. Picking one fills in sensible temperatures, fan, density and "
+                    "max flow for it",
+        "filament_diameter": "Diameter of the filament on the spool, in mm (1.75 almost "
+                             "everywhere). Used to turn line volume into extruder movement",
+        "filament_density": "Weight of the material in g/cm³ (PLA ~1.24, PETG ~1.27). Only used "
+                            "for the weight estimate",
+        "filament_colour": "Colour of the filament: the model is drawn in it in the printer "
+                           "picture, and Bambu .gcode.3mf files show it",
+        "nozzle_temp": "Nozzle temperature for all layers after the first, in °C",
+        "nozzle_temp_first": "Nozzle temperature for the first layer, in °C (often a few degrees "
+                             "hotter for better bed adhesion)",
+        "bed_temp": "Bed temperature after the first layer, in °C",
+        "bed_temp_first": "Bed temperature for the first layer, in °C",
+        "fan_speed": "Part-cooling fan power once it is on (100% = full). PLA likes it high, "
+                     "ABS/ASA low or off",
+        "fan_first_layer": "The layer the fan switches on at (counted from 0). 1 = off for the "
+                           "first layer, which helps it stick",
+        "max_volumetric": "The most plastic the hot end can melt per second, in mm³/s (PLA on a "
+                          "standard hot end ~15-20). Moves that would need more are slowed down. "
+                          "0 = no limit",
+        # ---- 2 analyze / 3 settings
+        "source": "The model to slice. Any mesh (also with modifiers), a curve for Authored "
+                  "Path, or a point cloud for Point Lattice",
+        "mode": "How the model is turned into a path. Each mode draws a sketch above its "
+                "settings",
+        "layer_height": "Height of each layer, in mm. Smaller = finer surface but longer print. "
+                        "Typical: half the nozzle diameter (0.2 for 0.4)",
+        "first_layer_height": "Height of the first layer, in mm. A bit thicker than the others "
+                              "(e.g. 0.25) evens out a slightly uneven bed",
+        "auto_width": "Use a line width that matches the nozzle (about 1.1 x its diameter). Turn "
+                      "off to set the width yourself",
+        "line_width": "Width of a printed line, in mm. Usually a little wider than the nozzle "
+                      "(0.45 for 0.4). Wider = stronger and faster, narrower = finer detail",
+        "point_spacing": "Distance between the path's points, in mm. Textures can only move the "
+                         "points that exist: use 0.3-0.5 for fuzzy skin, more for plain prints "
+                         "(smaller files)",
+        "walls": "How many lines form the wall. 2 is normal; more makes the part stronger and "
+                 "hides infill. In Shell mode the walls are all there is",
+        "wall_order": "Which wall of a layer prints first. Inner First gives a cleaner outer "
+                      "surface; Outer First gives more exact outer dimensions",
+        "top_layers": "Number of solid layers that close the top of the part (Solid mode). "
+                      "3-5 hide the infill underneath",
+        "bottom_layers": "Number of solid layers at the bottom. In Shell and Spiral mode: 0 = "
+                         "open bottom (a tube), 3 or more = a closed floor",
+        "infill_percent": "How much of the inside is filled, in %. 10-20% for most parts, more "
+                          "for strength. 100% = solid",
+        "infill_pattern": "The shape of the infill lines inside the part",
+        "infill_angle": "Direction of the infill lines, in degrees",
+        "infill_overlap": "How far infill reaches into the innermost wall, as a share of the "
+                          "line width (0.15 = 15%). More = better bond, too much = bulges",
+        "close_gaps": "A mesh with holes (not watertight) gives open sections. Gaps up to this "
+                      "size (mm) are bridged so no layer is lost. Fix the mesh if this is high",
+        "adhesion": "Extra lines on the first layer around the part: a skirt primes the nozzle, "
+                    "a brim helps the part stay on the bed",
+        "skirt_loops": "How many loops the skirt has. 1-2 is enough to get the plastic flowing",
+        "skirt_distance": "Gap between the skirt and the part (or its brim), in mm",
+        "brim_lines": "How many lines wide the brim is. More = holds better on small or tall "
+                      "parts; the panel shows the brim width",
+        "brim_gap": "Small gap between brim and part, in mm, so the brim breaks off cleanly. "
+                    "0 = touching (holds best)",
+        "seam": "Where each layer's loop starts and ends. That spot leaves a small mark: line "
+                "it up, hide it at the back or in a corner, or scatter it",
+        "seam_object": "The seam goes to the point nearest this object (an Empty works well)",
+        "corner_deg": "When the path's points are spread evenly, corners sharper than this angle "
+                      "(degrees) keep their exact point, so a box stays a box",
+        "z_start": "Start the first layer at this height (mm) instead of at the model's base: "
+                   "for printing onto something already on the bed",
+        "use_z_start": "Start the print higher than the model's base (print onto an object)",
+        "flat_top": "Finish the spiral with one flat round, so the rim is level instead of "
+                    "ending in a step",
+        "taper_end": "Let the flow fade out over the last round, so the spiral does not end in "
+                     "a blob",
+        "use_mesh_normals": "Read vertex groups, attributes and the surface direction from the "
+                            "model for the effects. Off: effects that need them do nothing "
+                            "(faster)",
+        "auto_slice": "Slice again automatically whenever a slicing setting or the model "
+                      "changes. Off: press Slice yourself (better for heavy models)",
+        # ---- speeds
+        "speed_base": "The speed that counts as 100% in the Geometry Only / Reference File "
+                      "exports (the merger's format), in mm/s. Other speeds are written relative "
+                      "to it",
+        "speed_outer": "Speed of the outer wall, in mm/s. Slower = nicer visible surface",
+        "speed_wall": "Speed of the inner walls, in mm/s",
+        "speed_spiral": "Speed of the spiral in vase mode, in mm/s",
+        "speed_first": "Speed of everything on the first layer, in mm/s. Slow (15-30) so it "
+                       "sticks well",
+        "speed_solid": "Speed of solid top and bottom layers, in mm/s",
+        "speed_infill": "Speed of the sparse infill, in mm/s (hidden inside, so it can be fast)",
+        "travel_speed": "Speed of moves that do not print, in mm/s",
+        "use_min_layer_time": "Slow down whole layers that would print faster than the time "
+                              "below. Off for normal FDM printing (every line at its set "
+                              "speed). On for liquid, clay or paste, where a layer must firm up "
+                              "before the next one lands on it",
+        "min_layer_time": "Each layer takes at least this long, in seconds. Faster layers are "
+                          "slowed down as a whole",
+        "min_speed": "Layer-time slowing never goes below this speed, in mm/s",
+        "overhang_slowdown": "Print lines slower the more they hang out over the layer below, "
+                             "so they have time to cool and do not droop",
+        "overhang_speed": "Speed of a line with nothing at all below it, in mm/s. Lines that "
+                          "hang out only partly print between this and their normal speed",
+        "overhang_threshold": "How much of a line must hang out before it slows down, as a "
+                              "share of the line width (25% = a quarter of the line in the air)",
+        "texture_overhang_slowdown": "Measure the overhangs again after the effects ran: a "
+                                     "texture pushed out past the layer below makes new "
+                                     "overhangs. Those print at their own speed below",
+        "texture_overhang_speed": "Speed of a texture line with nothing below it, in mm/s",
+        "texture_overhang_threshold": "How much of a texture line must hang out before it "
+                                      "slows down, as a share of the line width",
+        "max_speed": "No move prints faster than this, in mm/s (your printer's safe limit)",
+        "global_flow": "Multiplies all extrusion (1.0 = as calculated). Raise a little if lines "
+                       "have gaps, lower if they bulge",
+        "speed_factor": "Multiplies all printing speeds at once (1.0 = as set). Quick way to "
+                        "print everything slower or faster",
+        # ---- retraction & travel
+        "retract_travel": "Pull the filament back a little before a travel, so it does not "
+                          "ooze strings across the part",
+        "retract_length": "How far the filament is pulled back, in mm (direct drive ~0.8, "
+                          "Bowden ~4-6)",
+        "retract_speed": "How fast the filament is pulled back, in mm/s",
+        "deretract_speed": "How fast the filament is pushed forward again before printing "
+                           "resumes, in mm/s",
+        "retract_min_dist": "Travels shorter than this (mm) do not retract (short hops ooze "
+                            "very little)",
+        "zhop": "Lift the nozzle by this much (mm) during longer travels, so it does not drag "
+                "across printed parts. Travels are also lifted higher where effects raised "
+                "the lines below them",
+        "hop_min": "Only travels longer than this (mm) lift the nozzle. Short moves inside a "
+                   "part stay down",
+        "pause_retract": "Pull the filament back during pauses (dwells), so it does not ooze "
+                         "while the nozzle waits",
+        "pause_retract_length": "How far the filament is pulled back on a pause, in mm",
+        "pause_retract_min_ms": "Only pauses at least this long (ms) retract",
+        "retract_override": "With a reference file, use the retraction above instead of the "
+                            "one in the reference",
+        # ---- wireframe
+        "wire_height": "Vertical distance between two rings, in mm. The zig-zag struts span "
+                       "this height",
+        "wire_segments": "How many zig-zag struts go around between two rings",
+        "dwell_ms": "How long the nozzle waits at each top point so the strand can cool and "
+                    "stand, in ms",
+        "strand_width": "Width of a wireframe strand, in mm (for the extrusion amount)",
+        "speed_ring": "Speed of the horizontal rings, in mm/s",
+        "speed_strut": "Speed of the struts printed into the air, in mm/s. Slow, so they set "
+                       "while printing",
+        "ring_flow": "Extrusion multiplier for the rings (1.0 = normal)",
+        "strut_flow": "Extrusion multiplier for the struts in the air (1.0 = normal)",
+        "reorder": "Start every ring at the same angle, so the struts line up from ring to "
+                   "ring",
+        "wire_mode": "The pattern the lattice is printed in",
+        "neighbors": "How many nearby points each point connects to. More = denser lattice, "
+                     "more collisions to check",
+        "triangulate": "Connect the points into triangles (a stiffer lattice)",
+        "tol": "Points whose height differs less than this (mm) count as one band of the "
+               "lattice",
+        "clearance": "How far above the highest printed point the nozzle moves when it leaves "
+                     "a band, in mm",
+        "nozzle_profile": "The shape of your hot end, for the collision check: pairs of height "
+                          "above the nozzle tip and radius, in mm, e.g. '0,0.5, 2,4, 10,15'. "
+                          "Measure your own",
+        "check_collisions": "Check that the hot end does not hit struts already printed, and "
+                            "mark the spots where it would",
+        # ---- authored path
+        "attr_flow": "Name of the point attribute on your curve/mesh that sets the flow "
+                     "(1.0 = normal)",
+        "attr_speed": "Name of the point attribute that sets the speed",
+        "attr_pause": "Name of the point attribute that sets a pause in ms (-1 = wait for "
+                      "confirmation)",
+        "attr_travel": "Name of the point attribute that marks travel points (1 = do not "
+                       "print to here)",
+        "curve_speed_is_factor": "On: the speed attribute multiplies the base speed (1.0 = "
+                                 "normal). Off: it is the speed in mm/s",
+        # ---- effects / preview
+        "effects_live": "Re-run the effect stack right away whenever an effect changes",
+        "color_by": "What the toolpath's colours show in the viewport",
+        "display": "How the toolpath is drawn in the viewport",
+        "layer_lo": "Lowest layer shown: hide the layers below it",
+        "layer_hi": "Highest layer shown: scroll through the print",
+        "layer_scrub": "Drag to scroll through the layers",
+        "layer_only": "Show just the current layer, nothing below it",
+        "layer_progress": "Follow the nozzle through the current layer: 0% = start of the "
+                          "layer, 100% = finished",
+        "play_speed": "How fast Play runs, as a multiple of the real print time",
+        "tool_on": "GCODE GEN in the viewport: print volume, toolpath, slice button and layer "
+                   "bar. Turn off to leave the viewport clean when you are not slicing",
+        "show_hud": "Show the slice button and the layer bar in the viewport",
+        "show_overlay": "Show the sliced toolpath in the viewport",
+        "show_overhang_mesh": "Colour the model's faces by how much they overhang (from "
+                              "Analyze): red needs support or a slower speed",
+        "show_travel": "Show the moves that do not print (thin grey lines), including the lift "
+                       "at each layer change",
+        "show_bed": "Show the build plate and the print volume",
+        "show_markers": "Show where the nozzle pauses (dots)",
+        "show_collisions": "Show where the hot end would hit printed struts (red dots)",
+        "show_legend": "Show what the colours mean, in the corner of the viewport",
+        "line_px": "Thickness of the toolpath lines on screen, in pixels (Lines display)",
+        "dim_lower": "Draw the layers below the current one darker, so the current layer "
+                     "stands out",
+        "on_top": "Draw the toolpath through the model, so you can see it even inside",
+        # ---- export
+        "export_mode": "What kind of file the export writes",
+        "gcode_3mf": "For Bambu printers: pack the G-code into a .gcode.3mf (with preview "
+                     "image), which the printer and Bambu Studio open directly",
+        "output_dir": "Folder the files are written to ('//' = next to the .blend file)",
+        "file_name": "File name of the export (empty = the model's name)",
+        "reference_path": "A file you sliced for this printer in your normal slicer. Its start, "
+                          "end and calibration are kept and your toolpath is put in between",
+        "bed_leveling": "Probe the bed before printing (automatic bed leveling). Turn off to "
+                        "save time when the bed was just leveled",
+        "purge": "Print a short line at the edge of the bed before the part, to get the "
+                 "plastic flowing",
+        "origin_object": "After the start sequence, drive to this object and wait: place "
+                         "something on the bed there to print onto it",
+        "origin_confirm": "At the 0-Point, wait until you confirm on the printer (instead of a "
+                          "fixed time)",
+        "origin_pause_ms": "At the 0-Point, wait this long (ms) before printing",
+        "pause_gcode": "The command used for pauses that wait for you (empty = the printer's "
+                       "own, e.g. M400 U1 on Bambu)",
+        "start_text": "Your own start G-code, from a text block (replaces the printer's)",
+        "end_text": "Your own end G-code, from a text block (replaces the printer's)",
+        "allow_outside": "Export even when the path leaves the build volume or prints into the "
+                         "purge corner. Only if you know the printer can reach there",
+    },
+    "GCG_Effect": {
+        "type": "What this effect changes on the path",
+        "mask": "Where the effect works: everywhere, or only where a painted group, an "
+                "attribute, an object's distance, a height range or some layers say so",
+        "mask_name": "The vertex group or attribute of the model that says where the effect "
+                     "works (1 = full effect, 0 = none)",
+        "invert": "Swap where and where not: the effect works where the weight is low",
+        "strength": "How strongly the effect works overall (1.0 = fully, 0 = off)",
+        "remap_lo": "Weights at or below this count as 0 (no effect): cuts off faint painting",
+        "remap_hi": "Weights at or above this count as 1 (full effect): reach full strength "
+                    "with lighter painting",
+        "gamma": "Shapes the weights: above 1 the effect stays weak longer and rises sharply, "
+                 "below 1 it rises quickly",
+        "features": "Which kinds of lines the effect touches (outer wall, inner walls, infill, "
+                    "...). Shift-click to pick several",
+        "attractor": "The object whose distance controls the effect (an Empty works well): "
+                     "full effect at it, none at the radius",
+        "radius": "How far the attractor reaches, in mm",
+        "falloff": "How the effect fades from the attractor out to the radius",
+        "attractor_3d": "Measure the distance in 3D. Off: only across (XY), the same at every "
+                        "height",
+        "z_from": "Height (mm) where the effect starts (0 below)",
+        "z_to": "Height (mm) where the effect is at full strength",
+        "layer_from": "First layer the effect works on",
+        "layer_to": "Last layer the effect works on",
+        "pattern": "The shape of the effect along the path",
+        "amount": "How much: a distance in mm for Displace and Z Offset, a multiplier at full "
+                  "weight for Flow, Speed and Line Width (1.5 = +50%), milliseconds for Pause",
+        "follow": "What the walls behind the textured outer wall do",
+        "direction": "Which way Displace moves the points",
+        "bias": "Whether the pattern pushes outwards, inwards or both ways",
+        "scale": "Size of the pattern in mm: the noise grain, or the wavelength along the path. "
+                 "Fuzzy skin ~0.3-0.5",
+        "count": "How many waves go once around the object. Whole numbers line up from layer "
+                 "to layer into ribs",
+        "wave_along": "Count the waves along the path (mm) or around the object (ribs)",
+        "phase": "Shifts the wave sideways (degrees)",
+        "layer_shift": "Turns the wave a little more on every layer: ribs become a twist, "
+                       "two effects with opposite shifts a braid",
+        "seed": "Another seed gives another random pattern with the same look",
+        "octaves": "Layers of finer noise added on top (1 = smooth blobs, 4 = rough and "
+                   "detailed)",
+        "image": "The image that drives the effect: bright = full effect, dark = none. Mapped "
+                 "with the model's UVs",
+        "uv_map": "Which UV map of the model places the image",
+        "texture": "The Blender texture that drives the effect (Clouds, Voronoi, ...)",
+        "tex_scale": "Size of the texture: texture units per mm (smaller = bigger pattern)",
+        "threshold": "A pause is placed where the weight reaches this value",
+        "min_gap": "At least this much path (mm) between two pauses",
+        "confirm": "The printer waits until you confirm, instead of a fixed time",
+        "iterations": "How many times the smoothing runs (more = smoother)",
+        "enabled": "Turn this effect on or off",
+        "name": "Name of this effect in the list",
+    },
+    "GCG_PrinterEdit": {
+        "label": "Name of the printer in the list",
+        "vendor": "Maker: printers are grouped by it in the list",
+        "bed_x": "Width of the build plate (X), in mm",
+        "bed_y": "Depth of the build plate (Y), in mm",
+        "height": "Highest printable height (Z), in mm",
+        "nozzle": "Nozzle diameter, in mm",
+        "firmware": "The firmware flavour: decides commands for pauses, fans, progress",
+        "model_id": "Bambu only: the printer's model id for .gcode.3mf files (e.g. C12 for the "
+                    "P1S), so the printer accepts the file",
+        "use_exclude": "A rectangle on the bed that must stay free (purge chute, cutter): "
+                       "the export refuses paths that print into it",
+        "ex_x0": "Left edge of the no-print rectangle, in mm",
+        "ex_y0": "Front edge of the no-print rectangle, in mm",
+        "ex_x1": "Right edge of the no-print rectangle, in mm",
+        "ex_y1": "Back edge of the no-print rectangle, in mm",
+        "start_text": "The start G-code: heating, homing, purge. Runs before the print",
+        "end_text": "The end G-code: cooling, parking, motors off. Runs after the print",
+    },
+}
+
+ENUMS = {
+    "GCG_PrinterEdit": {
+        "firmware": {"bambu": "Bambu Lab printers (X1, P1, A1, H2): Bambu's own commands, "
+                              ".gcode.3mf files",
+                     "marlin": "Marlin: most Creality, Elegoo, Anycubic, Sovol and other "
+                               "printers",
+                     "klipper": "Klipper: Voron, Elegoo Neptune 4, Sovol SV08, QIDI and "
+                                "other Klipper machines",
+                     "prusa_buddy": "Prusa MK4, MINI, XL, CORE One (Buddy board)",
+                     "prusa_einsy": "Prusa MK3 and older (Einsy board)",
+                     "rrf": "RepRapFirmware: Duet boards"},
+    },
+    "GCG_Settings": {
+        "units": {"MM": "1 Blender unit = 1 mm: the model's numbers are millimetres "
+                        "(recommended)",
+                  "SCENE": "Follow the scene's unit settings (Scene Properties > Units)",
+                  "CM": "1 Blender unit = 1 cm: a model 10 units tall prints 100 mm tall",
+                  "M": "1 Blender unit = 1 m: a model 0.1 units tall prints 100 mm tall"},
+        "filament": {"PLA": "Easy, stiff, low warp. ~210 °C, bed 60 °C, fan full",
+                     "PETG": "Tougher and a bit flexible. ~240 °C, bed 70-80 °C, fan medium",
+                     "ABS": "Heat resistant, warps: needs an enclosure. ~250 °C, bed 100 °C, "
+                            "little fan",
+                     "ASA": "Like ABS but UV resistant (outdoors). ~250 °C, bed 100 °C",
+                     "TPU": "Rubbery and flexible. Print slowly. ~225 °C",
+                     "PA": "Nylon: strong and tough, absorbs water (keep dry). ~270 °C",
+                     "PVA": "Dissolves in water: for supports",
+                     "CUSTOM": "Your own values below"},
+        "mode": {"SPIRAL": "Vase mode: one seamless spiral up the outer wall, one line thick. "
+                           "Fast, no seam, open top",
+                 "SHELL": "Flat layers of walls only, as many as 'Walls' says. The mode for "
+                          "textured shells and vases with thicker walls",
+                 "SOLID": "A normal slicer print: walls, solid top and bottom, infill inside",
+                 "WIRE_RINGS": "Wireframe: horizontal rings every few mm, joined by zig-zag "
+                               "struts printed into the air",
+                 "WIRE_LATTICE": "Wireframe through the model's points (or a point cloud): "
+                                 "a 3D lattice printed into the air",
+                 "CURVE": "Your curve or edge chain IS the toolpath. Point attributes set "
+                          "flow, speed, pauses and travels (Geometry Nodes can make them)"},
+        "wall_order": {"INNER_FIRST": "Inner walls first, outer last: the outer wall leans "
+                                      "on the inner ones, cleaner surface",
+                       "OUTER_FIRST": "Outer wall first: more exact outer size, can be "
+                                      "rougher on overhangs"},
+        "infill_pattern": {"RECTILINEAR": "Parallel lines, turned 90° every layer. Fast, "
+                                          "good all-round",
+                           "GRID": "Lines in both directions on every layer. Stronger; the "
+                                   "nozzle crosses its own lines",
+                           "TRIANGLES": "Three directions 60° apart: stiff in the plane",
+                           "CUBIC": "Three directions that shift with height into 3D cubes: "
+                                    "strong in every direction",
+                           "GYROID": "Smooth waves, equally strong in every direction; "
+                                     "looks great through clear material",
+                           "CONCENTRIC": "Rings that follow the outline: for flexible parts",
+                           "LINES": "One direction on every layer: fastest, weakest"},
+        "adhesion": {"NONE": "Nothing extra around the part",
+                     "SKIRT": "Loops around the part, not touching it: primes the nozzle and "
+                              "shows the first layer is good",
+                     "BRIM": "Lines touching the part on the first layer: more grip, against "
+                             "warping and for small feet",
+                     "BOTH": "A brim on the part and a skirt around that"},
+        "seam": {"NEAREST": "Every layer starts where the last one did: the seam is one tidy "
+                            "line up the part",
+                 "SHORTEST": "Every layer starts where the nozzle happens to be: fastest, the "
+                             "seam spots scatter",
+                 "REAR": "Every layer starts at the back (largest Y), out of sight from the "
+                         "front",
+                 "SHARPEST": "Hidden in the sharpest inward corner of each layer",
+                 "RANDOM": "A random spot on every layer: no seam line, small dots all over",
+                 "OBJECT": "Nearest to the Seam Object you pick"},
+        "wire_mode": {"TRUSS": "Triangles between the bands, like a bridge truss: the most "
+                               "reliable to print (recommended)",
+                      "ZIGZAG": "Square waves with bridges in the air",
+                      "SPIKE": "Single strands standing up like bristles",
+                      "SPIKE_RETRACE": "Shows a collision on purpose. Do not print",
+                      "LATTICE": "Walks the whole point graph. Experimental"},
+        "color_by": {"FEATURE": "What each line is: outer wall, inner wall, infill, skirt, ...",
+                     "SPEED": "Real print speed after every slowdown, mm/s",
+                     "FLOW": "Extrusion multiplier (1.0 = normal)",
+                     "VOLUMETRIC": "Plastic melted per second, mm³/s: find spots that ask "
+                                   "too much of the hot end",
+                     "WIDTH": "Line width, mm",
+                     "HEIGHT": "Height above the bed, mm",
+                     "LAYER_TIME": "How long each layer takes: short layers may not cool",
+                     "DISPLACE": "How far the effects moved each point, mm",
+                     "MASK": "Where the selected effect works (its weight 0-1)",
+                     "OVERHANG": "How much of each line hangs in the air, % (the model's own "
+                                 "and the texture's)"},
+        "display": {"EXTRUSION": "Lines as wide and tall as they print, like a slicer preview",
+                    "LINES": "Thin lines: fastest for very big paths"},
+        "export_mode": {"STANDALONE": "Complete G-code made by GCODE GEN: heat, home, purge, "
+                                      "your path, end. For any printer",
+                        "REFERENCE": "Your path put into a file you sliced in your usual "
+                                     "slicer: keeps the printer's own start, calibration and "
+                                     "end (best for Bambu)",
+                        "GEOMETRY": "Only the path, as the ;GH file the CustomGcode merger "
+                                    "reads"},
+    },
+    "GCG_Effect": {
+        "type": {"DISPLACE": "Move the points sideways (or along X, Y, Z): fuzzy skin, ribs, "
+                             "textures",
+                 "FLOW": "Extrude more or less plastic: thicker or thinner lines where it acts",
+                 "SPEED": "Print faster or slower where it acts",
+                 "PAUSE": "Stop and wait at points: to let strands cool, or for you",
+                 "ZOFFSET": "Move points up and down: non-planar, wavy layers. Travels are "
+                            "lifted over what this raises",
+                 "WIDTH": "Make lines wider or narrower (the extrusion follows)",
+                 "SMOOTH": "Calm a jagged path by evening out its points"},
+        "mask": {"ALL": "The whole path (only 'Acts On' limits it)",
+                 "VGROUP": "Where a vertex group is painted on the model (Weight Paint)",
+                 "ATTRIBUTE": "Where a float or colour attribute of the model says so: "
+                              "Geometry Nodes can make it",
+                 "ATTRACTOR": "Near an object: full effect at it, fading out to the radius",
+                 "HEIGHT": "A ramp from one height to another",
+                 "LAYERS": "Only a range of layers"},
+        "pattern": {"CONSTANT": "The same everywhere: only the 'Where' weight shapes it",
+                    "NOISE": "Rough and random from point to point: fuzzy skin",
+                    "SMOOTH_NOISE": "Soft, organic blobs (3D noise)",
+                    "WAVE": "A smooth sine wave along the path or around the object",
+                    "ZIGZAG": "A sharp triangle wave",
+                    "SQUARE": "A wave that jumps between in and out",
+                    "IMAGE": "An image on the model's UVs: bright = full effect",
+                    "TEXTURE": "A Blender procedural texture sampled at each point"},
+        "follow": {"SKIN": "Only the lines the effect acts on move. The inner walls keep the "
+                           "model's shape and support the textured skin (the usual fuzzy skin)",
+                   "WALLS": "Every inner wall moves with the outer wall next to it: all walls "
+                            "carry the texture, stay parallel and never cross",
+                   "ALL": "Inner walls follow, and the infill ends that meet them move too"},
+        "direction": {"NORMAL": "Straight out of the wall, level (the usual for textures)",
+                      "MESH_NORMAL": "Along the model's surface direction: tilted on slopes",
+                      "RADIAL": "Away from the centre of each layer",
+                      "Z": "Up and down", "X": "Along X", "Y": "Along Y"},
+        "bias": {"BOTH": "The pattern pushes out and pulls in",
+                 "OUT": "Only outwards (the wall gets thicker, never thinner)",
+                 "IN": "Only inwards"},
+        "wave_along": {"PATH": "Wavelength in mm along the path",
+                       "ANGLE": "A whole number of waves around the object: ribs that line "
+                                "up from layer to layer"},
+        "falloff": {"SMOOTH": "Eases in and out", "LINEAR": "Even fade",
+                    "SHARP": "Strong close to the attractor, drops quickly",
+                    "CONSTANT": "Full strength inside the radius, nothing outside"},
+        "features": {"OUTER": "The visible outer wall", "INNER": "The walls behind it",
+                     "SPIRAL": "The vase-mode spiral", "RING": "Wireframe rings",
+                     "STRUT": "Wireframe struts", "CUSTOM": "An authored path",
+                     "INFILL": "Sparse infill", "SOLID": "Solid top / bottom layers"},
+    },
+}
+
+
+def _with_tips(items, tips):
+    out = []
+    for it in items:
+        it = tuple(it)
+        if len(it) >= 3 and it[0] in tips:
+            it = (it[0], it[1], tips[it[0]]) + it[3:]
+        out.append(it)
+    return out
+
+
+def apply(classes):
+    """Put the descriptions on the classes' property annotations (before
+    they are registered)."""
+    for cls in classes:
+        tips = TIPS.get(cls.__name__, {})
+        enums = ENUMS.get(cls.__name__, {})
+        ann = getattr(cls, "__annotations__", {})
+        for name, prop in ann.items():
+            kw = getattr(prop, "keywords", None)
+            if kw is None:
+                continue
+            if name in tips:
+                kw["description"] = tips[name]
+            if name in enums and isinstance(kw.get("items"), (list, tuple)):
+                kw["items"] = _with_tips(kw["items"], enums[name])

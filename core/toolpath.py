@@ -172,10 +172,20 @@ class Builder:
             # down; only travels long enough to drag across the part lift.
             hop = self.d.get("zhop", 0.0) if dist >= self.d.get("hop_min", 2.0) else 0.0
         pts = []
+        dz = p[2] - self.last[2]
+        flat = float(np.hypot(p[0] - self.last[0], p[1] - self.last[1]))
         if hop and hop > 0:
             top = max(self.last[2], p[2]) + hop
             pts.append([self.last[0], self.last[1], top])
             pts.append([p[0], p[1], top])
+        elif dz > 1e-6 and flat > 1e-6:
+            # going up (a layer change): straight up first, then across, so
+            # the nozzle never sweeps over the lines it just printed at less
+            # than a layer's height
+            pts.append([self.last[0], self.last[1], p[2]])
+        elif dz < -1e-6 and flat > 1e-6:
+            # going down: across at the height we are at, then down
+            pts.append([p[0], p[1], self.last[2]])
         pts.append(p)
         self._block(pts, True, True, F["TRAVEL"], self.d["travel_speed"], 0, 0)
 
@@ -306,6 +316,7 @@ class Builder:
             setattr(tp, c, np.concatenate([b[c] for b in self.blocks]))
         tp.travel[0] = True
         tp.meta = meta or {}
+        tp.meta.setdefault("zhop", float(self.d.get("zhop", 0.0)))
         return tp
 
 
