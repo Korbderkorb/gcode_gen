@@ -56,13 +56,16 @@ def settings(scene):
         "line_width": g.line_width, "point_spacing": g.point_spacing,
         "walls": g.walls, "wall_order": g.wall_order,
         "top_layers": g.top_layers, "bottom_layers": g.bottom_layers,
-        "infill_density": g.infill_density, "infill_angle": g.infill_angle,
+        "infill_density": g.infill_percent / 100.0, "infill_angle": g.infill_angle,
         "infill_overlap": g.infill_overlap, "infill_pattern": g.infill_pattern,
         "close_gaps": g.close_gaps,
         "adhesion": g.adhesion, "skirt_loops": g.skirt_loops, "skirt_distance": g.skirt_distance,
         "brim_lines": g.brim_lines, "brim_gap": g.brim_gap,
         "overhang_slowdown": g.overhang_slowdown, "overhang_speed": g.overhang_speed,
         "overhang_threshold": g.overhang_threshold,
+        "texture_overhang_slowdown": g.texture_overhang_slowdown,
+        "texture_overhang_speed": g.texture_overhang_speed,
+        "texture_overhang_threshold": g.texture_overhang_threshold,
         "seam": "NEAREST" if g.seam == "OBJECT" else g.seam,
         "corner_deg": g.corner_deg, "flat_top": g.flat_top, "taper_end": g.taper_end,
         "speed_base": g.speed_base, "speed_outer": g.speed_outer, "speed_wall": g.speed_wall,
@@ -141,6 +144,7 @@ def effect_dicts(scene, only_enabled=True):
             "phase": math.degrees(e.phase), "layer_shift": math.degrees(e.layer_shift),
             "seed": e.seed, "octaves": e.octaves, "threshold": e.threshold,
             "min_gap": e.min_gap, "confirm": e.confirm, "iterations": e.iterations,
+            "follow": e.follow,
             "features": {F[f] for f in e.features},
         }
         if e.attractor is not None:
@@ -859,12 +863,28 @@ def refresh_final(scene):
     return state.FINAL
 
 
+def _texture_overhang(scene, s):
+    """FINAL.overhang_tex: the overhang the effects added (only when asked
+    for, and only when something moved; measured once per FINAL)."""
+    fin, base = state.FINAL, state.BASE
+    need = (s.get("texture_overhang_slowdown") or scene.gcg.color_by == "OVERHANG")
+    if not need or base is None or len(base.pos) != len(fin.pos):
+        return
+    if getattr(fin, "overhang_tex", None) is not None and len(fin.overhang_tex) == len(fin.pos):
+        return
+    if fin is base or not np.any(fin.pos != base.pos):
+        fin.overhang_tex = np.zeros(len(fin.pos))
+        return
+    fin.overhang_tex = fx.texture_overhang(base, fin)
+
+
 def update_stats(scene):
     if state.FINAL is None:
         if state.RESULT is None:
             return
         state.FINAL = state.RESULT
     s = settings(scene)
+    _texture_overhang(scene, s)
     state.SEG = gcode.segments(state.FINAL, s)
     state.EST = gcode.estimate(state.FINAL, s, state.SEG)
     g = scene.gcg

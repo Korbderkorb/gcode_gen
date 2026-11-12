@@ -199,6 +199,14 @@ class GCG_Effect(bpy.types.PropertyGroup):
     ])
     amount: FloatProperty(name="Amount", default=0.3, update=EFFECTS,
                           description="Distance in mm (Displace/Z), multiplier at full weight (Flow/Speed/Width), or ms (Pause)")
+    follow: EnumProperty(name="Inner Walls", update=EFFECTS, items=[
+        ("SKIN", "Stay", "Only what the effect acts on moves; the inner walls keep the "
+                         "model's shape and support the skin (the usual fuzzy skin)", "MESH_CIRCLE", 0),
+        ("WALLS", "Follow", "Every inner wall moves with the outer wall next to it: all walls "
+                            "carry the texture and stay parallel, no lines cross", "MOD_OFFSET", 1),
+        ("ALL", "Follow + Infill", "Inner walls follow, and the infill ends that meet them "
+                                   "move too", "MOD_SOLIDIFY", 2),
+    ], description="What the walls behind the textured skin do")
     direction: EnumProperty(name="Direction", update=EFFECTS, items=[
         ("NORMAL", "Wall Normal", "Out of the wall, horizontal"),
         ("MESH_NORMAL", "Mesh Normal", "The source surface normal (3D)"),
@@ -288,8 +296,9 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("INNER_FIRST", "Inner First", ""), ("OUTER_FIRST", "Outer First", "")])
     top_layers: IntProperty(name="Top Layers", default=4, min=0, max=50, update=SLICE)
     bottom_layers: IntProperty(name="Bottom Layers", default=3, min=0, max=50, update=SLICE)
-    infill_density: FloatProperty(name="Infill", default=0.15, min=0.0, max=1.0, subtype='FACTOR',
-                                  update=SLICE)
+    infill_percent: FloatProperty(name="Infill", default=15.0, min=0.0, max=100.0,
+                                  subtype='PERCENTAGE', precision=0, update=SLICE,
+                                  description="Sparse infill density")
     infill_pattern: EnumProperty(name="Pattern", update=SLICE, items=[
         ("RECTILINEAR", "Rectilinear", "Parallel lines, turned 90° every layer (fast)"),
         ("GRID", "Grid", "Both directions every layer (stronger, lines cross)"),
@@ -357,6 +366,17 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                       subtype='FACTOR', update=STATS,
                                       description="Share of the line width in the air where "
                                                   "slowing starts")
+    texture_overhang_slowdown: BoolProperty(
+        name="Texture Overhangs", default=False, update=STATS,
+        description="Measure the overhangs again after the effects (a texture pushed out past "
+                    "the layer below makes new ones) and slow those down at a speed of their own")
+    texture_overhang_speed: FloatProperty(name="Texture Speed", default=20.0, min=1.0, update=STATS,
+                                          description="Speed of a texture line with nothing below "
+                                                      "it (mm/s)")
+    texture_overhang_threshold: FloatProperty(name="From Overhang", default=0.25, min=0.0, max=0.95,
+                                              subtype='FACTOR', update=STATS,
+                                              description="Share of the line width in the air where "
+                                                          "slowing starts")
     max_speed: FloatProperty(name="Max Speed", default=300.0, min=10.0, update=STATS)
     global_flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=STATS)
     speed_factor: FloatProperty(name="Speed Factor", default=1.0, min=0.05, max=5.0, update=STATS)
@@ -410,7 +430,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     effect_index: IntProperty(default=0)
     effects_live: BoolProperty(name="Live", default=True)
     # ---------------------------------------------------------------- preview
-    color_by: EnumProperty(name="Colour", update=PREVIEW, items=[
+    color_by: EnumProperty(name="Colour", update=STATS, items=[
         ("FEATURE", "Feature", "", "NODE_MATERIAL", 0),
         ("SPEED", "Speed", "", "SORTTIME", 1),
         ("FLOW", "Flow", "", "MOD_FLUIDSIM", 2),

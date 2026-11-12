@@ -10,6 +10,12 @@ Each effect = WHAT it changes x WHERE (a mask, 0..1 per point) x a PATTERN.
     SMOOTH    relax positions along the path, w = strength   calm a noisy mesh
     WIDTH     line width x lerp(1, amount, w)                (flow follows width)
 
+DISPLACE / ZOFFSET can carry the skin's movement inwards ("follow"): SKIN
+moves only what the effect acts on (the slicer convention for fuzzy skin:
+inner walls stay put and support it), WALLS moves every inner wall point by
+the movement of the nearest outer-wall point of its layer, so the walls stay
+parallel and never cross, ALL also moves the infill ends that touch them.
+
 w = mask x pattern. Masks come from vertex groups or attributes painted on the
 SOURCE mesh (sampled onto the path when slicing), an attractor point, height,
 layer range or feature type. Patterns are deterministic functions of position
@@ -24,9 +30,14 @@ import math
 
 import numpy as np
 
+from . import polygons as pg
 from .toolpath import F
 
 WALL_FEATURES = {F["OUTER"], F["INNER"], F["SPIRAL"], F["RING"], F["STRUT"], F["CUSTOM"]}
+SKIN = (F["OUTER"], F["SPIRAL"])
+FOLLOW_WALL = (F["INNER"],)
+FOLLOW_FILL = (F["INFILL"], F["SOLID"], F["BOTTOM"])
+_cache = {}
 
 
 # --------------------------------------------------------------------------
@@ -269,6 +280,61 @@ def _smooth(pos, w, breaks, iterations):
     return p
 
 
+def _line_width(tp):
+    pr = tp.printing() if len(tp.pos) else np.zeros(0, bool)
+    return float(np.median(tp.width[pr])) if pr.any() else 0.45
+
+
+def follow_map(base):
+    """Which outer-wall point each inner wall / infill point follows, and how
+    much: (idx (-1 = none), weight, kind 1 = wall, 2 = infill). Cached per
+    BASE (it only changes with a re-slice)."""
+    key = ("follow", id(base), len(base.pos))
+    if _cache.get("follow_key") == key:
+        return _cache["follow"]
+    n = len(base.pos)
+    idx = np.full(n, -1, np.int64)
+    wt = np.zeros(n)
+    kind = np.zeros(n, np.int8)
+    w = _line_width(base)
+    lead = np.isin(base.feature, SKIN)
+    fw = np.isin(base.feature, FOLLOW_WALL)
+    ff = np.isin(base.feature, FOLLOW_FILL)
+    li = np.nonzero(lead)[0]
+    if len(li) and (fw.any() or ff.any()):
+        qi = np.nonzero(fw | ff)[0]
+        j, d = pg.nearest_by_key(base.pos[li, :2], base.layer[li], base.pos[qi, :2],
+                                 base.layer[qi], radius=max(w * 8.0, 1.0))
+        ok = j >= 0
+        idx[qi[ok]] = li[j[ok]]
+        is_wall = fw[qi]
+        kind[qi[is_wall]] = 1
+        kind[qi[~is_wall]] = 2
+        wt[qi[ok & is_wall]] = 1.0
+        # the infill ends lie about one line inside the innermost wall: full
+        # movement there, fading out over two lines further in
+        dw = d[ok & is_wall]
+        reach = (float(np.percentile(dw, 95)) if len(dw) else 0.0) + w
+        sel = ok & ~is_wall
+        wt[qi[sel]] = np.clip(1.0 - (d[sel] - reach) / (2.0 * w), 0.0, 1.0)
+    _cache["follow_key"] = key
+    _cache["follow"] = (idx, wt, kind)
+    return _cache["follow"]
+
+
+def _carry(base, old, new, follow):
+    """Give the followers the movement of the skin point they follow."""
+    if follow not in ("WALLS", "ALL"):
+        return new
+    idx, wt, kind = follow_map(base)
+    sel = (idx >= 0) & ((kind == 1) | ((kind == 2) & (follow == "ALL")))
+    if not sel.any():
+        return new
+    delta = new - old
+    delta[sel] = delta[idx[sel]] * wt[sel, None]
+    return old + delta
+
+
 def apply(base, effects, ch, report=None):
     """Run every enabled effect on a COPY of base, in order."""
     tp = base.copy()
@@ -284,11 +350,13 @@ def apply(base, effects, ch, report=None):
         if kind == "DISPLACE":
             v = pattern(e, cur, ch, signed=True)
             d = direction(e, cur, ch)
-            tp.pos = tp.pos + d * (amt * m * v)[:, None]
+            tp.pos = _carry(base, tp.pos, tp.pos + d * (amt * m * v)[:, None],
+                            e.get("follow", "SKIN"))
         elif kind == "ZOFFSET":
             v = pattern(e, cur, ch, signed=True)
-            tp.pos = tp.pos.copy()
-            tp.pos[:, 2] += amt * m * v
+            new = tp.pos.copy()
+            new[:, 2] += amt * m * v
+            tp.pos = _carry(base, tp.pos, new, e.get("follow", "SKIN"))
         elif kind in ("FLOW", "SPEED", "WIDTH"):
             v = pattern(e, cur, ch, signed=False) if e.get("pattern", "CONSTANT") != "CONSTANT" \
                 else np.ones(len(m))
@@ -323,6 +391,61 @@ def apply(base, effects, ch, report=None):
     if report is not None:
         report["moved"] = float(np.linalg.norm(tp.pos - base.pos, axis=1).max()) if len(tp.pos) else 0.0
     return tp
+
+
+# --------------------------------------------------------------------------
+# Overhangs the effects made
+# --------------------------------------------------------------------------
+
+def path_overhang(tp, w=None, only=None):
+    """Share of each wall line hanging over the layer below (0..1), from the
+    path itself: how far a point stands out past the nearest wall point of
+    the layer below, along that point's outward normal, in line widths.
+    only: a mask of the points to measure (the rest stay 0)."""
+    n = len(tp.pos)
+    ov = np.zeros(n)
+    if n == 0:
+        return ov
+    w = _line_width(tp) if w is None else float(w)
+    wall = np.isin(tp.feature, (F["OUTER"], F["INNER"], F["SPIRAL"]))
+    ci = np.nonzero(wall)[0]
+    q = wall & (tp.layer > 0) & tp.printing()
+    if only is not None:
+        q &= only
+    qi = np.nonzero(q)[0]
+    if len(ci) == 0 or len(qi) == 0:
+        return ov
+    j, d = pg.nearest_by_key(tp.pos[ci, :2], tp.layer[ci].astype(np.int64) + 1,
+                             tp.pos[qi, :2], tp.layer[qi], radius=1.25 * w)
+    ok = j >= 0
+    c = ci[j[ok]]
+    nrm = tp.normal[c, :2]
+    ln = np.linalg.norm(nrm, axis=1)
+    nrm = nrm / np.maximum(ln, 1e-12)[:, None]
+    out = ((tp.pos[qi[ok], :2] - tp.pos[c, :2]) * nrm).sum(axis=1)
+    res = np.ones(len(qi))                  # nothing below within reach: in the air
+    res[ok] = np.where(ln > 0.5, np.clip(out / w, 0.0, 1.0), 0.0)
+    ov[qi] = res
+    return ov
+
+
+def texture_overhang(base, final):
+    """Overhang the effects ADDED: the path's own overhang after the effects
+    minus the same measure on the plain sliced path (so a sphere's own
+    underside, which the slicer already slows for, does not count twice)."""
+    if base is None or final is None or len(base.pos) != len(final.pos):
+        return None
+    w = _line_width(base)
+    key = ("tex_base", id(base), len(base.pos))
+    if _cache.get("tex_base_key") != key:
+        _cache["tex_base"] = path_overhang(base, w)
+        _cache["tex_base_key"] = key
+    # only the points the effects moved can stand out further than before
+    moved = np.any(np.abs(final.pos - base.pos) > 1e-6, axis=1)
+    if not moved.any():
+        return np.zeros(len(base.pos))
+    out = path_overhang(final, w, only=moved)
+    return np.clip(out - _cache["tex_base"], 0.0, 1.0)
 
 
 def profile_curve(e, samples=128):

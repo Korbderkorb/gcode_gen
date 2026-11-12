@@ -934,3 +934,46 @@ def split_by_mask(a, b, raster, img, want, step):
         out.append((a + (b - a) * t0, a + (b - a) * t1))
         i = j + 1
     return out
+
+
+def nearest_by_key(cand_xy, cand_key, q_xy, q_key, radius):
+    """For every query point, the nearest candidate with the SAME key (e.g.
+    the same layer) within 'radius', on a hash grid of radius-sized cells
+    (3x3 cells around each query). Returns (index into cand or -1, distance
+    or inf). numpy only: no KD-tree in Blender's python."""
+    cand_xy = np.asarray(cand_xy, float).reshape(-1, 2)
+    q_xy = np.asarray(q_xy, float).reshape(-1, 2)
+    nq = len(q_xy)
+    best = np.full(nq, -1, np.int64)
+    bd = np.full(nq, np.inf)
+    if nq == 0 or len(cand_xy) == 0:
+        return best, bd
+    r = max(float(radius), 1e-6)
+    lo = np.minimum(cand_xy.min(axis=0), q_xy.min(axis=0)) - 2 * r
+    ci = np.floor((cand_xy - lo) / r).astype(np.int64)
+    qi = np.floor((q_xy - lo) / r).astype(np.int64)
+    span = int(max(ci.max(), qi.max())) + 3
+    ck = (np.asarray(cand_key, np.int64) * span + ci[:, 1]) * span + ci[:, 0]
+    order = np.argsort(ck, kind="stable")
+    sk = ck[order]
+    qk0 = np.asarray(q_key, np.int64)
+    for dy in (-1, 0, 1):
+        # the three cells of a row are neighbours in key order: one range
+        row = (qk0 * span + (qi[:, 1] + dy)) * span + qi[:, 0]
+        a = np.searchsorted(sk, row - 1, side="left")
+        b = np.searchsorted(sk, row + 1, side="right")
+        cnt = b - a
+        j = 0
+        act = np.nonzero(cnt > 0)[0]
+        while len(act):
+            ci_ = order[a[act] + j]
+            d = np.hypot(*(cand_xy[ci_] - q_xy[act]).T)
+            better = d < bd[act]
+            bd[act[better]] = d[better]
+            best[act[better]] = ci_[better]
+            j += 1
+            act = act[cnt[act] > j]
+    far = bd > r
+    best[far] = -1
+    bd[far] = np.inf
+    return best, bd

@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def line_area(w, h):
@@ -87,6 +87,20 @@ def segments(tp, s):
         target = v * (1.0 - k) + float(s.get("overhang_speed", 15.0)) * k
         ov_slowed = pr & (k > 0) & (target < v)
         v = np.where(ov_slowed, np.maximum(target, SPEED_MIN_MMS), v)
+    t_ov0 = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
+    # Texture overhangs: where the effects push a line out past the layer
+    # below (tp.overhang_tex, set after the effects ran), a speed of its own.
+    tex_slowed = np.zeros(n, bool)
+    tov = getattr(tp, "overhang_tex", None)
+    if s.get("texture_overhang_slowdown", False) and n and tov is not None and len(tov) == n:
+        ov = tov.copy()
+        if n > 1:
+            ov[1:] = np.maximum(tov[1:], np.where(pr[1:] & ~tp.travel[:-1], tov[:-1], 0.0))
+        thr = float(s.get("texture_overhang_threshold", 0.25))
+        k = np.clip((ov - thr) / max(1.0 - thr, 1e-6), 0.0, 1.0)
+        target = v * (1.0 - k) + float(s.get("texture_overhang_speed", 20.0)) * k
+        tex_slowed = pr & (k > 0) & (target < v)
+        v = np.where(tex_slowed, np.maximum(target, SPEED_MIN_MMS), v)
     t_ov = np.where(L > 0, L / np.maximum(v, 1e-6), 0.0)
     # Volumetric limit: never ask more melt per second than the hot end gives.
     vol = area * flow * s.get("global_flow", 1.0) * v
@@ -119,14 +133,15 @@ def segments(tp, s):
     dwell = np.where(tp.pause > 0, tp.pause / 1000.0, 0.0)
     # what each slowdown cost, in seconds (printing segments only)
     extra = {
-        "overhang": float((t_ov - t_plain)[pr].sum()),
+        "overhang": float((t_ov0 - t_plain)[pr].sum()),
+        "texture_overhang": float((t_ov - t_ov0)[pr].sum()),
         "volumetric": float((t_vol - t_ov)[pr].sum()),
         "cooling": float((t - t_vol)[pr].sum()),
     }
     return {"L": L, "E": E, "v": v, "vol": np.where(pr, vol, 0.0), "t": t,
             "dwell": dwell, "printing": pr, "limited": limited,
             "slowed_layers": slowed, "e_per_mm": e_per_mm,
-            "overhang_slowed": ov_slowed, "extra": extra}
+            "overhang_slowed": ov_slowed, "texture_slowed": tex_slowed, "extra": extra}
 
 
 # Groups for the time breakdown: label, feature codes
@@ -198,6 +213,7 @@ def estimate(tp, s, seg=None):
         "retract_s": t_retract, "retractions": n_retract, "travels": len(runs),
         "by_feature": by_feature, "extra": seg.get("extra", {}),
         "overhang_moves": int(seg.get("overhang_slowed", np.zeros(0, bool)).sum()),
+        "texture_moves": int(seg.get("texture_slowed", np.zeros(0, bool)).sum()),
         "filament_mm": e_total,
         "filament_g": e_total * fa * s.get("filament_density", 1.24) / 1000.0,
         "volume_mm3": e_total * fa,

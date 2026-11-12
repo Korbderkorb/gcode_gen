@@ -10,6 +10,8 @@ import math
 import bpy.utils.previews
 import numpy as np
 
+from ..core import strokefont
+
 SIZE = 128
 MOST = 160
 PANEL = (0.11, 0.11, 0.12, 1.0)
@@ -27,34 +29,6 @@ COLOURS = {
     "PREVIEW": (0.98, 0.56, 0.20, 1.0),
     "EXPORT": (0.94, 0.33, 0.42, 1.0),
 }
-
-DIGITS = {
-    '1': "00100 01100 00100 00100 00100 00100 01110",
-    '2': "01110 10001 00001 00110 01000 10000 11111",
-    '3': "11110 00001 00001 01110 00001 00001 11110",
-    '4': "00010 00110 01010 10010 11111 00010 00010",
-    '5': "11111 10000 11110 00001 00001 10001 01110",
-    '6': "00110 01000 10000 11110 10001 10001 01110",
-    '7': "11111 00001 00010 00100 01000 01000 01000",
-    '8': "01110 10001 10001 01110 10001 10001 01110",
-    '9': "01110 10001 10001 01111 00001 00010 01100",
-    '0': "01110 10001 10011 10101 11001 10001 01110",
-}
-
-# a small font for dimensions on the drawings (5x7, rows top to bottom)
-GLYPHS = dict(DIGITS)
-GLYPHS.update({
-    '.': "00000 00000 00000 00000 00000 01100 01100",
-    'x': "00000 00000 10001 01010 00100 01010 10001",
-    '-': "00000 00000 00000 11111 00000 00000 00000",
-    'm': "00000 00000 11010 10101 10101 10101 10101",
-    'X': "10001 10001 01010 00100 01010 10001 10001",
-    'Y': "10001 10001 01010 00100 00100 00100 00100",
-    'Z': "11111 00001 00010 00100 01000 10000 11111",
-    ' ': "00000 00000 00000 00000 00000 00000 00000",
-    '%': "11001 11010 00010 00100 01000 01011 10011",
-    '/': "00001 00010 00010 00100 01000 01000 10000",
-})
 
 _collection = None
 _order = []
@@ -190,23 +164,18 @@ def scatter(image, xs, ys, colour, density=False):
     img[on] = (np.array(DIM[:3]) * (1 - t[on]) + np.array(colour[:3]) * t[on])
 
 
-def badge(text, colour):
+def badge(text, colour, ink=(0.06, 0.06, 0.07, 1.0)):
+    """A round, coloured badge with a thin technical number or letter."""
     size = 64
-    y, x = np.mgrid[0:size, 0:size] + 0.5
-    r = np.hypot(x - size / 2, y - size / 2)
     image = np.zeros((size, size, 4), np.float32)
+    cov = _coverage((size, size), np.array([[size / 2 - 0.5, size / 2 - 0.5]]), size / 2 - 1.5)
     image[..., :3] = colour[:3]
-    image[..., 3] = np.clip(size / 2 - 1 - r, 0, 1)
-    rows = DIGITS[text].split()
-    scale = 6
-    width, height = 5 * scale, 7 * scale
-    left, top = (size - width) // 2, (size + height) // 2
-    for row, bits in enumerate(rows):
-        for col, bit in enumerate(bits):
-            if bit == '1':
-                y0 = top - (row + 1) * scale
-                x0 = left + col * scale
-                image[y0:y0 + scale, x0:x0 + scale, :3] = (0.06, 0.06, 0.07)
+    image[..., 3] = cov
+    t = str(text)
+    cap = 30.0 if len(t) == 1 else 22.0
+    segs = strokefont.segments(t, cap, align="center")
+    segs = segs + np.array([size / 2 - 0.5, size / 2 - 0.5 - cap / 2])
+    _stroke(image, segs, ink, 4.6 if len(t) == 1 else 3.6)
     return image
 
 
@@ -420,21 +389,65 @@ def _disc(r):
     return _DISC[r]
 
 
+def _coverage(shape, pts, r, step=None):
+    """Anti-aliased coverage (0..1, per pixel) of discs of radius r at the
+    float points pts (n,2). Pixel (i, j) has its centre at x = i, y = j."""
+    h, w = shape[:2]
+    cov = np.zeros(h * w, np.float32)
+    pts = np.asarray(pts, float).reshape(-1, 2)
+    if len(pts) == 0:
+        return cov.reshape(h, w)
+    R = int(math.ceil(r + 1.0))
+    oy, ox = np.mgrid[-R:R + 1, -R:R + 1]
+    ox, oy = ox.ravel(), oy.ravel()
+    base = np.round(pts).astype(np.int64)
+    for k in range(0, len(pts), 20000):            # keep memory small
+        bp = base[k:k + 20000]
+        fp = pts[k:k + 20000]
+        X = bp[:, 0][:, None] + ox[None, :]
+        Y = bp[:, 1][:, None] + oy[None, :]
+        d = np.hypot(X - fp[:, 0][:, None], Y - fp[:, 1][:, None])
+        c = np.clip(r + 0.5 - d, 0.0, 1.0)
+        ok = (X >= 0) & (X < w) & (Y >= 0) & (Y < h) & (c > 0)
+        np.maximum.at(cov, (Y[ok] * w + X[ok]), c[ok].astype(np.float32))
+    return cov.reshape(h, w)
+
+
+def _blend(img, cov, colour, alpha=1.0):
+    a = (cov * alpha)[..., None]
+    img[..., :3] = img[..., :3] * (1 - a) + np.array(colour[:3], np.float32) * a
+
+
+def _sample_segments(segs, step=0.3, dash=0.0):
+    """Points along segments (m,2,2) every 'step' px (dashes skip)."""
+    segs = np.asarray(segs, float).reshape(-1, 2, 2)
+    if len(segs) == 0:
+        return np.zeros((0, 2))
+    d = segs[:, 1] - segs[:, 0]
+    L = np.hypot(d[:, 0], d[:, 1])
+    n = np.maximum(np.ceil(L / step).astype(np.int64), 1)
+    sid = np.repeat(np.arange(len(segs)), n + 1)
+    k = np.arange(int((n + 1).sum())) - np.repeat(np.cumsum(n + 1) - (n + 1), n + 1)
+    t = k / n[sid]
+    q = segs[sid, 0] + d[sid] * t[:, None]
+    if dash > 0:
+        start = np.concatenate([[0.0], np.cumsum(L)[:-1]])
+        s_ = start[sid] + L[sid] * t
+        q = q[(s_ // dash) % 2 == 0]
+    return q
+
+
+def _stroke(img, segs, colour, width=1.0, alpha=1.0, dash=0.0):
+    pts = _sample_segments(segs, 0.3, dash)
+    if len(pts):
+        _blend(img, _coverage(img.shape, pts, max(width * 0.5, 0.35)), colour, alpha)
+
+
 def dots(img, pts, colour, r=0.6, alpha=1.0):
-    """Stamp a disc of radius r (px) at every point (n,2)."""
+    """An anti-aliased disc of radius r (px) at every point (n,2)."""
     if len(pts) == 0:
         return
-    h, w = img.shape[:2]
-    ox, oy = _disc(r)
-    p = np.round(np.asarray(pts, float)).astype(np.int64)
-    X = (p[:, 0][:, None] + ox[None, :]).ravel()
-    Y = (p[:, 1][:, None] + oy[None, :]).ravel()
-    ok = (X >= 0) & (X < w) & (Y >= 0) & (Y < h)
-    X, Y = X[ok], Y[ok]
-    if alpha >= 1.0:
-        img[Y, X] = colour
-    else:
-        img[Y, X, :3] = img[Y, X, :3] * (1 - alpha) + np.array(colour[:3]) * alpha
+    _blend(img, _coverage(img.shape, pts, r), colour, alpha)
 
 
 def polyline(img, pts, colour, width=1.0, closed=False, alpha=1.0, dash=0.0):
@@ -443,71 +456,66 @@ def polyline(img, pts, colour, width=1.0, closed=False, alpha=1.0, dash=0.0):
         return
     if closed:
         pts = np.vstack([pts, pts[:1]])
-    seg = np.diff(pts, axis=0)
-    L = np.hypot(seg[:, 0], seg[:, 1])
-    out = []
-    for a, d, ln in zip(pts[:-1], seg, L):
-        n = max(int(ln * 2.0), 1)
-        t = np.arange(n + 1) / n
-        q = a[None, :] + d[None, :] * t[:, None]
-        if dash > 0:
-            s = np.cumsum(np.r_[0, np.hypot(*np.diff(q, axis=0).T)])
-            q = q[(s // dash) % 2 == 0]
-        out.append(q)
-    dots(img, np.vstack(out), colour, max(width * 0.5, 0.5), alpha)
+    _stroke(img, np.stack([pts[:-1], pts[1:]], axis=1), colour, width, alpha, dash)
 
 
 def fill_poly(img, pts, colour, alpha=1.0):
+    """Filled polygon, anti-aliased (4 samples per pixel)."""
     from ..core.polygons import points_in_polygon
     pts = np.asarray(pts, float)
     h, w = img.shape[:2]
-    x0, y0 = np.floor(pts.min(axis=0)).astype(int)
-    x1, y1 = np.ceil(pts.max(axis=0)).astype(int)
+    x0, y0 = np.floor(pts.min(axis=0)).astype(int) - 1
+    x1, y1 = np.ceil(pts.max(axis=0)).astype(int) + 1
     x0, y0 = max(x0, 0), max(y0, 0)
     x1, y1 = min(x1, w - 1), min(y1, h - 1)
     if x1 < x0 or y1 < y0:
         return
     yy, xx = np.mgrid[y0:y1 + 1, x0:x1 + 1]
-    q = np.column_stack([xx.ravel() + 0.5, yy.ravel() + 0.5])
-    m = points_in_polygon(q, pts).reshape(yy.shape)
+    cov = np.zeros(yy.shape, np.float32)
+    for dx, dy in ((-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)):
+        q = np.column_stack([xx.ravel() + dx, yy.ravel() + dy])
+        cov += points_in_polygon(q, pts).reshape(yy.shape) * 0.25
     sub = img[y0:y1 + 1, x0:x1 + 1]
-    sub[m, :3] = sub[m, :3] * (1 - alpha) + np.array(colour[:3]) * alpha
+    _blend(sub, cov, colour, alpha)
 
 
-def text(img, s, x, y, colour=INK, px=2, align="left", bg=None):
-    """Draw s with the 5x7 font; (x, y) is the bottom-left (or centre/right)."""
-    s = str(s)
-    w = len(s) * 6 * px - px
-    if align == "center":
-        x -= w / 2
-    elif align == "right":
-        x -= w
-    x, y = int(round(x)), int(round(y))
+def text(img, s, x, y, colour=INK, size=7.0, align="left", width=1.0, bg=None):
+    """Technical single-stroke lettering; (x, y) is the baseline start (or
+    centre / right end), size the cap height in px."""
+    segs = strokefont.segments(str(s), size, align)
+    if not len(segs):
+        return
+    segs = segs + np.array([x, y])
     if bg is not None:
+        lo = segs.reshape(-1, 2).min(axis=0) - 2.5
+        hi = segs.reshape(-1, 2).max(axis=0) + 2.5
         h_, w_ = img.shape[:2]
-        img[max(y - px, 0):min(y + 8 * px, h_), max(x - px, 0):min(x + w + px, w_)] = bg
-    for i, ch in enumerate(s):
-        rows = GLYPHS.get(ch, GLYPHS[' ']).split()
-        for r, bits in enumerate(rows):
-            for c, bit in enumerate(bits):
-                if bit == '1':
-                    yy = y + (6 - r) * px
-                    xx = x + i * 6 * px + c * px
-                    if 0 <= yy and yy + px <= img.shape[0] and 0 <= xx and xx + px <= img.shape[1]:
-                        img[yy:yy + px, xx:xx + px] = colour
+        img[max(int(lo[1]), 0):min(int(hi[1]) + 1, h_), max(int(lo[0]), 0):min(int(hi[0]) + 1, w_)] = bg
+    _stroke(img, segs, colour, width)
 
 
-def marker(img, n, x, y, colour=MARK, r=11):
+def text3d(img, P, s, origin, u, v, size, colour=INK, width=1.0, align="left", alpha=1.0):
+    """Lettering lying in a plane of the drawing: u = reading direction,
+    v = up direction (unit 3D vectors), size = cap height in model units."""
+    segs = strokefont.segments(str(s), size, align)
+    if not len(segs):
+        return
+    q = segs.reshape(-1, 2)
+    o = np.asarray(origin, float)
+    p3 = o[None, :] + q[:, :1] * np.asarray(u, float)[None, :] + q[:, 1:] * np.asarray(v, float)[None, :]
+    _stroke(img, P(p3).reshape(-1, 2, 2), colour, width, alpha)
+
+
+def marker(img, n, x, y, colour=MARK, r=6.5):
     """A numbered circle (the same numbers stand in front of the settings)."""
-    yy, xx = np.mgrid[0:img.shape[0], 0:img.shape[1]]
-    d = np.hypot(xx - x, yy - y)
-    img[d <= r] = colour
-    img[(d > r) & (d <= r + 1.5)] = PANEL
-    text(img, str(n), x + 1, y - 7, (0.06, 0.06, 0.07, 1.0), px=2, align="center")
+    dots(img, [(x, y)], PANEL, r + 1.2)
+    dots(img, [(x, y)], colour, r)
+    t = str(n)
+    text(img, t, x, y - 3.5, (0.07, 0.07, 0.08, 1.0), 7.0, align="center", width=1.25)
 
 
 def leader(img, x0, y0, x1, y1, colour=MARK):
-    polyline(img, [(x0, y0), (x1, y1)], colour, 1.2, alpha=0.9)
+    polyline(img, [(x0, y0), (x1, y1)], colour, 0.9, alpha=0.85)
 
 
 class Iso:
@@ -557,55 +565,173 @@ def _fmt(v):
     return f"{v:.0f}" if v >= 10 else f"{v:.1f}"
 
 
-def volume_axo(bx, by, bz, model=None, exclude=None):
-    """The print volume as an isometric box with its dimensions, and the
-    model's bounding box inside it (green when it fits, red when not)."""
+VIEW = np.array([-1.0, -1.0, 1.0]) / math.sqrt(3.0)     # towards the viewer
+LIGHT = np.array([-0.45, -0.85, 1.25]) / np.linalg.norm([-0.45, -0.85, 1.25])
+
+
+def splat(img, P, pts, nrm, colour, ss=2):
+    """A small shaded rendering of a surface given as sample points with
+    normals: z-buffered splats on a 2x grid, holes closed, averaged down
+    (anti-aliased edges)."""
+    pts = np.asarray(pts, float).reshape(-1, 3)
+    if len(pts) == 0:
+        return
+    h, w = img.shape[:2]
+    H, W = h * ss, w * ss
+    uv = P(pts) * ss + (ss - 1) * 0.5
+    ix = np.round(uv[:, 0]).astype(np.int64)
+    iy = np.round(uv[:, 1]).astype(np.int64)
+    ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
+    ix, iy, p3, n3 = ix[ok], iy[ok], pts[ok], np.asarray(nrm, float).reshape(-1, 3)[ok]
+    if len(ix) == 0:
+        return
+    nl = np.linalg.norm(n3, axis=1, keepdims=True)
+    n3 = n3 / np.maximum(nl, 1e-12)
+    n3 = np.where(((n3 @ VIEW) < 0)[:, None], -n3, n3)        # two-sided
+    lam = np.clip(n3 @ LIGHT, 0.0, 1.0)
+    rim = np.clip(1.0 - np.abs(n3 @ VIEW), 0.0, 1.0) ** 3
+    shade = 0.28 + 0.62 * lam + 0.12 * rim
+    shade = np.where(nl[:, 0] > 0.5, shade, 0.75)
+    depth = p3 @ VIEW
+    # every sample covers 2x2 cells of the fine grid (no gaps between them)
+    ix = np.concatenate([ix, ix + 1, ix, ix + 1])
+    iy = np.concatenate([iy, iy, iy + 1, iy + 1])
+    shade = np.tile(shade, 4)
+    depth = np.tile(depth, 4)
+    inb = (ix < W) & (iy < H)
+    ix, iy, shade, depth = ix[inb], iy[inb], shade[inb], depth[inb]
+    # nearest sample per pixel: sort by depth, keep the last of each pixel
+    key = iy * W + ix
+    order = np.lexsort((depth, key))
+    key_s = key[order]
+    last = np.r_[key_s[1:] != key_s[:-1], True]
+    sel = order[last]
+    col = np.zeros((H * W, 3), np.float32)
+    cov = np.zeros(H * W, np.float32)
+    zb = np.full(H * W, -np.inf, np.float32)
+    col[key[sel]] = np.asarray(colour[:3], np.float32)[None, :] * shade[sel, None]
+    cov[key[sel]] = 1.0
+    zb[key[sel]] = depth[sel]
+    col = col.reshape(H, W, 3)
+    cov = cov.reshape(H, W)
+    zb = zb.reshape(H, W)
+    # close pinholes: an empty pixel with filled neighbours on both sides
+    for _ in range(2):
+        empty = cov == 0
+        acc = np.zeros_like(col)
+        cnt = np.zeros_like(cov)
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            sh_c = np.roll(np.roll(cov, dy, 0), dx, 1)
+            sh_col = np.roll(np.roll(col, dy, 0), dx, 1)
+            acc += sh_col * sh_c[..., None]
+            cnt += sh_c
+        fill = empty & (cnt >= 3)
+        col[fill] = acc[fill] / cnt[fill][:, None]
+        cov[fill] = 1.0
+    col = col.reshape(h, ss, w, ss, 3).mean(axis=(1, 3))
+    cov = cov.reshape(h, ss, w, ss).mean(axis=(1, 3))
+    a = cov[..., None]
+    img[..., :3] = img[..., :3] * (1 - a) + np.where(a > 0, col / np.maximum(a, 1e-6), 0) * a
+
+
+def _dimension(img, P, a, b, off, label, colour, size, up, width=0.9):
+    """A dimension in the drawing's plane: extension lines from the edge a-b
+    out by 'off' (a 3D vector), the dimension line with slash ticks, and
+    the value lying in the same plane above the line."""
+    a, b, off = (np.asarray(x, float) for x in (a, b, off))
+    gap = off / max(np.linalg.norm(off), 1e-9)
+    ext = np.linalg.norm(off)
+    a2, b2 = a + off, b + off
+    for e0 in (a, b):
+        polyline(img, P([e0 + gap * ext * 0.15, e0 + off + gap * ext * 0.25]), colour, 0.7, alpha=0.6)
+    polyline(img, P([a2, b2]), colour, width, alpha=0.9)
+    d = (b - a) / max(np.linalg.norm(b - a), 1e-9)
+    t = size * 0.45
+    for e in (a2, b2):
+        polyline(img, P([e - (d + gap) * t, e + (d + gap) * t]), colour, width * 1.3)
+    mid = (a2 + b2) / 2
+    up = np.asarray(up, float)
+    text3d(img, P, label, mid + up * size * 0.35, d, up, size, colour, 1.0, align="center")
+
+
+def volume_axo(bx, by, bz, model=None, exclude=None, cloud=None, model_colour=None):
+    """The print volume in axonometric view with its dimensions, the model
+    in it (a shaded rendering of 'cloud' = (points, normals) in mm when
+    given) and the model's bounding box with its dimensions (green when it
+    fits, red when not)."""
     img = canvas(BIG, grid=False)
-    pad = max(bx, by, bz) * 0.02
-    P = Iso((0, 0, 0), (bx, by, bz), margin=34)
+    P = Iso((0, 0, 0), (bx, by, bz), margin=30)
+    fs = 7.5 / P.k                                    # lettering, in mm
+    line = (0.62, 0.65, 0.72, 1.0)
     # the bed
     bed = P([(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)])
-    fill_poly(img, bed, (0.19, 0.20, 0.23, 1))
-    for gx in np.arange(50, bx, 50):
-        polyline(img, P([(gx, 0, 0), (gx, by, 0)]), FAINT, 1.0, alpha=0.5)
-    for gy in np.arange(50, by, 50):
-        polyline(img, P([(0, gy, 0), (bx, gy, 0)]), FAINT, 1.0, alpha=0.5)
+    fill_poly(img, bed, (0.165, 0.175, 0.20, 1))
+    step = 10.0 if max(bx, by) <= 120 else 50.0
+    for gx in np.arange(step, bx - 1e-6, step):
+        polyline(img, P([(gx, 0, 0), (gx, by, 0)]), FAINT, 0.7, alpha=0.45)
+    for gy in np.arange(step, by - 1e-6, step):
+        polyline(img, P([(0, gy, 0), (bx, gy, 0)]), FAINT, 0.7, alpha=0.45)
     if exclude:
         xs = [e[0] for e in exclude]
         ys = [e[1] for e in exclude]
         fill_poly(img, P([(min(xs), min(ys), 0), (max(xs), min(ys), 0), (max(xs), max(ys), 0),
-                          (min(xs), max(ys), 0)]), WARN, alpha=0.6)
-    # the volume: the three hidden edges dashed
+                          (min(xs), max(ys), 0)]), WARN, alpha=0.35)
+    # the volume's hidden edges (behind the model)
+    vis_edges = []
     for a, b, ia, ib in _box_edges((0, 0, 0), (bx, by, bz)):
-        hidden = (ia[1] == 1 and ib[1] == 1 and ia[0] == 0 and ib[0] == 0) or \
-                 (ia == (0, 1, 0) or ib == (0, 1, 0))
-        polyline(img, P([a, b]), FAINT if hidden else INK, 1.0 if hidden else 1.6,
-                 dash=4 if hidden else 0)
-    # the model's bounding box
+        if ia == (0, 1, 0) or ib == (0, 1, 0):
+            polyline(img, P([a, b]), FAINT, 0.8, dash=3.0)
+        else:
+            vis_edges.append((a, b))
     fits = True
+    col = GOOD
     if model is not None:
         (x0, y0, z0), (x1, y1, z1) = model
-        fits = x0 >= -0.01 and y0 >= -0.01 and z0 >= -0.01 and x1 <= bx + 0.01 \
-            and y1 <= by + 0.01 and z1 <= bz + 0.01
+        fits = x0 >= -0.01 and y0 >= -0.01 and z0 >= -0.01 and x1 <= bx + 0.01             and y1 <= by + 0.01 and z1 <= bz + 0.01
         col = GOOD if fits else WARN
-        foot = P([(x0, y0, max(z0, 0)), (x1, y0, max(z0, 0)), (x1, y1, max(z0, 0)), (x0, y1, max(z0, 0))])
-        fill_poly(img, foot, col, alpha=0.35)
+        fill_poly(img, P([(x0, y0, max(z0, 0)), (x1, y0, max(z0, 0)), (x1, y1, max(z0, 0)),
+                          (x0, y1, max(z0, 0))]), col, alpha=0.12)
         for a, b, ia, ib in _box_edges((x0, y0, z0), (x1, y1, z1)):
-            hidden = ia == (0, 1, 0) or ib == (0, 1, 0)
-            polyline(img, P([a, b]), col, 1.0 if hidden else 1.8, alpha=0.6 if hidden else 1.0,
-                     dash=3 if hidden else 0)
-        top = P([((x0 + x1) / 2, (y0 + y1) / 2, z1)])[0]
-        label = f"{_fmt(x1 - x0)}x{_fmt(y1 - y0)}x{_fmt(z1 - z0)}"
-        text(img, label, top[0], min(top[1] + 8, BIG - 18), col, px=2, align="center", bg=PANEL)
-    # the volume's dimensions, each beside its own edge: X along the front
-    # right edge, Y along the front left edge, Z up the right corner
-    u = P([(bx / 2, 0, 0)])[0]
-    text(img, "X" + _fmt(bx), u[0] + 6, u[1] - 20, INK, px=2, align="left")
-    u = P([(0, by / 2, 0)])[0]
-    text(img, "Y" + _fmt(by), u[0] - 6, u[1] - 20, INK, px=2, align="right")
-    u = P([(bx, 0, bz / 2)])[0]
-    text(img, "Z" + _fmt(bz), min(u[0] + 6, BIG - 4 - 6 * 2 * (len(_fmt(bz)) + 1)), u[1],
-         INK, px=2, align="left")
+            if ia == (0, 1, 0) or ib == (0, 1, 0):
+                polyline(img, P([a, b]), col, 0.7, alpha=0.55, dash=2.5)
+    if cloud is not None and len(cloud[0]):
+        splat(img, P, cloud[0], cloud[1], model_colour or (0.78, 0.80, 0.84, 1.0))
+    if model is not None:
+        for a, b, ia, ib in _box_edges((x0, y0, z0), (x1, y1, z1)):
+            if not (ia == (0, 1, 0) or ib == (0, 1, 0)):
+                polyline(img, P([a, b]), col, 0.9, alpha=0.9)
+    for a, b in vis_edges:
+        polyline(img, P([a, b]), line, 1.0)
+    # the volume's dimensions, lying in the bed plane / the front face
+    off = fs * 1.2
+    text3d(img, P, f"X {_fmt(bx)}", (bx / 2, -off - fs, 0), (1, 0, 0), (0, 1, 0), fs, INK,
+           align="center")
+    text3d(img, P, f"Y {_fmt(by)}", (-off - fs, by / 2, 0), (0, -1, 0), (1, 0, 0), fs, INK,
+           align="center")
+    text3d(img, P, f"Z {_fmt(bz)}", (bx + off + fs, 0, bz / 2), (0, 0, 1), (-1, 0, 0), fs, INK,
+           align="center")
+    # the model's size: dimension lines on its own front edges when it is
+    # big enough in the drawing, else one compact label above it
+    if model is not None:
+        corners = P([(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (max(z0, 0), z1)])
+        extent = corners.max(axis=0) - corners.min(axis=0)
+        dims = (_fmt(x1 - x0), _fmt(y1 - y0), _fmt(z1 - z0))
+        if min(extent) >= 70:
+            fm = fs * 0.95
+            o = fm * 1.6
+            _dimension(img, P, (x0, y0, max(z0, 0)), (x1, y0, max(z0, 0)), (0, -o, 0),
+                       dims[0], col, fm, (0, 1, 0))
+            _dimension(img, P, (x0, y1, max(z0, 0)), (x0, y0, max(z0, 0)), (-o, 0, 0),
+                       dims[1], col, fm, (1, 0, 0))
+            _dimension(img, P, (x1, y0, max(z0, 0)), (x1, y0, z1), (o, 0, 0),
+                       dims[2], col, fm, (-1, 0, 0))
+        else:
+            top = corners.max(axis=0)[1]
+            cx = float(corners[:, 0].mean())
+            label = " × ".join(dims)
+            half = strokefont.width(label, 7.0) / 2
+            cx = float(np.clip(cx, half + 4, BIG - half - 4))
+            text(img, label, cx, min(top + 7, BIG - 12), col, 7.0, align="center")
     return img
 
 
@@ -738,7 +864,7 @@ def mode_diagram(mode, p):
         for n_, a, b, kind in marks:
             if kind == "layer" and b is not None:
                 polyline(img, [(a[0] - 6, a[1]), (a[0] - 10, a[1]), (a[0] - 10, b[1]), (a[0] - 6, b[1])],
-                         MARK, 1.2)
+                         MARK, 0.8)
         _place_markers(img, marks)
         return img
     if mode == "WIRE_RINGS":
@@ -763,7 +889,7 @@ def mode_diagram(mode, p):
         dots(img, P(ap), WARN, 2.2)
         a = P([(-R * 0.71, -R * 0.71, pitch * (n_r - 1))])[0]
         b = P([(-R * 0.71, -R * 0.71, pitch * (n_r - 2))])[0]
-        polyline(img, [(a[0] - 6, a[1]), (a[0] - 10, a[1]), (a[0] - 10, b[1]), (a[0] - 6, b[1])], MARK, 1.2)
+        polyline(img, [(a[0] - 6, a[1]), (a[0] - 10, a[1]), (a[0] - 10, b[1]), (a[0] - 6, b[1])], MARK, 0.8)
         marks = [(1, a, b, "layer"), (2, P([(R * 0.71, -R * 0.71, pitch * 0.5)])[0], None, "segments"),
                  (3, P(ap[:1])[0] if len(ap) else a, None, "dwell"),
                  (4, P([(R, 0, 0)])[0], None, "strand")]
@@ -807,9 +933,10 @@ def mode_diagram(mode, p):
     return img
 
 
-def _place_markers(img, marks):
+def _place_markers(img, marks, edge=10, pitch=17):
     """Numbered circles in a tidy column at the left or right edge (the side
-    nearer the thing they point at), spaced evenly, leader lines in."""
+    nearer the thing they point at), evenly spaced, with thin leaders that
+    end in a small dot on the thing itself."""
     size = img.shape[0]
     sides = {"L": [], "R": []}
     for m in marks:
@@ -820,24 +947,28 @@ def _place_markers(img, marks):
         if not items:
             continue
         items.sort(key=lambda it: -it[1][1])
-        x = 14 if side == "L" else size - 14
+        x = edge if side == "L" else size - 1 - edge
         ys = []
         for n, a in items:
-            y = float(np.clip(a[1], 14, size - 14))
-            if ys and ys[-1] - y < 25:
-                y = ys[-1] - 25
+            y = float(np.clip(a[1], edge, size - 1 - edge))
+            if ys and ys[-1] - y < pitch:
+                y = ys[-1] - pitch
             ys.append(y)
-        # if the column ran off the bottom, slide it all up
-        if ys and ys[-1] < 14:
-            shift = 14 - ys[-1]
-            ys = [min(y + shift, size - 14) for y in ys]
+        if ys and ys[-1] < edge:
+            shift = edge - ys[-1]
+            ys = [min(y + shift, size - 1 - edge) for y in ys]
         for (n, a), y in zip(items, ys):
-            leader(img, a[0], a[1], x, y)
-            dots(img, [a], MARK, 1.8)
+            # leader: horizontal out of the marker, then straight to the spot
+            kx = x + (9 if side == "L" else -9)
+            polyline(img, [(x, y), (kx, y), (a[0], a[1])], MARK, 0.8, alpha=0.8)
+            dots(img, [a], PANEL, 2.2)
+            dots(img, [a], MARK, 1.4)
             marker(img, n, x, y)
 
 
 # feature colours, as in the preview
+F_SKIRT = (0.55, 0.80, 0.85, 1.0)
+F_BRIM = (0.30, 0.75, 0.70, 1.0)
 F_OUTER = (0.95, 0.55, 0.20, 1.0)
 F_INNER = (0.95, 0.85, 0.30, 1.0)
 F_INFILL = (0.75, 0.25, 0.30, 1.0)
@@ -883,8 +1014,37 @@ def _cutaway(mode, p):
     zt = [h0s] + [h0s + hs * (i + 1) for i in range(n_l - 1)]
     zb = [0.0] + zt[:-1]
     H = zt[-1]
-    P = Iso((-1, -1, 0), (1, 1, H), margin=40, bottom=22)
+    # skirt and brim around the foot (distances squeezed: it is a sketch)
+    adh = p.get("adhesion", "NONE")
+    brim_n = int(np.clip(p.get("brim_lines", 0), 0, 12)) if adh in ("BRIM", "BOTH") else 0
+    skirt_n = int(np.clip(p.get("skirt_loops", 0), 0, 4)) if adh in ("SKIRT", "BOTH") else 0
+    brim_gap = min(float(p.get("brim_gap", 0.0)) / max(w, 1e-6) * ws, ws * 2)
+    brim_w = brim_gap + brim_n * ws
+    skirt_gap = 0.10 + 0.05 * math.log1p(max(float(p.get("skirt_distance", 3.0)), 0.0))
+    reach = (brim_w if brim_n else 0.0) + ((skirt_gap + skirt_n * ws) if skirt_n else 0.0)
+    e = reach + 0.02
+    P = Iso((-1 - e, -1 - e, 0), (1 + e, 1 + e, H), margin=40 - min(reach * 30, 12), bottom=22)
     shade_l, shade_r = 0.55, 0.75
+    foot = np.array([(-1, 0), (0, 0), (0, -1), (1, -1), (1, 1), (-1, 1)], float)
+    adh_marks = []
+    if brim_n or skirt_n:
+        from ..core import polygons as pg
+        R = pg.Region([foot], reach=reach + ws, cell=0.008)
+        lw = max(ws * P.k * 0.55, 0.9)
+        loops = []
+        for k in range(brim_n):
+            loops += [(F_BRIM, o) for o, _ in R.offset(-(brim_gap + (k + 0.5) * ws))]
+        for k in range(skirt_n):
+            d = (brim_w if brim_n else 0.0) + skirt_gap + (k + 0.5) * ws
+            loops += [(F_SKIRT, o) for o, _ in R.offset(-d)]
+        for c_, o in loops:
+            polyline(img, P(np.column_stack([o, np.zeros(len(o))])), c_, lw, closed=True)
+        if brim_n:
+            d = brim_gap + (brim_n - 0.5) * ws
+            adh_marks.append(("B", P([(0.6, -1 - d, 0)])[0], None, "brim", "R"))
+        if skirt_n:
+            d = (brim_w if brim_n else 0.0) + skirt_gap + (skirt_n - 0.5) * ws
+            adh_marks.append(("S", P([(-1 - d, 0.6, 0)])[0], None, "skirt", "L"))
 
     def face(pts3, colour, k):
         fill_poly(img, P(pts3), tuple(c * k for c in colour[:3]) + (1,))
@@ -955,7 +1115,7 @@ def _cutaway(mode, p):
     a_layer = P([(0.95, -1, zt[mid])])[0]
     b_layer = P([(0.95, -1, zt[mid - 1])])[0]
     polyline(img, [(a_layer[0] + 4, a_layer[1]), (a_layer[0] + 8, a_layer[1]),
-                   (a_layer[0] + 8, b_layer[1]), (a_layer[0] + 4, b_layer[1])], MARK, 1.2)
+                   (a_layer[0] + 8, b_layer[1]), (a_layer[0] + 4, b_layer[1])], MARK, 0.8)
     marks = [
         (1, (a_layer + b_layer) / 2 + np.array([8, 0]), None, "layer", "R"),
         (2, P([(-1 + ws * 0.5, 0, h0s / 2)])[0], None, "first", "L"),
@@ -976,7 +1136,9 @@ def _cutaway(mode, p):
                       "bottom", "L"))
     nxt += 1
     marks.append((nxt, P(seam[-2:-1])[0], None, "seam", "R"))
-    _place_markers(img, marks)
+    _place_markers(img, marks + adh_marks)
+    if solid and dens > 0:
+        text(img, f"INFILL {dens * 100:.0f}%", img.shape[1] / 2, 6, DIM, 6.5, align="center")
     return img
 
 

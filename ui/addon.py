@@ -55,7 +55,28 @@ def _on_depsgraph(scene, depsgraph):
                 live.request("effects")
 
 
+def _migrate(scene):
+    """Settings saved by older versions under another name (0.1: infill as a
+    0..1 factor, now a percentage)."""
+    g = scene.gcg
+    old = g.get("infill_density")
+    if old is not None:
+        live.SUSPEND += 1
+        try:
+            g.infill_percent = float(old) * 100.0
+            del g["infill_density"]
+        finally:
+            live.SUSPEND -= 1
+
+
 def _restore():
+    try:
+        for sc in bpy.data.scenes:
+            if getattr(sc, "gcg", None) is not None:
+                _migrate(sc)
+    except Exception:
+        import traceback
+        traceback.print_exc()
     try:
         scene = bpy.context.scene
         if scene is not None and state.BASE is None:

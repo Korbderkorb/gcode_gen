@@ -122,6 +122,15 @@ def _messages(layout):
         layout.label(text=text, icon='ERROR' if level == 'ERROR' else 'INFO')
 
 
+def _visible(c):
+    """The filament colour, lifted when it is too dark to read on the panel."""
+    lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    if lum >= 0.35:
+        return c
+    t = (0.35 - lum) / 0.35
+    return tuple(c[i] * (1 - t) + 0.62 * t for i in range(3)) + (1.0,)
+
+
 def model_bbox(context):
     """Bounding box of what will be printed (the path if sliced, else the
     analysed model), in mm, or None."""
@@ -135,6 +144,45 @@ def model_bbox(context):
     if a and not a.get("empty"):
         return np.array(a["bbox_min"]), np.array(a["bbox_max"])
     return None
+
+
+def model_cloud(context):
+    """Points with normals (mm) to draw the model in the print volume: the
+    printed path when sliced, else the analysed model's surface. Returns
+    (key, (points, normals)) or (None, None). Reads only what is in memory."""
+    tp = state.FINAL
+    if tp is not None and len(tp.pos):
+        pr = tp.printing()
+        idx = np.nonzero(pr)[0]
+        if len(idx):
+            key = ("path", len(tp.pos), round(float(tp.pos[idx[-1], 2]), 3))
+
+            def make():
+                sel = idx[:: max(len(idx) // 60000, 1)]
+                return tp.pos[sel], tp.normal[sel]
+            return key, make
+    am = state.ANALYSIS_MESH
+    g = context.scene.gcg
+    if am is not None and g.source is not None and g.source.name == am.get("name"):
+        key = ("mesh", am["name"], len(am["verts"]), id(am))
+
+        def make():
+            v = am["verts"] / am["unit"]
+            t = am["tris"]
+            a, b, c = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]
+            n = np.cross(b - a, c - a)
+            area = np.linalg.norm(n, axis=1)
+            if area.sum() <= 0:
+                return np.zeros((0, 3)), np.zeros((0, 3))
+            rng = np.random.default_rng(1)
+            k = 40000
+            pick = rng.choice(len(t), k, p=area / area.sum())
+            r1 = np.sqrt(rng.random(k))[:, None]
+            r2 = rng.random(k)[:, None]
+            pts = a[pick] * (1 - r1) + b[pick] * (r1 * (1 - r2)) + c[pick] * (r1 * r2)
+            return pts, n[pick]
+        return key, make
+    return None, None
 
 
 # ------------------------------------------------------------------ 1 Printer
@@ -155,11 +203,14 @@ class GCG_PT_printer(Step, bpy.types.Panel):
             row.operator("gcg.printer_remove", text="",
                          icon='LOOP_BACK' if p.get("builtin") else 'TRASH')
         bb = model_bbox(context)
+        ckey, cmake = model_cloud(context)
+        mcol = tuple(g.filament_colour[:3]) + (1.0,)
         key = ("vol", g.bed_x, g.bed_y, g.bed_z, g.printer_slug,
-               None if bb is None else tuple(np.round(np.concatenate(bb), 1)))
+               None if bb is None else tuple(np.round(np.concatenate(bb), 1)), ckey,
+               tuple(round(c, 2) for c in mcol))
         pic = graphs.icon(str(key), lambda: graphs.volume_axo(
             g.bed_x, g.bed_y, g.bed_z, None if bb is None else (tuple(bb[0]), tuple(bb[1])),
-            p.get("exclude")))
+            p.get("exclude"), cmake() if cmake else None, _visible(mcol)))
         picture(lay, context, pic, 0.82)
         if bb is not None:
             size = bb[1] - bb[0]
@@ -294,7 +345,9 @@ def diagram_params(g):
         "layer_height": g.layer_height, "first_layer_height": g.first_layer_height,
         "line_width": g.line_width if g.mode not in ("WIRE_RINGS", "WIRE_LATTICE") else g.strand_width,
         "walls": g.walls, "bottom_layers": g.bottom_layers, "top_layers": g.top_layers,
-        "infill_density": g.infill_density, "infill_pattern": g.infill_pattern,
+        "infill_density": g.infill_percent / 100.0,
+        "adhesion": g.adhesion, "skirt_loops": g.skirt_loops, "skirt_distance": g.skirt_distance,
+        "brim_lines": g.brim_lines, "brim_gap": g.brim_gap, "infill_pattern": g.infill_pattern,
         "point_spacing": g.point_spacing, "wire_height": g.wire_height,
         "wire_segments": g.wire_segments, "neighbors": g.neighbors,
     }
@@ -341,7 +394,7 @@ class GCG_PT_settings(Step, bpy.types.Panel):
                 col.prop(g, "wall_order")
                 if m == "SOLID":
                     col = lay.column(align=True)
-                    marked(col, 5, g, "infill_density")
+                    marked(col, 5, g, "infill_percent")
                     col.prop(g, "infill_pattern")
                     col.prop(g, "infill_angle")
                     marked(col, 6, g, "top_layers")
@@ -403,11 +456,11 @@ class GCG_PT_adhesion(Tab, bpy.types.Panel):
         _split(lay)
         if g.adhesion in ("SKIRT", "BOTH"):
             col = lay.column(align=True)
-            col.prop(g, "skirt_loops")
+            marked(col, "S", g, "skirt_loops")
             col.prop(g, "skirt_distance")
         if g.adhesion in ("BRIM", "BOTH"):
             col = lay.column(align=True)
-            col.prop(g, "brim_lines")
+            marked(col, "B", g, "brim_lines")
             col.prop(g, "brim_gap")
             col.label(text=f"Brim width {g.brim_lines * g.line_width:.1f} mm", icon='INFO')
 
@@ -442,6 +495,12 @@ class GCG_PT_speeds(Tab, bpy.types.Panel):
         sub.enabled = g.overhang_slowdown
         sub.prop(g, "overhang_speed")
         sub.prop(g, "overhang_threshold")
+        col = lay.column(heading="Texture", align=True)
+        col.prop(g, "texture_overhang_slowdown", text="Slow Down")
+        sub = col.column(align=True)
+        sub.enabled = g.texture_overhang_slowdown
+        sub.prop(g, "texture_overhang_speed")
+        sub.prop(g, "texture_overhang_threshold")
         col = lay.column(align=True)
         col.prop(g, "min_layer_time")
         col.prop(g, "min_speed")
@@ -596,6 +655,8 @@ class GCG_PT_slice(Step, bpy.types.Panel):
         notes = []
         if ex.get("overhang", 0) > 0.5:
             notes.append(f"overhangs +{fmt(ex['overhang'])}")
+        if ex.get("texture_overhang", 0) > 0.5:
+            notes.append(f"texture overhangs +{fmt(ex['texture_overhang'])}")
         if ex.get("cooling", 0) > 0.5:
             notes.append(f"cooling +{fmt(ex['cooling'])}")
         if ex.get("volumetric", 0) > 0.5:
@@ -718,6 +779,9 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             col.prop(e, "direction")
         if t in ("DISPLACE", "ZOFFSET") and p != "CONSTANT":
             col.prop(e, "bias")
+        if t in ("DISPLACE", "ZOFFSET") and g.mode in ("SHELL", "SOLID"):
+            r = col.row(align=True)
+            r.prop(e, "follow", expand=True)
         if p in ("NOISE", "SMOOTH_NOISE"):
             col.prop(e, "scale")
             col.prop(e, "seed")

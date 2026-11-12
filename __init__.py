@@ -7,7 +7,7 @@ Sidebar tab "GCODE GEN": 1 Printer, 2 Analyze, 3 Slice Settings, 4 Slice,
 bl_info = {
     "name": "GCODE GEN",
     "author": "Korbinian Enzinger",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > GCODE GEN",
     "description": "Slice models, shape the toolpath with vertex groups and export "

@@ -21,7 +21,7 @@ import mathutils
 import numpy as np
 from gpu_extras.batch import batch_for_shader
 
-from ..core import printers
+from ..core import printers, strokefont
 from ..core.toolpath import FEATURES, F
 from . import state
 
@@ -83,6 +83,9 @@ def values(scene, mode):
     if mode == "DISPLACE" and state.BASE is not None and len(state.BASE.pos) == len(tp.pos):
         return np.linalg.norm(tp.pos - state.BASE.pos, axis=1)
     if mode == "OVERHANG":
+        tex = getattr(tp, "overhang_tex", None)
+        if tex is not None and len(tex) == len(tp.overhang):
+            return np.maximum(tp.overhang, tex) * 100.0
         return tp.overhang * 100.0
     if mode == "MASK":
         from .bridge import active_mask
@@ -384,8 +387,31 @@ def _bed(scene):
                             {"pos": [(0, 0, 0), (a, 0, 0), (0, 0, 0), (0, a, 0), (0, 0, 0), (0, 0, a)],
                              "color": [(1, .25, .25, 1)] * 2 + [(.3, 1, .3, 1)] * 2 + [(.3, .5, 1, 1)] * 2})
     return {"plate": (sh_u, plate), "grid": (sh_l, gridb), "box": (sh_l, box),
-            "outline": (sh_l, outline), "excl": (sh_u, excl),
+            "outline": (sh_l, outline), "excl": (sh_u, excl), "tag": _tag(k, sh_l),
             "axes": (gpu.shader.from_builtin('POLYLINE_FLAT_COLOR'), axes)}
+
+
+TAG = (("gcode_GEN", 7.0), ("by Korbinian Enzinger", 2.8))
+
+
+def _tag(k, sh):
+    """The maker's tag, lettered flat on the floor in front of the plate's
+    front-left corner, like a nameplate: single-stroke technical letters."""
+    out = []
+    y = -4.0
+    for txt, cap in TAG:
+        y -= cap
+        segs = strokefont.segments(txt, cap)
+        if len(segs):
+            q = segs.reshape(-1, 2)
+            pos = np.column_stack([q[:, 0], q[:, 1] + y, np.zeros(len(q))]) / k
+            out.append((batch_for_shader(sh, 'LINES', {"pos": pos.astype(np.float32)}), cap))
+        y -= cap * 0.38 + 2.0          # room for descenders, then the gap
+    return out
+
+
+def sh_tag():
+    return gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
 
 
 def _overhang_batch(scene):
@@ -512,6 +538,10 @@ def draw_view():
             _polyline(*b["outline"], 2.0, (0.75, 0.78, 0.85, 0.9))
             _polyline(*b["box"], 1.2, (0.55, 0.62, 0.75, 0.55))
             _polyline(*b["axes"], 2.5)
+            for bt, cap in b.get("tag") or ():
+                big = cap > 4
+                _polyline(sh_tag(), bt, 1.4 if big else 1.0,
+                          (0.72, 0.75, 0.82, 0.55) if big else (0.62, 0.65, 0.72, 0.45))
             gpu.state.depth_mask_set(True)
         am = state.ANALYSIS_MESH
         if g.show_overhang_mesh and am is not None and g.source is not None \
