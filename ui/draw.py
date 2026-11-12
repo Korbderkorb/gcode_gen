@@ -513,7 +513,7 @@ def _draw_tubes(scene, g):
 def draw_view():
     scene = bpy.context.scene
     g = getattr(scene, "gcg", None)
-    if g is None:
+    if g is None or not g.tool_on:
         return
     try:
         gpu.state.blend_set('ALPHA')
@@ -623,45 +623,266 @@ def _left_margin(ui):
     return x
 
 
-def hud_lines(scene):
-    """The text lines of the HUD (also used by the tests)."""
+def _right_margin(ui):
+    """Clear of the sidebar when it overlaps the viewport."""
+    area = bpy.context.area
+    x = 0.0
+    try:
+        overlap = bpy.context.preferences.system.use_region_overlap
+    except Exception:
+        overlap = True
+    if area is not None and overlap:
+        for r in area.regions:
+            if r.type == 'UI' and r.width > 1:
+                x = max(x, float(r.width))
+    return x
+
+
+def hud_layout(region=None, ui=None):
+    """Where the viewport controls sit (region pixels): the slice button at
+    the bottom centre with the view switch beside it, the layer bar up the
+    left edge, the legend right of the bar. Shared by drawing and gizmos."""
+    region = region or bpy.context.region
+    ui = ui or (bpy.context.preferences.system.ui_scale or 1.0)
+    W = region.width if region is not None else 1000
+    H = region.height if region is not None else 700
+    left = _left_margin(ui)
+    right = _right_margin(ui)
+    cx = (left + W - right) / 2
+    bw, bh = 236 * ui, 30 * ui
+    sw = bh
+    x0 = cx - (bw + 6 * ui + sw) / 2
+    y0 = 14 * ui
+    bar_x = left + 10 * ui
+    by0, by1 = 30 * ui, max(30 * ui + 120 * ui, H * 0.5)
+    return {
+        "slice": (x0, y0, x0 + bw, y0 + bh),
+        "switch": (x0 + bw + 6 * ui, y0, x0 + bw + 6 * ui + sw, y0 + bh),
+        "bar": (bar_x - 12 * ui, by0 - 10 * ui, bar_x + 12 * ui, by1 + 10 * ui),
+        "bar_x": bar_x, "bar_y0": by0, "bar_y1": by1,
+        "legend_x": bar_x + 30 * ui, "ui": ui,
+    }
+
+
+HOVER = {"slice": False, "switch": False, "bar": False}
+
+
+def layer_label(scene):
+    """The layer bar's label: layer, height, how far through the layer."""
+    g = scene.gcg
+    tp = state.FINAL
+    if tp is None or not len(tp.pos):
+        return None
+    nl = int(tp.layer.max()) + 1
+    hi = min(g.layer_hi, nl - 1)
+    zs = tp.pos[tp.layer == hi, 2]
+    z = float(zs.max()) if len(zs) else 0.0
+    move = "" if g.layer_progress >= 0.999 else f"  {g.layer_progress * 100:.0f}% of the layer"
+    return f"Layer {hi + 1} / {nl}   Z {z:.2f} mm{move}"
+
+
+def button_state(scene):
+    """(kind, text) of the slice button: 'busy', 'none', 'slice', 'stale', 'done'."""
     from ..core.gcode import format_duration
     g = scene.gcg
-    p = printers.get(g.printer_slug)
-    lines = [(f"{p['label']}  {g.bed_x:.0f} x {g.bed_y:.0f} x {g.bed_z:.0f} mm", (0.85, 0.87, 0.92, 1))]
+    P = state.PROGRESS
+    if P.get("active"):
+        return "busy", f"{P.get('text') or 'Slicing'}   {P.get('frac', 0.0) * 100:.0f}%"
+    if g.source is None:
+        return "none", "Pick a model to slice"
     tp = state.FINAL
-    if tp is not None and len(tp.pos) and state.EST is not None:
-        e = state.EST
-        nl = int(tp.layer.max()) + 1
-        lines.append((f"{len(tp.pos):,} points  {nl} layers  {format_duration(e['time_s'])}  "
-                      f"{e['filament_g']:.1f} g  {e['filament_mm'] / 1000:.2f} m", (0.75, 0.78, 0.84, 1)))
-        hi = min(g.layer_hi, nl - 1)
-        zs = tp.pos[tp.layer == hi, 2]
-        z = float(zs.max()) if len(zs) else 0.0
-        lt = e["layer_time"][hi] if len(e["layer_time"]) > hi else 0.0
-        move = "" if g.layer_progress >= 0.999 else f"  {g.layer_progress * 100:.0f}% of the layer"
-        lines.append((f"Layer {hi + 1} / {nl}   Z {z:.2f} mm   {format_duration(lt)}{move}",
-                      (0.95, 0.80, 0.45, 1)))
-        for prob in (state.PROBLEMS or [])[:3]:
-            lines.append(("OUTSIDE: " + prob, (1.0, 0.35, 0.3, 1)))
+    if tp is None or not len(tp.pos):
+        return "slice", "Slice"
     if state.STALE:
-        lines.append(("Settings changed - press Slice", (1.0, 0.75, 0.3, 1)))
-    if _tube.get("too_many") and g.display == "EXTRUSION":
-        lines.append((f"Over {TUBE_BUDGET // 1000}k segments: drawn as lines", (0.75, 0.78, 0.84, 1)))
+        return "stale", "Slice again  ·  settings changed"
+    e = state.EST
+    if e is None:
+        return "done", "Sliced"
+    return "done", (f"{format_duration(e['time_s'])}   ·   {e['filament_g']:.1f} g   ·   "
+                    f"{e['filament_mm'] / 1000:.2f} m")
+
+
+def hud_lines(scene):
+    """Text of the viewport controls (also used by the tests): the layer
+    bar's label, the slice button's text, then problems."""
+    lines = []
+    lab = layer_label(scene)
+    if lab:
+        lines.append((lab, (0.95, 0.80, 0.45, 1)))
+    lines.append((button_state(scene)[1], (0.85, 0.87, 0.92, 1)))
+    for prob in (state.PROBLEMS or [])[:3]:
+        lines.append(("OUTSIDE: " + prob, (1.0, 0.35, 0.3, 1)))
     return lines
 
 
+def _round_rect(sh, x0, y0, x1, y1, r, colour):
+    r = max(min(r, (x1 - x0) / 2, (y1 - y0) / 2), 0.0)
+    pts = []
+    for cx, cy, a0 in ((x1 - r, y1 - r, 0), (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180),
+                       (x1 - r, y0 + r, 270)):
+        for k in range(7):
+            t = math.radians(a0 + 90 * k / 6)
+            pts.append((cx + r * math.cos(t), cy + r * math.sin(t)))
+    c = ((x0 + x1) / 2, (y0 + y1) / 2)
+    verts = [c] + pts
+    tris = [(0, i + 1, (i + 1) % len(pts) + 1) for i in range(len(pts))]
+    b = batch_for_shader(sh, 'TRIS', {"pos": verts}, indices=tris)
+    sh.bind()
+    sh.uniform_float("color", colour)
+    b.draw(sh)
+
+
+def _lines2d(segs, colour, width):
+    if not segs:
+        return
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    region = bpy.context.region
+    b = batch_for_shader(sh, 'LINES', {"pos": [p for s_ in segs for p in s_]})
+    sh.bind()
+    sh.uniform_float("viewportSize", (region.width, region.height) if region else (1000, 700))
+    sh.uniform_float("lineWidth", width)
+    sh.uniform_float("color", colour)
+    b.draw(sh)
+
+
+def _shadowed(sh, rect, r, colour, ui):
+    x0, y0, x1, y1 = rect
+    _round_rect(sh, x0 - 1 * ui, y0 - 1 * ui, x1 + 1 * ui, y1 + 1 * ui, r + 1 * ui, (0.0, 0.0, 0.0, 0.35))
+    _round_rect(sh, x0, y0, x1, y1, r, colour)
+
+
+def _draw_button(scene, L, font):
+    ui = L["ui"]
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    kind, label = button_state(scene)
+    x0, y0, x1, y1 = L["slice"]
+    hov = HOVER.get("slice", False)
+    base = {"busy": (0.13, 0.14, 0.16, 0.92), "none": (0.16, 0.17, 0.19, 0.75),
+            "slice": (0.22, 0.52, 0.27, 0.95), "stale": (0.78, 0.47, 0.13, 0.95),
+            "done": (0.15, 0.16, 0.18, 0.92)}[kind]
+    if hov and kind != "none":
+        base = tuple(min(c * 1.25 + 0.03, 1.0) for c in base[:3]) + (base[3],)
+    _shadowed(sh, L["slice"], 6 * ui, base, ui)
+    if kind == "busy":
+        f = float(np.clip(state.PROGRESS.get("frac", 0.0), 0, 1))
+        _round_rect(sh, x0, y0, x0 + max((x1 - x0) * f, 12 * ui), y1, 6 * ui, (0.22, 0.52, 0.27, 0.9))
+    # icon: play (slice), x (cancel), tick (done)
+    ix, iy, s_ = x0 + 15 * ui, (y0 + y1) / 2, 4.5 * ui
+    ink = (0.95, 0.96, 0.98, 1.0) if kind != "none" else (0.6, 0.62, 0.66, 1.0)
+    if kind == "busy":
+        _lines2d([((ix - s_, iy - s_), (ix + s_, iy + s_)), ((ix - s_, iy + s_), (ix + s_, iy - s_))],
+                 ink, 1.6 * ui)
+    elif kind == "done":
+        _lines2d([((ix - s_, iy), (ix - s_ * 0.3, iy - s_ * 0.8)),
+                  ((ix - s_ * 0.3, iy - s_ * 0.8), (ix + s_, iy + s_ * 0.8))],
+                 (0.45, 0.85, 0.5, 1), 1.8 * ui)
+    else:
+        b = batch_for_shader(sh, 'TRIS', {"pos": [(ix - s_ * 0.7, iy - s_), (ix - s_ * 0.7, iy + s_),
+                                                  (ix + s_, iy)]})
+        sh.bind()
+        sh.uniform_float("color", ink)
+        b.draw(sh)
+    blf.size(font, 12 * ui)
+    tw = blf.dimensions(font, label)[0]
+    tx = max((x0 + x1) / 2 - tw / 2 + 8 * ui, x0 + 27 * ui)
+    blf.color(font, *ink)
+    blf.position(font, tx, (y0 + y1) / 2 - 4.5 * ui, 0)
+    blf.draw(font, label)
+    # the view switch: a small square with a sliders glyph
+    x0, y0, x1, y1 = L["switch"]
+    hov = HOVER.get("switch", False)
+    _shadowed(sh, L["switch"], 6 * ui, (0.22, 0.23, 0.26, 0.95) if hov else (0.15, 0.16, 0.18, 0.92), ui)
+    cx_, cy_ = (x0 + x1) / 2, (y0 + y1) / 2
+    knobs = ((-1, 0.35), (0, -0.3), (1, 0.15))
+    _lines2d([((cx_ - 8 * ui, cy_ + k * 6 * ui), (cx_ + 8 * ui, cy_ + k * 6 * ui)) for k, _ in knobs],
+             (0.70, 0.72, 0.78, 1), 1.2 * ui)
+    for k, knob in knobs:
+        yy = cy_ + k * 6 * ui
+        xx = cx_ + knob * 16 * ui
+        _round_rect(sh, xx - 2.3 * ui, yy - 2.3 * ui, xx + 2.3 * ui, yy + 2.3 * ui, 2.3 * ui,
+                    (0.95, 0.96, 0.98, 1))
+
+
+def _draw_bar(scene, L, font):
+    g = scene.gcg
+    tp = state.FINAL
+    if tp is None or not len(tp.pos):
+        return
+    ui = L["ui"]
+    nl = int(tp.layer.max()) + 1
+    hi = min(g.layer_hi, nl - 1)
+    lo = hi if g.layer_only else min(g.layer_lo, hi)
+    x, y0, y1 = L["bar_x"], L["bar_y0"], L["bar_y1"]
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    hov = HOVER.get("bar", False)
+
+    def Y(layer):
+        return y0 + (y1 - y0) * (layer / max(nl - 1, 1))
+    _shadowed(sh, (x - 2 * ui, y0, x + 2 * ui, y1), 2 * ui, (0.30, 0.31, 0.35, 0.95), ui)
+    acc = (0.98, 0.80, 0.40, 1.0)
+    _round_rect(sh, x - 2 * ui, Y(lo), x + 2 * ui, Y(hi), 2 * ui, (acc[0], acc[1], acc[2], 0.85))
+    _lines2d([((x + 5 * ui, Y(t * (nl - 1))), (x + 8 * ui, Y(t * (nl - 1))))
+              for t in np.linspace(0, 1, 11)], (0.55, 0.57, 0.62, 0.8), 1.0)
+    hy = Y(hi)
+    hw, hh = 9 * ui, 5 * ui
+    _shadowed(sh, (x - hw, hy - hh, x + hw, hy + hh), 3.5 * ui, (1.0, 0.90, 0.60, 1) if hov else acc, ui)
+    blf.size(font, 11 * ui)
+    blf.color(font, 0.62, 0.64, 0.70, 1)
+    if abs(hy - y1) > 16 * ui:
+        blf.position(font, x + 12 * ui, y1 - 4 * ui, 0)
+        blf.draw(font, f"{nl}")
+    if abs(hy - y0) > 16 * ui:
+        blf.position(font, x + 12 * ui, y0 - 4 * ui, 0)
+        blf.draw(font, "1")
+    # the label beside the handle
+    zs = tp.pos[tp.layer == hi, 2]
+    z = float(zs.max()) if len(zs) else 0.0
+    blf.size(font, 13 * ui)
+    blf.color(font, *acc)
+    blf.position(font, x + 14 * ui, hy - 4.5 * ui, 0)
+    blf.draw(font, f"{hi + 1}")
+    w1 = blf.dimensions(font, f"{hi + 1}")[0]
+    blf.size(font, 11 * ui)
+    blf.color(font, 0.80, 0.82, 0.87, 1)
+    blf.position(font, x + 14 * ui + w1 + 6 * ui, hy - 4 * ui, 0)
+    extra = "" if g.layer_progress >= 0.999 else f"   {g.layer_progress * 100:.0f}%"
+    blf.draw(font, f"Z {z:.2f}{extra}")
+
+
 def draw_hud(height=None):
-    """Legend and numbers in the bottom-left corner of the viewport."""
+    """The viewport controls (slice button, view switch, layer bar), the
+    legend right of the bar, and problems above it."""
     scene = bpy.context.scene
     g = getattr(scene, "gcg", None)
-    if g is None or not (g.show_legend and (g.show_overlay or g.show_bed)):
+    if g is None or not g.tool_on:
         return
     ui = bpy.context.preferences.system.ui_scale or 1.0
     font = 0
+    L = hud_layout(bpy.context.region, ui)
+    gpu.state.blend_set('ALPHA')
+    try:
+        bar = g.show_hud and g.show_overlay and state.FINAL is not None and len(state.FINAL.pos)
+        if g.show_hud:
+            _draw_button(scene, L, font)
+            if bar:
+                _draw_bar(scene, L, font)
+        x = L["legend_x"] if bar else _left_margin(ui)
+        _draw_legend(scene, g, x, ui, font)
+    finally:
+        gpu.state.blend_set('NONE')
+
+
+def _draw_legend(scene, g, x, ui, font):
+    if not (g.show_legend and (g.show_overlay or g.show_bed)):
+        return
     blf.size(font, 11 * ui)
-    x = _left_margin(ui)
-    lines = hud_lines(scene)
+    lines = []
+    for prob in (state.PROBLEMS or [])[:3]:
+        lines.append(("OUTSIDE: " + prob, (1.0, 0.35, 0.3, 1)))
+    if state.SLICE_ERROR:
+        lines.append((state.SLICE_ERROR, (1.0, 0.35, 0.3, 1)))
+    if _tube.get("too_many") and g.display == "EXTRUSION":
+        lines.append((f"Over {TUBE_BUDGET // 1000}k segments: drawn as lines", (0.75, 0.78, 0.84, 1)))
     leg = (_tube.get("legend") if g.display == "EXTRUSION" and _tube.get("legend") else
            _cache.get("legend")) if g.show_overlay else None
     if state.FINAL is None:
@@ -684,7 +905,6 @@ def draw_hud(height=None):
     if not leg:
         return
     sh = gpu.shader.from_builtin('UNIFORM_COLOR')
-    gpu.state.blend_set('ALPHA')
     y -= 4 * ui
     mode, a, b = leg
     if mode == "FEATURE":
@@ -712,7 +932,6 @@ def draw_hud(height=None):
         name = {it.identifier: it.name for it in
                 g.bl_rna.properties["color_by"].enum_items}.get(mode, mode)
         blf.draw(font, name)
-    gpu.state.blend_set('NONE')
 
 
 def register():

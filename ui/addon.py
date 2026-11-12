@@ -4,7 +4,7 @@ __init__ so the core can be imported without Blender)."""
 import bpy
 from bpy.app.handlers import persistent
 
-from . import bridge, draw, graphs, live, operators, panels, props, state
+from . import bridge, draw, graphs, hud, live, operators, panels, props, state
 
 
 def _is(idb, obj):
@@ -142,6 +142,7 @@ def register():
     panels.register()
     graphs.register()
     draw.register()
+    hud.register()
     for lst, fn in HANDLERS:
         getattr(bpy.app.handlers, lst).append(globals()[fn])
     bpy.app.timers.register(_restore, first_interval=0.5)
@@ -157,6 +158,7 @@ def unregister():
             lst.remove(fn)
     if bpy.app.timers.is_registered(_restore):
         bpy.app.timers.unregister(_restore)
+    hud.unregister()
     draw.unregister()
     graphs.unregister()
     panels.unregister()

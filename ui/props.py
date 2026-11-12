@@ -354,8 +354,13 @@ class GCG_Settings(bpy.types.PropertyGroup):
     speed_solid: FloatProperty(name="Solid", default=60.0, min=1.0, update=SLICE)
     speed_infill: FloatProperty(name="Infill", default=80.0, min=1.0, update=SLICE)
     travel_speed: FloatProperty(name="Travel", default=200.0, min=1.0, update=SLICE)
+    use_min_layer_time: BoolProperty(
+        name="Min Layer Time", default=False, update=STATS,
+        description="Slow down whole layers that print faster than the time below. Off for usual "
+                    "FDM printing (every line at its set speed); for liquid, clay or paste printing, "
+                    "where a layer must firm up before the next one")
     min_layer_time: FloatProperty(name="Min Layer Time", default=4.0, min=0.0, update=STATS,
-                                  description="Slow down layers faster than this (s) so they can cool")
+                                  description="Slow down layers faster than this (s) so they can firm up")
     min_speed: FloatProperty(name="Min Speed", default=10.0, min=1.0, update=STATS)
     overhang_slowdown: BoolProperty(name="Slow Down Overhangs", default=True, update=STATS,
                                     description="The further a line hangs over the layer below, "
@@ -459,6 +464,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                   description="Follow the nozzle through the current layer")
     play_speed: FloatProperty(name="Speed", default=20.0, min=0.1, max=1000.0,
                               description="Playback speed (x real time)")
+    tool_on: BoolProperty(name="GCODE GEN in the Viewport", default=True, update=PREVIEW,
+                          description="Show GCODE GEN in the viewport (print volume, toolpath, "
+                                      "controls). Off: the viewport is left alone")
+    show_hud: BoolProperty(name="Viewport Controls", default=True, update=PREVIEW,
+                           description="The slice button and the layer bar in the viewport")
     show_overlay: BoolProperty(name="Show Toolpath", default=True, update=PREVIEW)
     show_overhang_mesh: BoolProperty(name="Show Overhangs on Model", default=False, update=PREVIEW,
                                      description="Colour the model's faces by how far they overhang")

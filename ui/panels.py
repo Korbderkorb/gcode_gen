@@ -185,6 +185,54 @@ def model_cloud(context):
     return None, None
 
 
+# ------------------------------------------------------------------ title
+class GCG_PT_title(Tab, bpy.types.Panel):
+    """The tool's name, and the eye that turns it on and off in the viewport"""
+    bl_label = "GCODE GEN"
+    bl_order = 0
+    bl_options = {'HIDE_HEADER'}
+
+    def draw(self, context):
+        g = context.scene.gcg
+        row = self.layout.row(align=True)
+        row.scale_y = 1.35
+        row.label(text="GCODE GEN", icon_value=graphs.icon(
+            "logo", lambda: graphs.badge("G", graphs.COLOURS["SLICE"])))
+        sub = row.row(align=True)
+        sub.alignment = 'RIGHT'
+        if g.tool_on:
+            sub.prop(g, "show_hud", text="", icon='RESTRICT_SELECT_OFF' if g.show_hud
+                     else 'RESTRICT_SELECT_ON', emboss=False)
+        sub.prop(g, "tool_on", text="", icon='HIDE_OFF' if g.tool_on else 'HIDE_ON', emboss=False)
+
+
+class GCG_PT_view_quick(bpy.types.Panel):
+    """The viewport's view switch (next to the slice button): how the sliced
+    path is shown. Everything else is in 6 Preview."""
+    bl_label = "View"
+    bl_idname = "GCG_PT_view_quick"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'HEADER'
+    bl_ui_units_x = 11
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.label(text="Toolpath View", icon='HIDE_OFF')
+        lay.row().prop(g, "display", expand=True)
+        lay.prop(g, "color_by", text="")
+        col = lay.column(align=True)
+        r = col.row(align=True)
+        r.prop(g, "show_overlay", text="Path", toggle=True, icon='OUTLINER_DATA_CURVE')
+        r.prop(g, "show_travel", text="Travel", toggle=True, icon='TRACKING')
+        r = col.row(align=True)
+        r.prop(g, "layer_only", text="Only Layer", toggle=True, icon='SNAP_FACE')
+        r.prop(g, "dim_lower", text="Dim Below", toggle=True, icon='MOD_MASK')
+        r = col.row(align=True)
+        r.prop(g, "show_bed", text="Volume", toggle=True, icon='MESH_GRID')
+        r.prop(g, "show_legend", text="Legend", toggle=True, icon='INFO')
+
+
 # ------------------------------------------------------------------ 1 Printer
 class GCG_PT_printer(Step, bpy.types.Panel):
     bl_label = "Printer"
@@ -501,9 +549,13 @@ class GCG_PT_speeds(Tab, bpy.types.Panel):
         sub.enabled = g.texture_overhang_slowdown
         sub.prop(g, "texture_overhang_speed")
         sub.prop(g, "texture_overhang_threshold")
+        col = lay.column(heading="Layer Time", align=True)
+        col.prop(g, "use_min_layer_time", text="Slow Down (liquid / clay)")
+        sub = col.column(align=True)
+        sub.enabled = g.use_min_layer_time
+        sub.prop(g, "min_layer_time")
+        sub.prop(g, "min_speed")
         col = lay.column(align=True)
-        col.prop(g, "min_layer_time")
-        col.prop(g, "min_speed")
         col.prop(g, "max_speed")
         col = lay.column(align=True)
         col.prop(g, "speed_factor")
@@ -853,6 +905,7 @@ class GCG_PT_preview(Step, bpy.types.Panel):
         row.prop(g, "show_overlay", toggle=True, icon='HIDE_OFF')
         row.prop(g, "show_bed", toggle=True, icon='MESH_GRID')
         row.prop(g, "show_legend", toggle=True, icon='INFO')
+        row.prop(g, "show_hud", text="", toggle=True, icon='RESTRICT_SELECT_OFF')
         lay.row().prop(g, "display", expand=True)
         lay.prop(g, "color_by")
         tp = state.FINAL
@@ -980,7 +1033,7 @@ class GCG_PT_export(Step, bpy.types.Panel):
             lay.label(text=g.last_export, icon='FILE')
 
 
-CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
+CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
            GCG_PT_settings, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction, GCG_PT_wire,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 

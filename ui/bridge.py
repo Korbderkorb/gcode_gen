@@ -73,7 +73,7 @@ def settings(scene):
         "speed_solid": g.speed_solid, "speed_infill": g.speed_infill,
         "travel_speed": g.travel_speed, "speed_ring": g.speed_ring,
         "speed_strut": g.speed_strut,
-        "min_layer_time": g.min_layer_time, "min_speed": g.min_speed, "max_speed": g.max_speed,
+        "min_layer_time": g.min_layer_time if g.use_min_layer_time else 0.0, "min_speed": g.min_speed, "max_speed": g.max_speed,
         "global_flow": g.global_flow, "speed_factor": g.speed_factor,
         "max_volumetric": g.max_volumetric,
         "zhop": g.zhop, "hop_min": g.hop_min,

@@ -685,9 +685,19 @@ def build_spiral(mesh, s, progress=None):
 # Shell / Solid
 # --------------------------------------------------------------------------
 
-def _island_of(pt, outers):
+def _island_of(loop, outers):
+    """Which island a loop lies in. Tested with a point nudged a hair into
+    the loop's material (left side), never with a point ON a line: a vertex
+    exactly on an island's own outline is in or out by rounding, and an
+    outer wall dropped that way was a missing line on a whole layer."""
+    loop = np.asarray(loop, float)
+    if loop.ndim == 1:
+        p = loop[None, :2]
+    else:
+        n = pg.right_normals(loop[:, :2])
+        p = loop[:1, :2] - n[:1] * 1e-3
     for i, o in enumerate(outers):
-        if pg.points_in_polygon(np.asarray(pt)[None, :2], o)[0]:
+        if pg.points_in_polygon(p, o)[0]:
             return i
     return -1
 
@@ -789,9 +799,12 @@ def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
                        for o in outers]
             for k in range(walls):
                 level = R.offset((k + 0.5) * w) if k else outer_isl
-                for o, hs in level:
+                for oi, (o, hs) in enumerate(level):
                     for lp in [o] + list(hs):
-                        j = _island_of(lp[0], outers) if len(outers) > 1 else 0
+                        if k == 0 or len(outers) == 1:
+                            j = oi if k == 0 else 0     # the outline IS the island
+                        else:
+                            j = _island_of(lp, outers)
                         if j < 0:
                             continue
                         lp = pg.resample(lp, spacing, corner_deg=corner)
@@ -827,7 +840,7 @@ def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
                 if isl["walls"][0]:
                     islands.append(isl)
             for o, hs in R.offset(inner_level):
-                j = _island_of(o[0], outers) if len(outers) > 1 else 0
+                j = _island_of(o, outers) if len(outers) > 1 else 0
                 if j >= 0:
                     islands[j]["inner"].append((o, hs))
             # infill candidates now, while this layer's field exists (the
