@@ -9,6 +9,18 @@ Each effect = WHAT it changes x WHERE (a mask, 0..1 per point) x a PATTERN.
     PAUSE     dwell 'amount' ms where w crosses a threshold  wire apexes, cooling
     SMOOTH    relax positions along the path, w = strength   calm a noisy mesh
     WIDTH     line width x lerp(1, amount, w)                (flow follows width)
+    OPEN      no extrusion where w >= threshold               pores, honeycomb, gaps
+
+OPEN turns printed segments into dry moves (the travel flag; the point count
+stays). Short gaps are printed through, short leftover lines are left out,
+and a bottom-up support check keeps nothing in the air: a line over an
+opening is kept as a bridge when it is anchored on both sides and short
+enough, otherwise it is opened too.
+
+Waves can flip half a period every N layers (layer_mode ALTERNATE): the
+layers interlock like a chain stitch. DISPLACE's stitch_lift adds the
+matching rise and fall (a quarter period out of step), at most 45% of the
+layer height so a line never digs into the one below.
 
 DISPLACE / ZOFFSET can carry the skin's movement inwards ("follow"): SKIN
 moves only what the effect acts on (the slicer convention for fuzzy skin:
@@ -212,14 +224,20 @@ def pattern(e, base, ch, signed=True):
             ph = ang * max(round(float(e.get("count", 24))), 1)
         else:
             ph = 2 * math.pi * s / scale
-        ph = ph + math.radians(float(e.get("phase", 0.0))) \
-            + math.radians(float(e.get("layer_shift", 0.0))) * base.layer
+        ph = ph + math.radians(float(e.get("phase", 0.0)))
+        if e.get("layer_mode", "TWIST") == "ALTERNATE":
+            every = max(int(e.get("layer_every", 1)), 1)
+            ph = ph + math.pi * ((base.layer.astype(np.int64) // every) % 2)
+        else:
+            ph = ph + math.radians(float(e.get("layer_shift", 0.0))) * base.layer
         if p == "WAVE":
             v = np.sin(ph)
         elif p == "ZIGZAG":
             v = 2 * np.abs(2 * ((ph / (2 * math.pi)) % 1.0) - 1) - 1
         else:
             v = np.sign(np.sin(ph))
+    elif p == "HONEYCOMB":
+        v = honeycomb(e, base) * 2 - 1
     elif p in ("IMAGE", "TEXTURE"):
         arr = ch.get(f"{p.lower()}:{e.get('uid', '')}")
         if arr is None:
@@ -239,6 +257,49 @@ def pattern(e, base, ch, signed=True):
             v = -(v + 1) * 0.5
         return v
     return (v + 1) * 0.5
+
+
+SQRT3 = math.sqrt(3.0)
+
+
+def honeycomb(e, base):
+    """Point-up honeycomb cells on the wall, 0 on a cell wall .. 1 in a cell's
+    centre. Across: a whole number of cells around the object ('count',
+    wave_along ANGLE: they stack from layer to layer) or cells 'scale' mm
+    wide along the path. Up: the cells are stretched so their slanted top
+    edges lean 'cell_angle' degrees from vertical; openings cut from them
+    close over the top without support (40 deg suits any FDM printer)."""
+    n = len(base.pos)
+    if n == 0:
+        return np.zeros(0)
+    a = math.radians(min(max(float(e.get("cell_angle", 40.0)), 10.0), 80.0))
+    k = SQRT3 / math.tan(a)                 # vertical stretch of a regular hexagon
+    if e.get("wave_along", "PATH") == "ANGLE":
+        c = centre_xy(base.pos, base.layer)
+        dx, dy = base.pos[:, 0] - c[:, 0], base.pos[:, 1] - c[:, 1]
+        cnt = max(int(round(float(e.get("count", 24)))), 1)
+        x = np.arctan2(dy, dx) / (2 * math.pi) * cnt
+        r = np.hypot(dx, dy)
+        wall = np.isin(base.feature, list(WALL_FEATURES)) & ~base.travel
+        rm = float(np.median(r[wall])) if wall.any() else float(np.median(r))
+        width = max(2 * math.pi * rm / cnt, 0.1)
+    else:
+        breaks = base.travel.copy()
+        breaks[0] = True
+        width = max(float(e.get("scale", 5.0)), 0.1)
+        x = arc_length(base.pos, breaks) / width
+    x = x + float(e.get("phase", 0.0)) / 360.0
+    y = base.pos[:, 2] / (width * k)
+    # nearest centre of the lattice (columns 1 apart, rows sqrt3/2 apart,
+    # every other row half a cell over): the nearer of two rectangular grids
+    P = np.column_stack([x, y])
+    R = np.array([1.0, SQRT3])
+    A = np.mod(P, R) - R / 2
+    B = np.mod(P - R / 2, R) - R / 2
+    use_a = (A * A).sum(1) < (B * B).sum(1)
+    Q = np.abs(np.where(use_a[:, None], A, B))
+    h = np.maximum(Q[:, 0], Q[:, 0] * 0.5 + Q[:, 1] * SQRT3 / 2)   # 0.5 on the wall
+    return np.clip(1.0 - h / 0.5, 0.0, 1.0)
 
 
 def direction(e, base, ch):
@@ -351,8 +412,15 @@ def apply(base, effects, ch, report=None, zhop=None):
         if kind == "DISPLACE":
             v = pattern(e, cur, ch, signed=True)
             d = direction(e, cur, ch)
-            tp.pos = _carry(base, tp.pos, tp.pos + d * (amt * m * v)[:, None],
-                            e.get("follow", "SKIN"))
+            new = tp.pos + d * (amt * m * v)[:, None]
+            lift = min(max(float(e.get("stitch_lift", 0.0)), 0.0), 0.45)
+            if lift > 0 and e.get("pattern") in ("WAVE", "ZIGZAG", "SQUARE"):
+                # a quarter period out of step: up where the line crosses
+                # over the layer below, down where it crosses under
+                q = pattern(dict(e, phase=float(e.get("phase", 0.0)) + 90.0, bias="BOTH"),
+                            cur, ch, signed=True)
+                new[:, 2] += lift * cur.height * np.clip(m, 0.0, 1.0) * q
+            tp.pos = _carry(base, tp.pos, new, e.get("follow", "SKIN"))
         elif kind == "ZOFFSET":
             v = pattern(e, cur, ch, signed=True)
             new = tp.pos.copy()
@@ -384,6 +452,9 @@ def apply(base, effects, ch, report=None, zhop=None):
                 hit = keep
             ms = -1.0 if e.get("confirm", False) else max(amt, 0.0)
             tp.pause = np.where(hit, ms, tp.pause)
+        elif kind == "OPEN":
+            v = pattern(e, cur, ch, signed=False)
+            openings(tp, m * v, e, report)
         elif kind == "SMOOTH":
             breaks = cur.travel.copy()
             if len(breaks):
@@ -477,8 +548,8 @@ def safe_travel(tp, zhop=None, clearance=None, lift=0.0):
         if a == 0:
             continue
         hops = np.arange(a, b)          # the lift / cross points (not the landing)
-        if len(hops) == 0:
-            continue
+        if len(hops) == 0 or not np.any(tp.feature[hops] == F["TRAVEL"]):
+            continue                    # (an opening: a dry move along the wall)
         path = P[a - 1:b + 1]
         z_way = float(path[:, 2].min())
         # which layers can stand above this travel: the ones near it
@@ -513,6 +584,154 @@ def safe_travel(tp, zhop=None, clearance=None, lift=0.0):
         P[hops, 2] = np.maximum(P[hops, 2], need)
         raised += 1
     return raised
+
+
+# --------------------------------------------------------------------------
+# Openings
+# --------------------------------------------------------------------------
+
+def _true_runs(b):
+    """(start, stop) index arrays of the runs of True in b (stop exclusive)."""
+    d = np.diff(np.concatenate([[0], b.astype(np.int8), [0]]))
+    return np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+
+
+def _dense(tp, seg, step):
+    """XY points along the segments arriving at 'seg', at most 'step' apart
+    (a long infill line has only its two ends)."""
+    if len(seg) == 0:
+        return np.zeros((0, 2))
+    a = tp.pos[seg - 1, :2]
+    b = tp.pos[seg, :2]
+    ln = np.hypot(*(b - a).T)
+    k = np.maximum(np.ceil(ln / step).astype(np.int64), 1)
+    i = np.repeat(np.arange(len(seg)), k)
+    t = (np.arange(len(i)) - np.repeat(np.cumsum(k) - k, k)) / np.repeat(k, k)
+    return np.vstack([a[i] + (b[i] - a[i]) * t[:, None], b])
+
+
+def _held(tp, here, touch, unsup, k):
+    """Is point k (a line's free end) the same spot as another printed,
+    supported point of its layer (the other end of a closed loop)?"""
+    d = np.hypot(*(tp.pos[here, :2] - tp.pos[k, :2]).T)
+    twin = here[(d < 0.01) & (here != k) & touch]
+    return bool(len(twin)) and not unsup[twin].all()
+
+
+def openings(tp, w, e, report=None):
+    """Stop extruding where w >= threshold (see the module notes). Changes
+    tp.travel / speed / overhang in place; returns the opened length (mm)."""
+    n = len(tp.pos)
+    if n < 2:
+        return 0.0
+    thr = float(e.get("threshold", 0.5))
+    gap_min = max(float(e.get("gap_min", 1.0)), 0.0)
+    line_min = max(float(e.get("line_min", 1.0)), 0.0)
+    bridge_max = max(float(e.get("bridge_max", 5.0)), 0.0)
+    feats = e.get("features")
+    feats = list(WALL_FEATURES if feats is None else feats)
+    L = tp.seg_lengths()
+    pr = tp.printing()
+    # segments the effect may open: its kinds of line, never the first layer
+    cand = pr & np.isin(tp.feature, feats) & (tp.layer > 0)
+    cand[0] = False
+    hole = cand & (w >= thr - 1e-9)
+    prev = np.zeros(n, bool)
+    prev[1:] = hole[:-1]
+    op = cand & (hole | prev)            # a segment touching an opened point
+    # gaps too short to be worth a stop: print through (only between two
+    # printed lines; a gap at a line's end, e.g. split by a loop's seam, stays)
+    s0, s1 = _true_runs(op)
+    for a, b in zip(s0, s1):
+        inside = a > 1 and b < n and pr[a - 1] and not op[a - 1] and pr[b] and not op[b]
+        if inside and L[a:b].sum() < gap_min:
+            op[a:b] = False
+    # leftover lines too short to print cleanly between two gaps: leave out
+    # (a short piece at a line's end may go on across a loop's seam: stays)
+    if line_min > 0:
+        s0, s1 = _true_runs(pr & ~op)
+        for a, b in zip(s0, s1):
+            if a > 0 and op[a - 1] and b < n and op[b]:
+                if cand[a:b].all() and L[a:b].sum() < line_min:
+                    op[a:b] = True
+    opened = float(L[op].sum())
+    bridged = 0.0
+    forced = 0.0
+    if e.get("support_check", True) and op.any():
+        lw = _line_width(tp)
+        reach = 0.75 * lw + 0.1
+        # the end of a line may stick out a little past the edge below (the
+        # points of two layers do not sit at the same places along the path)
+        sp = L[pr & (L > 1e-6)]
+        cant = max(2.0 * lw, 2.5 * float(np.median(sp)) if len(sp) else lw)
+        step = max(lw * 0.5, 0.2)
+        lay = tp.layer.astype(np.int64)
+        nl = int(lay.max()) + 1
+        order = np.argsort(lay, kind="stable")
+        starts = np.searchsorted(lay[order], np.arange(nl + 1))
+        is_f = np.isin(tp.feature, feats)
+        for li in range(1, nl):
+            below = order[starts[li - 1]:starts[li]]
+            if not op[below].any():
+                continue
+            here = order[starts[li]:starts[li + 1]]
+            pk = pr & ~op
+            # points of this layer touching a printed (not opened) segment
+            t = pk[here].copy()
+            inner = here + 1 < n
+            t[inner] |= pk[here[inner] + 1]
+            q = here[t & is_f[here]]
+            if len(q) == 0:
+                continue
+            now = _dense(tp, below[pk[below] & (below > 0)], step)
+            was = _dense(tp, below[pr[below] & (below > 0)], step)
+            zq = np.zeros(len(q), np.int64)
+            jn, _ = pg.nearest_by_key(now, np.zeros(len(now), np.int64), tp.pos[q, :2], zq,
+                                      radius=reach)
+            jw, _ = pg.nearest_by_key(was, np.zeros(len(was), np.int64), tp.pos[q, :2], zq,
+                                      radius=reach)
+            # only what the openings took away counts (the model's own
+            # overhangs are the overhang slowdown's business)
+            lost = q[(jn < 0) & (jw >= 0)]
+            if len(lost) == 0:
+                continue
+            u = np.zeros(n, bool)
+            u[lost] = True
+            r0, r1 = _true_runs(u)
+            for i, j in zip(r0, r1 - 1):
+                # the printed piece around points i..j: points a..b
+                a = i
+                while a > 0 and pk[a]:
+                    a -= 1
+                b = j
+                while b + 1 < n and pk[b + 1]:
+                    b += 1
+                seg = np.arange(max(i, a + 1), min(j + 1, b) + 1)   # segments touching i..j
+                span = float(L[seg].sum())
+                # a closed loop's start and end are the same spot: a free end
+                # there is held by the loop's other end when that one stands
+                left = i > a or _held(tp, here, t, u, a)
+                right = j < b or _held(tp, here, t, u, b)
+                if left and right and span <= bridge_max:
+                    tp.overhang[i - 1:j + 2] = 1.0       # a bridge: slow it down
+                    bridged += span
+                elif (left or right) and span <= cant:
+                    tp.overhang[max(i - 1, 0):j + 2] = 1.0   # a short line end out
+                else:
+                    seg = seg[pk[seg]]
+                    op[seg] = True
+                    pk[seg] = False
+                    forced += float(L[seg].sum())
+    if op.any():
+        tp.travel = tp.travel | op
+        ts = tp.meta.get("travel_speed")
+        if ts:
+            tp.speed = np.where(op, float(ts), tp.speed)
+    if report is not None:
+        report["opened_mm"] = report.get("opened_mm", 0.0) + opened + forced
+        report["bridged_mm"] = report.get("bridged_mm", 0.0) + bridged
+        report["support_opened_mm"] = report.get("support_opened_mm", 0.0) + forced
+    return opened + forced
 
 
 # --------------------------------------------------------------------------

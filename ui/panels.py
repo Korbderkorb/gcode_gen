@@ -820,7 +820,7 @@ class GCG_PT_modify(Step, bpy.types.Panel):
         # -- what
         col = box.column(align=True)
         t = e.type
-        if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE"):
+        if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE", "OPEN"):
             col.prop(e, "pattern")
         p = e.pattern
         amount_name = {"DISPLACE": "Distance (mm)", "ZOFFSET": "Height (mm)", "FLOW": "Flow at 1",
@@ -846,7 +846,21 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             else:
                 col.prop(e, "scale", text="Wavelength (mm)")
             col.prop(e, "phase")
-            col.prop(e, "layer_shift")
+            col.row(align=True).prop(e, "layer_mode", expand=True)
+            if e.layer_mode == "ALTERNATE":
+                col.prop(e, "layer_every")
+            else:
+                col.prop(e, "layer_shift")
+            if t == "DISPLACE":
+                col.prop(e, "stitch_lift")
+        elif p == "HONEYCOMB":
+            col.prop(e, "wave_along")
+            if e.wave_along == "ANGLE":
+                col.prop(e, "count", text="Cells Around")
+            else:
+                col.prop(e, "scale", text="Cell Width (mm)")
+            col.prop(e, "cell_angle")
+            col.prop(e, "phase")
         elif p == "IMAGE":
             col.template_ID(e, "image", open="image.open")
             if src is not None and src.type == 'MESH':
@@ -860,12 +874,32 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             col.prop(e, "confirm")
         if t == "SMOOTH":
             col.prop(e, "iterations")
+        if t == "OPEN":
+            col.prop(e, "threshold", text="Open Above")
+            col.prop(e, "gap_min")
+            col.prop(e, "line_min")
+            col.prop(e, "support_check")
+            sub = col.column(align=True)
+            sub.active = e.support_check
+            sub.prop(e, "bridge_max")
+            info = state.SLICE_INFO.get("openings") or {}
+            if e.enabled and info.get("opened_mm"):
+                b = box.column(align=True)
+                b.label(text=f"{info['opened_mm'] / 1000:.2f} m left open, "
+                             f"{info.get('bridged_mm', 0):.0f} mm bridged", icon='MOD_WIREFRAME')
+                extra = info.get("support_opened_mm", 0.0)
+                if extra > 0.5:
+                    r = b.row()
+                    r.alert = True
+                    r.label(text=f"{extra / 1000:.2f} m more left open: nothing below it",
+                            icon='ERROR')
+                    b.label(text="Raise Max Bridge, or use the Honeycomb pattern", icon='BLANK1')
         # -- pictures
         pics = []
         if t != "SMOOTH" and p != "CONSTANT":
             d = {"pattern": p, "scale": e.scale, "seed": e.seed, "octaves": e.octaves,
                  "wave_along": e.wave_along, "count": e.count, "bias": e.bias,
-                 "phase": e.phase * 57.2958}
+                 "phase": e.phase * 57.2958, "cell_angle": e.cell_angle}
             key = "pat " + str(sorted(d.items()))
             pics.append((graphs.icon(key, lambda: graphs.pattern_curve(profile_curve(d))), "Pattern"))
         if state.BASE is not None and e.mask != "ALL":

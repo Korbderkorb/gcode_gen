@@ -144,7 +144,10 @@ def effect_dicts(scene, only_enabled=True):
             "phase": math.degrees(e.phase), "layer_shift": math.degrees(e.layer_shift),
             "seed": e.seed, "octaves": e.octaves, "threshold": e.threshold,
             "min_gap": e.min_gap, "confirm": e.confirm, "iterations": e.iterations,
-            "follow": e.follow,
+            "follow": e.follow, "layer_mode": e.layer_mode, "layer_every": e.layer_every,
+            "stitch_lift": e.stitch_lift, "cell_angle": e.cell_angle, "gap_min": e.gap_min,
+            "line_min": e.line_min, "support_check": e.support_check,
+            "bridge_max": e.bridge_max,
             "features": {F[f] for f in e.features},
         }
         if e.attractor is not None:
@@ -675,8 +678,12 @@ def apply_effects(scene):
     eds = effect_dicts(scene)
     ensure_channels(scene, eds)
     rep = {}
+    # openings move dry at travel speed (also after reopening a file)
+    state.BASE.meta["travel_speed"] = float(scene.gcg.travel_speed)
     state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep, zhop=scene.gcg.zhop)
     state.SLICE_INFO["moved"] = rep.get("moved", 0.0)
+    state.SLICE_INFO["openings"] = {k: rep[k] for k in ("opened_mm", "bridged_mm",
+                                                        "support_opened_mm") if k in rep}
     write_object(scene, state.RESULT)
     refresh_final(scene)
     return state.RESULT
@@ -715,7 +722,7 @@ def _collection(scene):
 
 ATTRS_F = ("gcg_flow", "gcg_speed", "gcg_pause", "gcg_width", "gcg_height", "gcg_overhang",
            "gcg_base_flow", "gcg_base_speed", "gcg_base_pause", "gcg_base_width")
-ATTRS_I = ("gcg_layer", "gcg_feature", "gcg_travel")
+ATTRS_I = ("gcg_layer", "gcg_feature", "gcg_travel", "gcg_base_travel")
 ATTRS_V = ("gcg_normal", "gcg_base")
 
 
@@ -790,6 +797,8 @@ def write_object(scene, tp):
         _set_attr(me, "gcg_layer", "I", tp.layer)
         _set_attr(me, "gcg_feature", "I", tp.feature)
         _set_attr(me, "gcg_travel", "I", tp.travel.astype(np.int32))
+        # the sliced travels (Openings add dry moves to the result only)
+        _set_attr(me, "gcg_base_travel", "I", b.travel.astype(np.int32))
         _set_attr(me, "gcg_normal", "V", tp.normal)
         _set_attr(me, "gcg_overhang", "F", tp.overhang)
         _set_attr(me, "gcg_base", "V", b.pos / k)
@@ -927,6 +936,9 @@ def restore_from_object(scene):
     if tr is not None:
         base.travel = tr.astype(bool)
         res.travel = tr.astype(bool)
+    btr = _read_attr(me, "gcg_base_travel", "I", n)     # (0.5+; older files: the same)
+    if btr is not None:
+        base.travel = btr.astype(bool)
     nr = _read_attr(me, "gcg_normal", "V", n)
     if nr is not None:
         base.normal = nr

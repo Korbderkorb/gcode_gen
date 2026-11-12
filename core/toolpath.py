@@ -317,6 +317,7 @@ class Builder:
         tp.travel[0] = True
         tp.meta = meta or {}
         tp.meta.setdefault("zhop", float(self.d.get("zhop", 0.0)))
+        tp.meta.setdefault("travel_speed", float(self.d.get("travel_speed", 0.0)))
         return tp
 
 

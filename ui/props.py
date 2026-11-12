@@ -154,6 +154,7 @@ class GCG_Effect(bpy.types.PropertyGroup):
         ("ZOFFSET", "Z Offset", "Move points up and down (non-planar)", "EMPTY_SINGLE_ARROW", 4),
         ("WIDTH", "Line Width", "Line width multiplier (extrusion follows)", "ARROW_LEFTRIGHT", 5),
         ("SMOOTH", "Smooth", "Relax the path where weighted", "MOD_SMOOTH", 6),
+        ("OPEN", "Openings", "Leave the wall open where the pattern says", "MOD_WIREFRAME", 7),
     ])
     # ---- where ----
     mask: EnumProperty(name="Where", update=EFFECTS, items=[
@@ -196,6 +197,7 @@ class GCG_Effect(bpy.types.PropertyGroup):
         ("SQUARE", "Square", "Square wave", "IPO_CONSTANT", 5),
         ("IMAGE", "Image (UV)", "An image mapped by the source mesh's UVs", "IMAGE_DATA", 6),
         ("TEXTURE", "Texture", "A Blender procedural texture at each point", "TEXTURE", 7),
+        ("HONEYCOMB", "Honeycomb", "Point-up honeycomb cells on the wall", "MESH_GRID", 8),
     ])
     amount: FloatProperty(name="Amount", default=0.3, update=EFFECTS,
                           description="Distance in mm (Displace/Z), multiplier at full weight (Flow/Speed/Width), or ms (Pause)")
@@ -224,6 +226,21 @@ class GCG_Effect(bpy.types.PropertyGroup):
     phase: FloatProperty(name="Phase", default=0.0, update=EFFECTS, subtype='ANGLE')
     layer_shift: FloatProperty(name="Shift / Layer", default=0.0, update=EFFECTS, subtype='ANGLE',
                                description="Phase change per layer: twisted ribs, braids")
+    layer_mode: EnumProperty(name="Layers", update=EFFECTS, items=[
+        ("TWIST", "Shift", "Turn the wave by an angle on every layer"),
+        ("ALTERNATE", "Alternate", "Flip the wave every N layers")])
+    layer_every: IntProperty(name="Flip Every", default=1, min=1, max=100, update=EFFECTS)
+    stitch_lift: FloatProperty(name="Stitch Lift", default=0.0, min=0.0, max=0.45,
+                               subtype='FACTOR', update=EFFECTS)
+    cell_angle: FloatProperty(name="Cell Slope", default=40.0, min=10.0, max=60.0,
+                              update=EFFECTS)
+    gap_min: FloatProperty(name="Min Opening", default=1.0, min=0.0, soft_max=10.0,
+                           update=EFFECTS)
+    line_min: FloatProperty(name="Min Line", default=1.0, min=0.0, soft_max=10.0,
+                            update=EFFECTS)
+    support_check: BoolProperty(name="Nothing in the Air", default=True, update=EFFECTS)
+    bridge_max: FloatProperty(name="Max Bridge", default=5.0, min=0.0, soft_max=30.0,
+                              update=EFFECTS)
     seed: IntProperty(name="Seed", default=0, min=0, update=EFFECTS)
     octaves: IntProperty(name="Detail", default=2, min=1, max=6, update=EFFECTS)
     image: PointerProperty(name="Image", type=bpy.types.Image, update=EFFECTS)

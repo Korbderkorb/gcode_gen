@@ -433,6 +433,12 @@ PRESETS = [
     ("FUZZY_GROUP", "Fuzzy where Painted", "Fuzzy skin only where a vertex group is painted", "GROUP_VERTEX"),
     ("RIBS", "Ribs / Waves", "Waves around the object that line up from layer to layer", "IPO_SINE"),
     ("TWIST", "Twisted Ribs", "Ribs that turn with height", "MOD_SCREW"),
+    ("KNIT", "Knit / Chain Stitch", "Waves that flip on every layer and rise and fall: the "
+             "layers interlock like knitting", "MOD_CLOTH"),
+    ("HONEYCOMB", "Honeycomb Openings", "Leave the wall open in honeycomb cells that print "
+                  "without support", "MOD_WIREFRAME"),
+    ("OPEN_GROUP", "Openings where Painted", "Leave the wall open where a vertex group is "
+                   "painted", "GROUP_VERTEX"),
     ("NOISE", "Organic Noise", "Smooth 3D noise displacement", "FORCE_TURBULENCE"),
     ("IMAGE", "Image Texture (UV)", "Displace by an image on the source's UVs", "IMAGE_DATA"),
     ("TEXTURE", "Procedural Texture", "Displace by a Blender texture", "TEXTURE"),
@@ -468,7 +474,7 @@ class GCG_OT_effect_add(bpy.types.Operator):
             label = dict((p[0], p[1]) for p in PRESETS)[self.preset]
             e.name = label
             p = self.preset
-            if p in ("FUZZY", "FUZZY_GROUP", "RIBS", "TWIST", "NOISE", "IMAGE", "TEXTURE",
+            if p in ("FUZZY", "FUZZY_GROUP", "RIBS", "TWIST", "KNIT", "NOISE", "IMAGE", "TEXTURE",
                      "ATTRACTOR", "ZWAVE"):
                 # surface effects shape the visible skin, as fuzzy skin does in
                 # a slicer: inner walls stay put so they keep supporting it
@@ -481,6 +487,17 @@ class GCG_OT_effect_add(bpy.types.Operator):
                 e.type, e.pattern, e.amount, e.wave_along, e.count = "DISPLACE", "WAVE", 0.8, "ANGLE", 24
                 if p == "TWIST":
                     e.layer_shift = 0.02
+            elif p == "KNIT":
+                e.type, e.pattern, e.amount, e.wave_along, e.count = "DISPLACE", "WAVE", 0.5, "ANGLE", 48
+                e.layer_mode, e.layer_every, e.stitch_lift = "ALTERNATE", 1, 0.25
+            elif p in ("HONEYCOMB", "OPEN_GROUP"):
+                # every wall, so the opening goes through the whole shell
+                e.features = {"OUTER", "INNER", "SPIRAL", "CUSTOM"}
+                e.type, e.threshold = "OPEN", 0.5
+                if p == "HONEYCOMB":
+                    e.pattern, e.wave_along, e.count = "HONEYCOMB", "ANGLE", 12
+                else:
+                    e.pattern, e.mask, e.mask_name = "CONSTANT", "VGROUP", _first_group(context)
             elif p == "NOISE":
                 e.type, e.pattern, e.amount, e.scale, e.octaves = "DISPLACE", "SMOOTH_NOISE", 1.0, 8.0, 3
             elif p == "IMAGE":

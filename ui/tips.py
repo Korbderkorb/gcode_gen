@@ -277,14 +277,35 @@ TIPS = {
         "follow": "What the walls behind the textured outer wall do",
         "direction": "Which way Displace moves the points",
         "bias": "Whether the pattern pushes outwards, inwards or both ways",
-        "scale": "Size of the pattern in mm: the noise grain, or the wavelength along the path. "
-                 "Fuzzy skin ~0.3-0.5",
-        "count": "How many waves go once around the object. Whole numbers line up from layer "
-                 "to layer into ribs",
+        "scale": "Size of the pattern in mm: the noise grain, the wavelength along the path, "
+                 "or the width of a honeycomb cell. Fuzzy skin ~0.3-0.5",
+        "count": "How many waves (or honeycomb cells) go once around the object. Whole "
+                 "numbers line up from layer to layer into ribs and columns of cells",
         "wave_along": "Count the waves along the path (mm) or around the object (ribs)",
         "phase": "Shifts the wave sideways (degrees)",
         "layer_shift": "Turns the wave a little more on every layer: ribs become a twist, "
                        "two effects with opposite shifts a braid",
+        "layer_mode": "What the wave does from one layer to the next: turn a little "
+                      "(twist), or flip to the opposite side (interlocking stitches)",
+        "layer_every": "Flip the wave after this many layers. 1 = every layer (a fine chain "
+                       "stitch), 2-3 = taller stitches",
+        "stitch_lift": "Lets the line rise where it crosses over the layer below and dip where "
+                       "it crosses under, as a share of the layer height: the layers knit "
+                       "together. 0 = flat, 0.25 = clearly knitted. At most 0.45 so the nozzle "
+                       "never digs into the layer below",
+        "cell_angle": "How steeply the top of each cell closes, in degrees from vertical. "
+                      "40 prints on any printer without support; smaller = taller, narrower "
+                      "cells, larger = rounder cells that need a good fan",
+        "gap_min": "Openings shorter than this (mm) are printed through: the nozzle would "
+                   "only dribble over them",
+        "line_min": "Bits of line shorter than this (mm) left between two openings are left "
+                    "out too: too short to print cleanly",
+        "support_check": "Checks every layer from the bottom up so nothing is printed into "
+                         "the air: a line over an opening is printed as a bridge when it is "
+                         "short enough, otherwise it is left open as well",
+        "bridge_max": "Longest line (mm) printed across an opening below it, as a bridge, "
+                      "slowed down by the overhang speed. Longer ones are left open. "
+                      "5-10 mm suits most PLA prints",
         "seed": "Another seed gives another random pattern with the same look",
         "octaves": "Layers of finer noise added on top (1 = smooth blobs, 4 = rough and "
                    "detailed)",
@@ -293,7 +314,9 @@ TIPS = {
         "uv_map": "Which UV map of the model places the image",
         "texture": "The Blender texture that drives the effect (Clouds, Voronoi, ...)",
         "tex_scale": "Size of the texture: texture units per mm (smaller = bigger pattern)",
-        "threshold": "A pause is placed where the weight reaches this value",
+        "threshold": "Pause: a pause is placed where the weight reaches this value. "
+                     "Openings: the wall is left open where the weight reaches it (lower = "
+                     "bigger openings, thinner walls between them)",
         "min_gap": "At least this much path (mm) between two pauses",
         "confirm": "The printer waits until you confirm, instead of a fixed time",
         "iterations": "How many times the smoothing runs (more = smoother)",
@@ -426,7 +449,10 @@ ENUMS = {
                  "ZOFFSET": "Move points up and down: non-planar, wavy layers. Travels are "
                             "lifted over what this raises",
                  "WIDTH": "Make lines wider or narrower (the extrusion follows)",
-                 "SMOOTH": "Calm a jagged path by evening out its points"},
+                 "SMOOTH": "Calm a jagged path by evening out its points",
+                 "OPEN": "Leave the wall open where the pattern or painting says: pores, "
+                         "windows, honeycomb lace. The nozzle moves across without "
+                         "extruding; nothing is left hanging in the air"},
         "mask": {"ALL": "The whole path (only 'Acts On' limits it)",
                  "VGROUP": "Where a vertex group is painted on the model (Weight Paint)",
                  "ATTRIBUTE": "Where a float or colour attribute of the model says so: "
@@ -441,7 +467,14 @@ ENUMS = {
                     "ZIGZAG": "A sharp triangle wave",
                     "SQUARE": "A wave that jumps between in and out",
                     "IMAGE": "An image on the model's UVs: bright = full effect",
-                    "TEXTURE": "A Blender procedural texture sampled at each point"},
+                    "TEXTURE": "A Blender procedural texture sampled at each point",
+                    "HONEYCOMB": "Honeycomb cells standing on a point, so their tops close "
+                                 "at a printable slope: strongest in the cell centres"},
+        "layer_mode": {"TWIST": "Turn the wave by 'Shift / Layer' on every layer: twisted "
+                                "ribs",
+                       "ALTERNATE": "Flip the wave to the other side every N layers: each "
+                                    "layer bulges where the one below dips, like a chain "
+                                    "stitch"},
         "follow": {"SKIN": "Only the lines the effect acts on move. The inner walls keep the "
                            "model's shape and support the textured skin (the usual fuzzy skin)",
                    "WALLS": "Every inner wall moves with the outer wall next to it: all walls "
