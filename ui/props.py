@@ -164,6 +164,7 @@ class GCG_Effect(bpy.types.PropertyGroup):
         ("ATTRACTOR", "Attractor", "Distance to an object", "FORCE_FORCE", 3),
         ("HEIGHT", "Height", "Ramp between two heights", "SORTSIZE", 4),
         ("LAYERS", "Layer Range", "Only some layers", "ALIGN_JUSTIFY", 5),
+        ("TEXTURE", "Texture", "A Blender texture at each point", "TEXTURE", 6),
     ])
     mask_name: StringProperty(name="Name", update=EFFECTS)
     invert: BoolProperty(name="Invert", update=EFFECTS)
@@ -201,7 +202,7 @@ class GCG_Effect(bpy.types.PropertyGroup):
     ])
     amount: FloatProperty(name="Amount", default=0.3, update=EFFECTS,
                           description="Distance in mm (Displace/Z), multiplier at full weight (Flow/Speed/Width), or ms (Pause)")
-    follow: EnumProperty(name="Inner Walls", update=EFFECTS, items=[
+    follow: EnumProperty(name="Inner Walls", update=EFFECTS, default="WALLS", items=[
         ("SKIN", "Stay", "Only what the effect acts on moves; the inner walls keep the "
                          "model's shape and support the skin (the usual fuzzy skin)", "MESH_CIRCLE", 0),
         ("WALLS", "Follow", "Every inner wall moves with the outer wall next to it: all walls "
@@ -441,6 +442,39 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                    update=SLICE,
                                    description="Pairs of height above the tip, radius (mm). MEASURE YOURS")
     check_collisions: BoolProperty(name="Collision Check", default=True, update=SLICE)
+    lattice_source: EnumProperty(name="Members", update=SLICE, items=[
+        ("EDGES", "Mesh Edges", "Print the model's own edges as strands"),
+        ("POINTS", "Point Grid", "Join the model's points (a 3D grid) by a motif")])
+    # mixed: wireframe with shell areas
+    use_mix: BoolProperty(name="Shell Areas", default=False, update=SLICE)
+    mix_group: StringProperty(name="Vertex Group", default="", update=SLICE)
+    mix_walls: IntProperty(name="Shell Walls", default=2, min=1, max=10, update=SLICE)
+    # support (Shell / Solid)
+    support: BoolProperty(name="Support", default=False, update=SLICE)
+    support_type: EnumProperty(name="Type", update=SLICE, items=[
+        ("NORMAL", "Normal", "Straight columns of lines", "MOD_BUILD", 0),
+        ("TREE", "Tree", "Branches that merge into trunks", "OUTLINER_DATA_LIGHTPROBE", 1)])
+    support_angle: FloatProperty(name="Overhang Angle", default=50.0, min=0.0, max=89.0,
+                                 update=SLICE)
+    support_bed_only: BoolProperty(name="On Bed Only", default=False, update=SLICE)
+    support_z_gap: IntProperty(name="Top Gap", default=1, min=0, max=5, update=SLICE)
+    support_xy_gap: FloatProperty(name="Side Gap", default=0.8, min=0.0, max=5.0, update=SLICE)
+    support_percent: FloatProperty(name="Density", default=15.0, min=2.0, max=100.0,
+                                   subtype='PERCENTAGE', precision=0, update=SLICE)
+    support_pattern: EnumProperty(name="Pattern", update=SLICE, items=[
+        ("CROSS", "Crossed", "Lines turned 90° on every layer"),
+        ("LINES", "Lines", "Lines in one direction on every layer")])
+    support_walls: IntProperty(name="Walls", default=0, min=0, max=3, update=SLICE)
+    support_interface: IntProperty(name="Interface Layers", default=2, min=0, max=10, update=SLICE)
+    support_interface_percent: FloatProperty(name="Interface Density", default=80.0, min=10.0,
+                                             max=100.0, subtype='PERCENTAGE', precision=0,
+                                             update=SLICE)
+    speed_support: FloatProperty(name="Support", default=50.0, min=1.0, update=SLICE)
+    tree_angle: FloatProperty(name="Branch Angle", default=40.0, min=0.0, max=75.0, update=SLICE)
+    tree_tip: FloatProperty(name="Tip Diameter", default=1.6, min=0.4, max=10.0, update=SLICE)
+    tree_growth: FloatProperty(name="Thickening", default=4.0, min=0.0, max=30.0, update=SLICE)
+    tree_max: FloatProperty(name="Max Diameter", default=8.0, min=1.0, max=50.0, update=SLICE)
+    tree_spacing: FloatProperty(name="Tip Spacing", default=5.0, min=1.0, max=30.0, update=SLICE)
     # authored path attributes (CURVE mode)
     attr_flow: StringProperty(name="Flow Attribute", default="flow", update=SLICE)
     attr_speed: StringProperty(name="Speed Attribute", default="speed", update=SLICE)

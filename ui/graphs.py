@@ -179,6 +179,78 @@ def badge(text, colour, ink=(0.06, 0.06, 0.07, 1.0)):
     return image
 
 
+GLYPH_COLOURS = {
+    "FILAMENT": (0.72, 0.52, 0.92, 1.0),
+    "ADHESION": (0.30, 0.78, 0.70, 1.0),
+    "SPEEDS": (0.96, 0.70, 0.24, 1.0),
+    "RETRACT": (0.92, 0.42, 0.56, 1.0),
+    "WIRE": (0.36, 0.86, 0.52, 1.0),
+    "SUPPORT": (0.52, 0.64, 0.92, 1.0),
+    "MIX": (0.98, 0.56, 0.26, 1.0),
+}
+
+
+def glyph(kind, colour=None, ink=(0.06, 0.06, 0.07, 1.0)):
+    """A rounded, coloured tile with a thin pictogram: the icon of a
+    sub-panel (same look as the numbered step badges)."""
+    colour = colour or GLYPH_COLOURS.get(kind, WHITE)
+    size = 64
+    img = np.zeros((size, size, 4), np.float32)
+    img[..., :3] = colour[:3]
+    # rounded square
+    r, a, b = 12.0, 3.0, size - 4.0
+    t = np.linspace(0, math.pi / 2, 8)
+    corners = [(b - r, b - r, 0), (a + r, b - r, 1), (a + r, a + r, 2), (b - r, a + r, 3)]
+    pts = []
+    for cx, cy, q in corners:
+        for u in t + q * math.pi / 2:
+            pts.append((cx + r * math.cos(u), cy + r * math.sin(u)))
+    tile = np.zeros((size, size, 4), np.float32)
+    fill_poly(tile, np.array(pts), (1, 1, 1, 1))
+    img[..., 3] = tile[..., 0]
+    lw = 3.6
+    P = lambda *xy: np.array(xy, float).reshape(-1, 2)   # noqa: E731
+    if kind == "FILAMENT":                       # a spool with a tail
+        ang = np.linspace(0, 2 * math.pi, 40)
+        polyline(img, np.column_stack([32 + 16 * np.cos(ang), 34 + 16 * np.sin(ang)]), ink, lw, True)
+        polyline(img, np.column_stack([32 + 5 * np.cos(ang), 34 + 5 * np.sin(ang)]), ink, lw, True)
+        polyline(img, P(46, 26, 52, 14, 54, 10), ink, lw)
+    elif kind == "ADHESION":                     # part, brim, skirt
+        polyline(img, P(26, 26, 38, 26, 38, 38, 26, 38), ink, lw, True)
+        polyline(img, P(20, 20, 44, 20, 44, 44, 20, 44), ink, lw * 0.75, True)
+        polyline(img, P(12, 12, 52, 12, 52, 52, 12, 52), ink, lw * 0.75, True, dash=4.0)
+    elif kind == "SPEEDS":                       # a gauge
+        ang = np.linspace(math.radians(200), math.radians(-20), 30)
+        polyline(img, np.column_stack([32 + 19 * np.cos(ang), 26 + 19 * np.sin(ang)]), ink, lw)
+        polyline(img, P(32, 26, 44, 40), ink, lw)
+        dots(img, P(32, 26), ink, 4.0)
+    elif kind == "RETRACT":                      # lift, travel, drop
+        polyline(img, P(12, 18, 12, 44, 52, 44, 52, 22), ink, lw)
+        polyline(img, P(45, 29, 52, 20, 59, 29), ink, lw)
+        polyline(img, P(6, 18, 22, 18), ink, lw)
+    elif kind == "WIRE":                         # two rings, a zig-zag between
+        polyline(img, P(10, 14, 54, 14), ink, lw)
+        polyline(img, P(10, 48, 54, 48), ink, lw)
+        polyline(img, P(12, 14, 20, 48, 28, 14, 36, 48, 44, 14, 52, 48), ink, lw * 0.75)
+    elif kind == "SUPPORT":                      # a slab on pillars
+        polyline(img, P(10, 48, 54, 48), ink, lw * 1.3)
+        for x in (16, 26, 38, 48):
+            polyline(img, P(x, 42, x, 12), ink, lw * 0.7)
+        polyline(img, P(10, 10, 54, 10), ink, lw * 0.7)
+    elif kind == "TREE":                         # a branching tree under a slab
+        polyline(img, P(10, 50, 54, 50), ink, lw * 1.3)
+        polyline(img, P(32, 10, 32, 26, 18, 44), ink, lw * 0.8)
+        polyline(img, P(32, 26, 46, 44), ink, lw * 0.8)
+        polyline(img, P(32, 30, 32, 44), ink, lw * 0.8)
+    elif kind == "MIX":                          # half solid, half wire
+        for y in range(14, 50, 5):
+            polyline(img, P(10, y, 30, y), ink, lw * 0.6)
+        polyline(img, P(34, 14, 54, 14), ink, lw * 0.8)
+        polyline(img, P(34, 48, 54, 48), ink, lw * 0.8)
+        polyline(img, P(34, 14, 42, 48, 48, 14, 54, 48), ink, lw * 0.6)
+    return img
+
+
 def ramp_colours(t):
     from .draw import ramp
     return np.column_stack([ramp(t), np.ones(len(np.atleast_1d(t)))])

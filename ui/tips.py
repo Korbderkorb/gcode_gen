@@ -160,8 +160,50 @@ TIPS = {
                             "one in the reference",
         # ---- wireframe
         "wire_height": "Vertical distance between two rings, in mm. The zig-zag struts span "
-                       "this height",
-        "wire_segments": "How many zig-zag struts go around between two rings",
+                       "this height. Point Lattice (mesh edges): the height of one printing "
+                       "band",
+        "wire_segments": "The most zig-zag struts around one ring. Fewer are used where the hot "
+                         "end could not clear a steeper downward strand (from its profile)",
+        "lattice_source": "What the lattice is made of: the model's own edges (any mesh), or "
+                          "its points joined by a motif (a regular 3D grid of points)",
+        "use_mix": "Mix two modes: faces in a vertex group print as solid shell walls, the "
+                   "rest as wireframe",
+        "mix_group": "The vertex group painted on the faces that should print as solid shell "
+                     "(weight 0.5 or more counts)",
+        "mix_walls": "How many walls the shell areas get",
+        # ---- support
+        "support": "Print support under overhangs that are too steep to print in the air. "
+                   "Removed after printing. Modify Path effects never change it, but it "
+                   "follows what they do to the lines above it",
+        "support_type": "Normal: straight columns. Tree: thin branches that merge into trunks "
+                        "(less material, easier to remove, touches less)",
+        "support_angle": "Overhangs leaning further than this from vertical get support. 0 = "
+                         "everything that hangs out, 45-55 = usual, higher = only flat "
+                         "ceilings",
+        "support_bed_only": "Support only stands on the build plate, never on the model "
+                            "(no marks on the model's surface; some overhangs stay unsupported)",
+        "support_z_gap": "Empty layers between the support's top and the model, so it comes "
+                         "off. 1 = usual, 0 = welded on (hard to remove)",
+        "support_xy_gap": "Sideways gap between support and model walls, in mm",
+        "support_percent": "How much of the support's inside is filled with lines. 10-20% = "
+                           "usual, higher = stiffer and harder to remove",
+        "support_pattern": "How the support lines run from layer to layer",
+        "support_walls": "Outline loops around each support column. 0 = lines only (easiest "
+                         "to remove), 1 = sturdier for tall columns. Tree support always has "
+                         "one",
+        "support_interface": "Layers at the top of the support printed dense, so the model's "
+                             "underside comes out smooth. 0 = none",
+        "support_interface_percent": "How dense the interface layers are. 70-90% = smooth "
+                                     "underside, 100% = solid (hard to remove)",
+        "speed_support": "Speed of the support lines, in mm/s",
+        "tree_angle": "How far a branch may lean from vertical as it grows down towards its "
+                      "neighbours and around the model, degrees",
+        "tree_tip": "Diameter of a branch where it touches the model, in mm. Smaller = "
+                    "smaller marks, less hold",
+        "tree_max": "Thickest a trunk gets, in mm",
+        "tree_growth": "How quickly a branch thickens going down, degrees (0 = stays thin)",
+        "tree_spacing": "Distance between the branch tips under an overhang, in mm. Smaller = "
+                        "more tips, better hold",
         "dwell_ms": "How long the nozzle waits at each top point so the strand can cool and "
                     "stand, in ms",
         "strand_width": "Width of a wireframe strand, in mm (for the extrusion amount)",
@@ -412,7 +454,17 @@ ENUMS = {
                  "SHARPEST": "Hidden in the sharpest inward corner of each layer",
                  "RANDOM": "A random spot on every layer: no seam line, small dots all over",
                  "OBJECT": "Nearest to the Seam Object you pick"},
-        "wire_mode": {"TRUSS": "Triangles between the bands, like a bridge truss: the most "
+        "support_type": {"NORMAL": "Straight columns of lines under every overhang: sturdy, "
+                                   "simple, uses more material",
+                         "TREE": "Branches from small tips that lean and merge into trunks: "
+                                 "less material, fewer marks, easy to remove"},
+        "support_pattern": {"CROSS": "Lines turned 90° on every layer: stiffer columns",
+                            "LINES": "Lines in one direction: easiest to remove"},
+        "lattice_source": {"EDGES": "The model's own edges become strands, printed bottom-up "
+                                    "from the bed (any mesh)",
+                           "POINTS": "The model's points, read as a regular 3D grid, joined "
+                                     "by the motif below"},
+        "wire_mode": {"TRUSS":"Triangles between the bands, like a bridge truss: the most "
                                "reliable to print (recommended)",
                       "ZIGZAG": "Square waves with bridges in the air",
                       "SPIKE": "Single strands standing up like bristles",
@@ -459,7 +511,9 @@ ENUMS = {
                               "Geometry Nodes can make it",
                  "ATTRACTOR": "Near an object: full effect at it, fading out to the radius",
                  "HEIGHT": "A ramp from one height to another",
-                 "LAYERS": "Only a range of layers"},
+                 "LAYERS": "Only a range of layers",
+                 "TEXTURE": "Where a Blender texture is bright (Clouds, Voronoi, ...): make "
+                            "one with New, edit it in the Texture tab"},
         "pattern": {"CONSTANT": "The same everywhere: only the 'Where' weight shapes it",
                     "NOISE": "Rough and random from point to point: fuzzy skin",
                     "SMOOTH_NOISE": "Soft, organic blobs (3D noise)",

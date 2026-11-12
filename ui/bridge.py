@@ -98,6 +98,20 @@ def settings(scene):
         "bed_leveling": g.bed_leveling, "purge": g.purge,
         "pause_gcode": g.pause_gcode.strip() or None,
         "seed": 0,
+        # support (Shell / Solid only)
+        "support": bool(g.support) and g.mode in ("SHELL", "SOLID"),
+        "support_type": g.support_type, "support_angle": g.support_angle,
+        "support_bed_only": g.support_bed_only, "support_z_gap": g.support_z_gap,
+        "support_xy_gap": g.support_xy_gap, "support_density": g.support_percent / 100.0,
+        "support_pattern": g.support_pattern,
+        "support_walls": max(g.support_walls, 1) if g.support_type == "TREE" else g.support_walls,
+        "support_interface": g.support_interface,
+        "support_interface_density": g.support_interface_percent / 100.0,
+        "speed_support": g.speed_support,
+        "tree_angle": g.tree_angle, "tree_tip": g.tree_tip, "tree_growth": g.tree_growth,
+        "tree_max": g.tree_max, "tree_spacing": g.tree_spacing,
+        # mixed wireframe + shell areas
+        "mix_walls": g.mix_walls,
     }
     if g.use_z_start:
         s["z_start"] = g.z_start
@@ -380,6 +394,10 @@ class Job:
         self.result = None      # a core Toolpath, once run() is done
         self.ready = None       # a Toolpath built on the main thread already
         self.mesh = None
+        self.edges = None       # (verts, edges) for a mesh-edge lattice
+        self.zone = None        # shell areas of a mixed print (core.mixed.Zone)
+        self.skip_edge = None
+        self.stands = None
         dg = depsgraph()
         if obj.type == 'POINTCLOUD':
             pc = obj.evaluated_get(dg).data
@@ -397,16 +415,42 @@ class Job:
             if g.mode == "CURVE":
                 self.ready = _curve_toolpath(src, self.s, scene)
                 return
-            if g.mode == "WIRE_LATTICE":
+            use_edges = (g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES"
+                         and src.edges is not None and len(src.edges))
+            if g.mode == "WIRE_LATTICE" and not use_edges:
                 pts = np.unique(np.round(src.verts, 4), axis=0)
                 if len(pts) > 20000:
                     raise ValueError(f"{len(pts):,} points is too many for a lattice (max 20,000): "
                                      f"decimate or use a coarser point grid.")
                 self.lattice = pts.tolist()
                 return
+            if use_edges:
+                if len(src.edges) > 60000:
+                    raise ValueError(f"{len(src.edges):,} edges is too many for a printed lattice "
+                                     f"(max 60,000): decimate the model.")
+                self.edges = (src.verts.copy(), np.asarray(src.edges, np.int64))
             if len(src.tris) == 0:
+                if use_edges and not g.use_mix:
+                    return                      # a bare edge net: no faces needed
                 raise ValueError("The model has no faces to slice.")
             self.mesh = slicer.TriMesh(src.verts, src.tris)
+            if g.mode in ("WIRE_RINGS", "WIRE_LATTICE") and g.use_mix:
+                from ..core import mixed
+                name = g.mix_group
+                if not name or name not in obj.vertex_groups:
+                    raise ValueError("Shell Areas: pick the vertex group painted on the faces "
+                                     "that should print as solid shell.")
+                wv = src.weights([name])[name]
+                tri_w = wv[src.tris].mean(axis=1)
+                patch = src.tris[tri_w >= 0.5]
+                if len(patch) == 0:
+                    raise ValueError(f"Shell Areas: nothing is painted in '{name}' "
+                                     f"(weights of 0.5 or more count).")
+                self.zone = mixed.Zone(slicer.TriMesh(src.verts, patch))
+                if self.edges is not None:
+                    E = self.edges[1]
+                    self.skip_edge = (wv[E[:, 0]] >= 0.5) & (wv[E[:, 1]] >= 0.5)
+                    self.stands = wv >= 0.5
         finally:
             src.free()
 
@@ -414,6 +458,13 @@ class Job:
         """The heavy part. No bpy in here."""
         if self.ready is not None:
             self.result = self.ready
+        elif self.zone is not None:
+            from ..core import mixed
+            self.result = mixed.build(self.mesh, self.s, self.zone, edges=self.edges,
+                                      skip_edge=self.skip_edge, stands=self.stands,
+                                      progress=progress)
+        elif self.edges is not None:
+            self.result = wireframe.edges_path(self.edges[0], self.edges[1], self.s, progress)
         elif self.mesh is None:
             self.result = wireframe.lattice_toolpath(self.lattice, self.s)
         elif self.mode == "SPIRAL":
@@ -463,6 +514,11 @@ def slice_scene(scene, progress=None, job=None):
     live._pending.discard("slice")
     state.SLICE_INFO = {"time": time.time() - t0, "mode": g.mode,
                         "warnings": list(base.meta.get("warnings", []))}
+    sup = np.isin(base.feature, (F["SUPPORT"], F["INTERFACE"])) & base.printing()
+    if sup.any():
+        L = base.seg_lengths()
+        state.SLICE_INFO["support"] = (f"{L[sup].sum() / 1000:.2f} m of support on "
+                                       f"{len(np.unique(base.layer[sup]))} layers")
     if g.layer_hi >= 100000 or g.layer_hi > int(base.layer.max()):
         g.layer_hi = int(base.layer.max())
     apply_effects(scene)
@@ -583,7 +639,8 @@ def ensure_channels(scene, eds):
     need_n = any(e["type"] == "DISPLACE" and e["direction"] == "MESH_NORMAL" for e in eds) \
         and "mesh_normal" not in ch
     need_img = [e for e in eds if e["pattern"] == "IMAGE" and f"image:{e['uid']}" not in ch]
-    need_tex = [e for e in eds if e["pattern"] == "TEXTURE" and f"texture:{e['uid']}" not in ch]
+    need_tex = [e for e in eds if (e["pattern"] == "TEXTURE" or e["mask"] == "TEXTURE")
+                and f"texture:{e['uid']}" not in ch]
     if not (need_vg or need_at or need_n or need_img or need_tex):
         return
     g = scene.gcg

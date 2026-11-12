@@ -857,7 +857,7 @@ def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
                     isl["sparse"] = infill_paths(R, inner, inner_level, s, li, zt, density,
                                                  pattern, angle0)
     out = {"z": zt, "h": hh, "islands": islands, "joined": info["joined"],
-           "dropped": info["dropped"]}
+           "dropped": info["dropped"], "loops": ls}
     if li == 0:
         out["raw"] = ls
     return out
@@ -888,6 +888,20 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
                     loops.extend(hs)
             regions.append(raster.fill(loops))
 
+    # ---- support (its own pictures of every layer) ----
+    sup_paths = None
+    if s.get("support", False):
+        _progress(progress, 0.77, "Support")
+        from . import support as sup_mod
+        sup_paths, rep = sup_mod.build([L.get("loops") or [] for L in layers], zs, s)
+        if rep.get("lost"):
+            warn.append(f"{rep['lost']} support branch(es) found no way down to the bed "
+                        f"(Bed Only): those overhangs stay unsupported")
+        if not rep.get("layers"):
+            warn.append("Support is on, but nothing hangs out further than the support angle")
+    for L in layers:
+        L.pop("loops", None)
+
     # ---- pass 3: the path, island by island, nearest first ----
     b = Builder(_defaults(s))
     adhesion(b, first_raw, s, zs[0], h0)
@@ -897,6 +911,8 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
         b.layer = li
         zt, hh = L["z"], L["h"]
         first = li == 0
+        if sup_paths is not None:
+            lay_support(b, sup_paths[li], zt, hh, s, first)
         sp_outer = s["speed_first"] if first else s["speed_outer"]
         sp_inner = s["speed_first"] if first else s["speed_wall"]
         isl_list = [isl for isl in L["islands"] if any(isl["walls"]) or isl["inner"]]
@@ -1002,7 +1018,8 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
         if seams_now:
             prev_seams = seams_now
         L["islands"] = None
-    tp = b.build({"mode": s.get("mode", "SHELL"), "layer_z": zs.tolist(), "warnings": warn})
+    tp = b.build({"mode": s.get("mode", "SHELL"), "layer_z": zs.tolist(), "warnings": warn,
+                  "support_z_gap": int(s.get("support_z_gap", 1))})
     if len(tp.pos):
         pr = tp.printing() & (tp.feature != F["SKIRT"]) & (tp.feature != F["BRIM"])
         if pr.any():
@@ -1012,6 +1029,38 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
                             f"the bed only in a small spot (flatten the base or add a brim)")
     _progress(progress, 1.0, "Done")
     return tp
+
+
+def lay_support(b, sp, z, hh, s, first=False):
+    """One layer of support: its walls, then its lines as zig-zag chains (a
+    chain prints as one line, rows joined at the ends), dense interface
+    last. Points every ~1.5 mm so the support can follow a modified path
+    above it (effects.adapt_support)."""
+    if not sp or not (sp["walls"] or sp["sets"] or sp["dense"]):
+        return
+    w = float(s["line_width"])
+    speed = s["speed_first"] if first else s.get("speed_support", s["speed_wall"])
+    step = max(1.5, 2.0 * w)
+    for lp in sp["walls"]:
+        if len(lp) < 3:
+            continue
+        lp = pg.densify(np.vstack([lp, lp[:1]]), step)[:-1]
+        cur = b.last[:2] if b.last is not None else lp[0]
+        lp = pg.roll_to(lp, pg.nearest_on_loop(lp, cur))
+        b.run(_loop3(lp, z), F["SUPPORT"], speed=speed, height=hh, closed=True)
+    for key, feat in (("sets", F["SUPPORT"]), ("dense", F["INTERFACE"])):
+        chains = []
+        for st in sp[key]:
+            for ch in zigzag_chains(st["segs"], st["angle"], st["sp"]):
+                chains.append(pg.densify(np.vstack(ch), step))
+        chains = [c for c in chains if len(c) >= 2]
+        if not chains:
+            continue
+        cur = b.last[:2] if b.last is not None else None
+        order = pg.order_paths([c[0] for c in chains], [c[-1] for c in chains], cur)
+        for i, rev in order:
+            c = chains[i][::-1] if rev else chains[i]
+            b.run(np.column_stack([c, np.full(len(c), z)]), feat, speed=speed, height=hh)
 
 
 def _clip(sets, raster, img, want):

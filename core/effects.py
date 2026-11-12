@@ -174,6 +174,9 @@ def mask(e, base, ch):
         d = np.linalg.norm(base.pos - a[None, :], axis=1) if e.get("attractor_3d", True) \
             else np.linalg.norm(base.pos[:, :2] - a[None, :2], axis=1)
         m = _falloff(d / r, e.get("falloff", "SMOOTH"))
+    elif src == "TEXTURE":
+        arr = ch.get(f"texture:{e.get('uid', '')}")
+        m = np.zeros(n) if arr is None else np.asarray(arr, float).reshape(n)
     elif src == "PATTERN_ONLY":
         m = np.ones(n)
     else:
@@ -461,6 +464,9 @@ def apply(base, effects, ch, report=None, zhop=None):
                 breaks[0] = True
             tp.pos = _smooth(tp.pos, np.clip(m, 0, 1), breaks, int(e.get("iterations", 4)))
     if len(tp.pos):
+        moved_sup = adapt_support(base, tp)
+        if report is not None and moved_sup:
+            report["support_adapted"] = moved_sup
         _anchor_hops(base, tp)
     dz = np.abs(tp.pos[:, 2] - base.pos[:, 2]) if len(tp.pos) else np.zeros(0)
     if len(dz) and dz.max() > 1e-6:
@@ -470,6 +476,60 @@ def apply(base, effects, ch, report=None, zhop=None):
     if report is not None:
         report["moved"] = float(np.linalg.norm(tp.pos - base.pos, axis=1).max()) if len(tp.pos) else 0.0
     return tp
+
+
+SUPPORT_F = (F["SUPPORT"], F["INTERFACE"])
+
+
+def adapt_support(base, tp):
+    """The support follows what it holds up. Effects never act on support
+    (it is not a kind of line they can pick), but they move the model's
+    lines above it: a Z offset lifts an overhang, a bulge pushes it out.
+    Every support point takes the movement of the nearest model point in
+    the layer it holds up (z_gap + 1 layers higher), fully at the top of the
+    support and fading out over the layers below it, so the support's top
+    stays exactly under the moved lines and its foot stays on the bed.
+    Returns how many support points moved."""
+    sup = np.isin(base.feature, SUPPORT_F)
+    if not sup.any():
+        return 0
+    # only what the support holds up: walls hanging out (their overhang) and
+    # skins / infill (printed over it); a straight wall next to the support
+    # (a stem) is not held, and its texture must not shake the support
+    walls = np.isin(base.feature, (F["OUTER"], F["INNER"], F["SPIRAL"]))
+    model = ((walls & (base.overhang > 0.25))
+             | np.isin(base.feature, (F["SOLID"], F["BOTTOM"], F["INFILL"])))
+    d = tp.pos - base.pos
+    mv = model & (np.abs(d).max(axis=1) > 1e-6)
+    if not mv.any():
+        return 0
+    mi = np.nonzero(model)[0]
+    si = np.nonzero(sup)[0]
+    gap = int(tp.meta.get("support_z_gap", base.meta.get("support_z_gap", 1)))
+    hh = base.height[base.printing()]
+    h = float(np.median(hh)) if len(hh) else 0.2
+    w = _line_width(base)
+    # fade over enough layers that no layer gets more than ~25% taller or
+    # thinner, and over at least 4
+    depth = max(4, int(math.ceil(float(np.abs(d[mv, 2]).max()) / (0.25 * max(h, 0.05)))))
+    depth = min(depth, 200)
+    radius = max(4.0 * w, 2.0)
+    delta = np.zeros((len(si), 3))
+    todo = np.ones(len(si), bool)
+    for k in range(depth):
+        q = np.nonzero(todo)[0]
+        if len(q) == 0:
+            break
+        j, _ = pg.nearest_by_key(base.pos[mi, :2], base.layer[mi].astype(np.int64),
+                                 base.pos[si[q], :2],
+                                 base.layer[si[q]].astype(np.int64) + gap + 1 + k, radius)
+        ok = j >= 0
+        if ok.any():
+            delta[q[ok]] = d[mi[j[ok]]] * (1.0 - k / depth)
+            todo[q[ok]] = False
+    moved = np.abs(delta).max(axis=1) > 1e-9
+    tp.pos[si] = base.pos[si] + delta
+    return int(moved.sum())
 
 
 def travel_runs(tp):

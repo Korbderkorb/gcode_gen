@@ -41,6 +41,8 @@ FEATURES = [
     ("BOTTOM", "Bottom / Top Solid", (0.55, 0.30, 0.90)),
     ("SKIRT", "Skirt", (0.55, 0.80, 0.85)),
     ("BRIM", "Brim", (0.30, 0.75, 0.70)),
+    ("SUPPORT", "Support", (0.62, 0.66, 0.74)),
+    ("INTERFACE", "Support Interface", (0.42, 0.52, 0.82)),
 ]
 F = {code: i for i, (code, _, _) in enumerate(FEATURES)}
 

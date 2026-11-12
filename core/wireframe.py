@@ -9,8 +9,12 @@ Two generators, both from the Grasshopper toolkit:
   rule-(b) travel flags are kept exactly; only Rhino types became tuples.
 
 * ``rings_path`` -- the 2_3 wireframe: horizontal contour RINGS every few
-  millimetres, joined by a zig-zag of free-standing STRUTS with a dwell at
-  each apex (WirePrint style).
+  millimetres (every island and hole), joined by a zig-zag of free-standing
+  STRUTS with a dwell at each apex (WirePrint style), spaced so the hot end
+  clears every downward strand.
+
+* ``edges_path`` -- a mesh's own edges as strands, printed bottom-up, each
+  growing from something already standing.
 
 ``check_collisions`` is the cone check from 2_4, usable on any toolpath.
 
@@ -125,13 +129,18 @@ class HeightMap:
 
 def check_collisions(pos, seg_travel, profile=None, limit=2000):
     """Run the cone check along a path. pos (N,3), seg_travel (N,) per segment.
-    Returns (points, worst_penetration, first_index, hit_count)."""
+    Returns (points, worst_penetration, first_index, hit_count).
+
+    A segment is checked against everything printed before it EXCEPT the
+    segment just before it: that strand is still attached to the nozzle tip
+    (at the shared point the tip's own radius always 'overlaps' it)."""
     profile = profile or DEFAULT_PROFILE
     hmap = HeightMap(max(max(r for _, r in profile) / 6.0, 1.0), profile)
     pts = []
     worst = None
     n_hits = 0
     P = [tuple(map(float, p)) for p in pos]
+    pending = None
     for i in range(1, len(P)):
         a, b = P[i - 1], P[i]
         for (pt, pen) in hmap.hits(a, b):
@@ -140,9 +149,24 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000):
                 pts.append(pt)
             if worst is None or pen > worst[0]:
                 worst = (pen, i)
+        if pending is not None:
+            hmap.add(*pending)
+            pending = None
         if not seg_travel[i]:
-            hmap.add(a, b)
+            pending = (a, b)
     return pts, (worst[0] if worst else 0.0), (worst[1] if worst else -1), n_hits
+
+
+def down_slope(profile):
+    """How far a strand printed DOWNWARDS must run sideways per mm it drops
+    so the hot end clears it: the steepest flank of the nozzle profile
+    (its tip radius left out: the strand leaves from the tip)."""
+    r0 = profile[0][1]
+    best = 0.0
+    for h, r in profile[1:]:
+        if h > 1e-6:
+            best = max(best, (r - r0) / h)
+    return max(best, 0.5)
 
 
 # --------------------------------------------------------------------------
@@ -558,12 +582,15 @@ def lattice_toolpath(points, s):
                      height=s.get("strand_width", s["line_width"]),
                      feature=F["STRUT"])
     tp.speed[tp.travel] = s["travel_speed"]
-    # layer index from the Z bands, so the layer slider works
+    # layer index from the Z bands, so the layer slider works. A pass prints
+    # up into the next band (apexes), so a point gets the highest band
+    # reached so far minus one: the index only ever goes up along the path.
     zs = tp.pos[:, 2]
     tol = max(float(s.get("tol", 0.5)), 1e-6)
     keys = np.round(zs / tol).astype(np.int64)
     uniq = np.unique(keys)
-    tp.layer = np.searchsorted(uniq, keys).astype(np.int32)
+    band = np.searchsorted(uniq, keys).astype(np.int64)
+    tp.layer = np.maximum(np.maximum.accumulate(band) - 1, 0).astype(np.int32)
     tp.meta = {"mode": "LATTICE", "status": r["status"], "warnings": r["notes"],
                "collisions": r["collisions"], "lattice_edges": len(r["lattice_edges"])}
     return tp
@@ -573,87 +600,353 @@ def lattice_toolpath(points, s):
 # 2_3: rings + zig-zag struts
 # --------------------------------------------------------------------------
 
-def rings_path(mesh, s, progress=None):
-    """Contour rings every wire_height mm, joined by zig-zag struts.
-
-    Ring k is printed flat; then the struts climb from ring k to the next
-    ring's height and back down, one triangle per ring segment, with a dwell at
-    every apex while the strand freezes; then ring k+1 is laid ON the apexes.
-    While a zig-zag is printed nothing above the nozzle exists yet, so the
-    order itself is collision-safe (the cone check still runs).
-    """
-    from . import slicer
-    H = float(s.get("wire_height", 5.0))
-    n = int(max(s.get("wire_segments", 48), 3))
-    z_first = mesh.lo[2] + s["first_layer_height"]
-    zs = [z_first]
-    while zs[-1] + H <= mesh.hi[2] + 1e-6:
-        zs.append(zs[-1] + H)
-    rings = []
-    ref = s.get("seam_point")
-    for k, z in enumerate(zs):
-        if progress:
-            progress(k / max(len(zs), 1), "Rings")
-        zc = min(max(z - 0.05, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
-        loops, _ = mesh.slice(zc)
-        isl = pg.nest(loops)
-        if not isl:
-            continue
-        outer = isl[0][0]
-        if s.get("reorder", False):
-            c = outer.mean(axis=0)
-            ang = np.arctan2(outer[:, 1] - c[1], outer[:, 0] - c[0])
-            outer = outer[np.argsort(ang)]
-        ring = pg.resample_count(outer, n)
-        i0 = pg.seam_index(ring, "NEAREST" if ref is not None else "REAR", ref)
-        ring = pg.roll_to(ring, i0)
-        ref = ring[0]
-        rings.append((z, ring))
-    if len(rings) < 2:
-        raise ValueError("Wire Rings needs at least two rings: lower the ring height.")
-    w = s.get("strand_width", s["line_width"])
-    b = Builder({"width": w, "height": w, "speed": s["speed_ring"],
-                 "travel_speed": s["travel_speed"], "zhop": s.get("zhop", 0.0)})
-    dwell = float(s.get("dwell_ms", 600.0))
-    for k, (z, ring) in enumerate(rings):
-        b.layer = k
-        r3 = np.column_stack([ring, np.full(n, z)])
-        nrm = np.column_stack([pg.right_normals(ring), np.zeros(n)])
-        hh = s["first_layer_height"] if k == 0 else w
-        b.run(r3, F["RING"], speed=s["speed_first"] if k == 0 else s["speed_ring"],
-              width=s["line_width"] if k == 0 else w, height=hh, normals=nrm,
-              closed=True, flow=s.get("ring_flow", 1.0),
-              connect="travel" if k == 0 else "print")
-        if k + 1 >= len(rings):
-            break
-        z1, up = rings[k + 1]
-        # apex j sits half a segment along the NEXT ring
-        mid = (np.vstack([up[1:], up[:1]]) + up) * 0.5
-        pts, pauses, nr = [], [], []
-        upn = np.column_stack([pg.right_normals(up), np.zeros(n)])
-        for j in range(n):
-            pts.append([mid[j, 0], mid[j, 1], z1])
-            pauses.append(dwell)
-            nr.append(upn[j])
-            jj = (j + 1) % n
-            pts.append([ring[jj, 0], ring[jj, 1], z])
-            pauses.append(0.0)
-            nr.append(nrm[jj])
-        b.run(np.asarray(pts), F["STRUT"], speed=s["speed_strut"], width=w, height=w,
-              normals=np.asarray(nr), pause=np.asarray(pauses),
-              flow=s.get("strut_flow", 1.0), connect="print")
-        # climb to the next ring's start: a vertical strut
-        b.run(np.array([[up[0, 0], up[0, 1], z1]]), F["STRUT"], speed=s["speed_strut"],
-              width=w, height=w, normals=upn[:1], pause=np.array([dwell]),
-              flow=s.get("strut_flow", 1.0), connect="print")
-    tp = b.build({"mode": "WIRE_RINGS", "layer_z": [z for z, _ in rings], "warnings": []})
+def _wire_status(tp, s, head):
+    profile, measured = parse_profile(s.get("nozzle_profile") or [])
+    lines = [head, f"Hot end: {'measured' if measured else 'DEFAULT GUESS - measure yours'}"]
     if s.get("check", True) and len(tp.pos) > 1:
-        profile, measured = parse_profile(s.get("nozzle_profile") or [])
         pts, worst, first, hits = check_collisions(tp.pos, tp.travel, profile)
         tp.meta["collisions"] = pts
-        tp.meta["status"] = (f"{len(rings)} rings x {n} segments, struts {H:.1f} mm tall\n"
-                             f"Hot end: {'measured' if measured else 'DEFAULT GUESS - measure yours'}\n"
-                             + ("COLLISIONS: none detected" if not hits else
-                                f"COLLISIONS: {hits} sample(s), worst {worst:.1f} mm inside the "
-                                f"envelope at move {first}: fewer segments or lower rings"))
+        lines.append("COLLISIONS: none detected" if not hits else
+                     f"COLLISIONS: {hits} sample(s), worst {worst:.1f} mm inside the envelope "
+                     f"at move {first}")
+    tp.meta["status"] = "\n".join(lines)
+
+
+def ring_heights(mesh, s):
+    H = max(float(s.get("wire_height", 5.0)), 0.3)
+    zs = [mesh.lo[2] + s["first_layer_height"]]
+    while zs[-1] + H <= mesh.hi[2] + 1e-6:
+        zs.append(zs[-1] + H)
+    return zs
+
+
+def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
+    """Contour rings every wire_height mm, joined by zig-zag struts.
+
+    Every island and every hole of a section is a ring. Between two ring
+    heights each upper ring gets apexes along it; each apex stands on the
+    nearest point of a ring below (its foot). The zig-zag climbs from a
+    foot to its apex (dwell while the strand freezes) and comes down to the
+    next foot: apexes are spaced so that this downward strand is no steeper
+    than the hot end's flank (down_slope), else the nozzle would hit the
+    strand it just printed. The zig-zag ends going UP, at its last apex, and
+    the upper ring is printed from there, lying on the apexes. A ring with
+    nothing below to stand on is left out (it would hang in the air).
+
+    blocked(xy (n,2), z) -> bool (n,): where the wire must not go (shell
+    areas of a mixed print); rings are cut there, no apex stands there.
+    resting(xy, z) -> bool (n,): where a ring lies on something else (the
+    top of a shell area): such a ring needs no struts.
+    cut(xy, z) -> bool (n,): where a RING must not go (the shell area
+    itself; a ring may touch it, a strut keeps the clearance). Default:
+    blocked.
+    """
+    from . import slicer  # noqa: F401  (mesh is a slicer.TriMesh)
+    H = max(float(s.get("wire_height", 5.0)), 0.3)
+    profile, _ = parse_profile(s.get("nozzle_profile") or [])
+    slope = down_slope(profile)
+    cap = int(max(s.get("wire_segments", 48), 3))
+    w = float(s.get("strand_width", s["line_width"]))
+    dwell = float(s.get("dwell_ms", 600.0))
+    reach = max(H * 2.5, 3.0)           # the furthest a strut may lean (about 68 deg)
+    zs = ring_heights(mesh, s)
+    levels = []
+    for k, z in enumerate(zs):
+        if progress:
+            progress(0.5 * k / max(len(zs), 1), "Rings")
+        zc = min(max(z - 0.05, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
+        loops, _ = mesh.slice_closed(zc, float(s.get("close_gaps", 2.0)))
+        rings = []
+        for o, hs in pg.nest(loops):
+            for lp in [o] + list(hs):
+                if abs(pg.signed_area(lp)) < (2 * w) ** 2:
+                    continue
+                rings.append(pg.resample(lp, max(min(1.0, H / 4), 0.3), corner_deg=30.0))
+        levels.append((z, rings))
+    if sum(1 for _, r in levels if r) < 2:
+        raise ValueError("Wire Rings needs at least two ring heights: lower the ring height.")
+    b = Builder({"width": w, "height": w, "speed": s["speed_ring"],
+                 "travel_speed": s["travel_speed"], "zhop": max(s.get("zhop", 0.0), 0.4),
+                 "hop_min": s.get("hop_min", 2.0)})
+    printed = []            # per level: list of ring point arrays actually printed
+    skipped = 0
+    gaps = 0
+    top_z = [mesh.lo[2]]
+
+    def print_ring(ring, z, k, start_xy=None):
+        """A ring at z (cut where blocked), starting nearest start_xy."""
+        r = ring
+        if start_xy is not None:
+            r = pg.roll_to(r, pg.nearest_on_loop(r, start_xy))
+        stop = cut if cut is not None else blocked
+        keep = np.ones(len(r), bool) if stop is None else ~stop(r, z)
+        if not keep.any():
+            return None
+        first = k == 0
+        sp = s["speed_first"] if first else s["speed_ring"]
+        width = s["line_width"] if first else w
+        hh = s["first_layer_height"] if first else w
+        nrm = np.column_stack([pg.right_normals(r), np.zeros(len(r))])
+        if keep.all():
+            near = (start_xy is not None and b.last is not None
+                    and abs(b.last[2] - z) < 1e-6 and np.hypot(*(b.last[:2] - r[0])) < 2.0)
+            b.run(np.column_stack([r, np.full(len(r), z)]), F["RING"], speed=sp, width=width,
+                  height=hh, normals=nrm, closed=True, flow=s.get("ring_flow", 1.0),
+                  connect="print" if near else "travel")
+        else:
+            # open arcs between the blocked parts (rolled so an arc does not wrap)
+            i0 = int(np.argmin(keep))
+            r2, k2, n2 = np.roll(r, -i0, axis=0), np.roll(keep, -i0), np.roll(nrm, -i0, axis=0)
+            d = np.diff(np.concatenate([[0], k2.astype(np.int8), [0]]))
+            for a, e in zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]):
+                if e - a >= 2:
+                    b.run(np.column_stack([r2[a:e], np.full(e - a, z)]), F["RING"], speed=sp,
+                          width=width, height=hh, normals=n2[a:e], flow=s.get("ring_flow", 1.0))
+        top_z[0] = max(top_z[0], z)
+        return r[keep]
+
+    # level 0 sits on the bed
+    z0, rings0 = levels[0]
+    b.layer = 0
+    done0 = []
+    for ring in rings0:
+        got = print_ring(ring, z0, 0, b.last[:2] if b.last is not None else None)
+        if got is not None:
+            done0.append(got)
+    printed.append(done0)
+    for k in range(1, len(levels)):
+        if progress:
+            progress(0.5 + 0.5 * k / len(levels), "Struts")
+        z1, rings = levels[k]
+        z = levels[k - 1][0]
+        below = printed[-1]
+        b.layer = k
+        done = []
+        B = np.vstack(below) if below else np.zeros((0, 2))
+        for ring in _nearest_first(rings, b.last):
+            if resting is not None:
+                rest = resting(ring, z1)
+                if rest.mean() > 0.5:
+                    # it lies on a shell area's top: no struts needed
+                    got = print_ring(ring, z1, k, b.last[:2] if b.last is not None else None)
+                    if got is not None:
+                        done.append(got)
+                    continue
+            if len(B) == 0:
+                skipped += 1
+                continue
+            # apexes along the ring, spaced for a printable downward strand
+            per = pg.perimeter(ring)
+            pitch = max(slope * (z1 - z) * 1.05, per / cap, 2.0 * w)
+            n_ap = max(int(per // pitch), 3)
+            ap = pg.resample_count(ring, n_ap)
+            if b.last is not None:
+                ap = pg.roll_to(ap, pg.nearest_on_loop(ap, b.last[:2]))
+            ok = np.ones(n_ap, bool) if blocked is None else ~blocked(ap, z1)
+            j, dist = pg.nearest_by_key(B, np.zeros(len(B), np.int64), ap,
+                                        np.zeros(n_ap, np.int64), radius=reach)
+            ok &= j >= 0
+            if blocked is not None and ok.any():
+                ok[ok] &= ~blocked(B[j[ok]], z)
+            if ok.sum() < 3:
+                skipped += 1
+                continue
+            feet = B[np.maximum(j, 0)]
+            # the zig-zag: foot -> apex (dwell) -> next foot -> ... ending UP
+            idx = np.nonzero(ok)[0]
+            pts, pauses = [], []
+            last_i = None
+            for i in idx:
+                if last_i is not None and i != last_i + 1:
+                    gaps += 1
+                    _emit_struts(b, pts, pauses, s, w)
+                    pts, pauses = [], []
+                if not pts:
+                    b.travel_to(np.array([feet[i, 0], feet[i, 1], z]),
+                                hop=max(b.d["zhop"], top_z[0] + b.d["zhop"] - z))
+                else:
+                    pts.append([feet[i, 0], feet[i, 1], z])
+                    pauses.append(0.0)
+                pts.append([ap[i, 0], ap[i, 1], z1])
+                pauses.append(dwell)
+                last_i = i
+            _emit_struts(b, pts, pauses, s, w)
+            top_z[0] = max(top_z[0], z1)
+            got = print_ring(ring, z1, k, b.last[:2])
+            if got is not None:
+                done.append(got)
+        printed.append(done)
+    tp = b.build({"mode": "WIRE_RINGS", "layer_z": [z for z, _ in levels], "warnings": []})
+    if skipped:
+        tp.meta["warnings"].append(f"{skipped} ring(s) have nothing below them to stand on "
+                                   f"(an island starting in mid-air): left out")
+    if gaps:
+        tp.meta["warnings"].append(f"{gaps} gap(s) in a zig-zag where no ring below was near "
+                                   f"enough: the ring above bridges them")
+    n_r = sum(len(p) for p in printed)
+    _wire_status(tp, s, f"{n_r} rings on {len(levels)} heights, struts {H:.1f} mm tall, "
+                        f"apexes at least {slope * H * 1.05:.1f} mm apart")
+    return tp
+
+
+def _nearest_first(rings, last):
+    out, todo = [], list(range(len(rings)))
+    cur = None if last is None else last[:2]
+    while todo:
+        if cur is None:
+            i = todo[0]
+        else:
+            i = min(todo, key=lambda q: float(((rings[q] - cur) ** 2).sum(axis=1).min()))
+        todo.remove(i)
+        out.append(rings[i])
+        cur = rings[i][0]
+    return out
+
+
+def _emit_struts(b, pts, pauses, s, w):
+    if not pts:
+        return
+    P = np.asarray(pts, float)
+    b.run(P, F["STRUT"], speed=s["speed_strut"], width=w, height=w,
+          pause=np.asarray(pauses, float), flow=s.get("strut_flow", 1.0), connect="print")
+
+
+# --------------------------------------------------------------------------
+# A mesh's own edges, printed bottom-up
+# --------------------------------------------------------------------------
+
+def edges_path(verts, edges, s, progress=None, skip_edge=None, band_of=None, stands=None):
+    """Print the edges of a mesh as free-standing strands, bottom-up.
+
+    A node is 'standing' once it is on the bed or reached by a printed edge.
+    Only edges with a standing end are printed, from that end out (a strand
+    always grows from something solid). Edges go in height bands
+    (wire_height): every edge whose top is in the band is printed before
+    the next band starts, the nozzle following one edge into the next where
+    it can, jumping (lifted over everything printed) where it cannot.
+    Upwards is always fine; an edge that has to be printed downwards into
+    the air must be no steeper than the hot end allows (down_slope), else it
+    waits for its lower end to be reached another way, and only at the end
+    of the band is it printed anyway (and counted).
+
+    skip_edge: optional bool (m,) of edges to leave out (shell areas).
+    stands: optional bool (n,) of nodes that stand already (on a shell area).
+    band_of: optional function z -> band index (to interleave with shells).
+    """
+    V = np.asarray(verts, float)
+    E = np.asarray(edges, np.int64).reshape(-1, 2)
+    if len(E) == 0:
+        raise ValueError("The mesh has no edges to print as a lattice.")
+    L = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1)
+    keep = L > 1e-6
+    if skip_edge is not None:
+        keep &= ~np.asarray(skip_edge, bool)
+    E = E[keep]
+    if len(E) == 0:
+        raise ValueError("No edges left to print.")
+    H = max(float(s.get("wire_height", 5.0)), 0.5)
+    profile, _ = parse_profile(s.get("nozzle_profile") or [])
+    slope = down_slope(profile)
+    w = float(s.get("strand_width", s["line_width"]))
+    dwell = float(s.get("dwell_ms", 600.0))
+    zmin = float(V[:, 2].min())
+    bed_tol = max(float(s.get("first_layer_height", 0.2)), 0.3)
+    standing = V[:, 2] <= zmin + bed_tol
+    if stands is not None:
+        standing |= np.asarray(stands, bool)
+    top = np.maximum(V[E[:, 0], 2], V[E[:, 1], 2])
+    band = (np.floor((top - zmin) / H).astype(np.int64) if band_of is None
+            else np.array([band_of(z) for z in top], np.int64))
+    m = len(E)
+    left = np.ones(m, bool)
+    inc = [[] for _ in range(len(V))]
+    for ei, (a, c) in enumerate(E.tolist()):
+        inc[a].append(ei)
+        inc[c].append(ei)
+    b = Builder({"width": w, "height": w, "speed": s["speed_strut"],
+                 "travel_speed": s["travel_speed"], "zhop": max(s.get("zhop", 0.0), 0.4),
+                 "hop_min": s.get("hop_min", 0.5)})
+    zmax_done = zmin
+    forced = 0
+    cur = None              # the node the nozzle stands on
+    fresh = ~standing       # nodes not yet reached (a dwell when first reached from below)
+
+    def printable(ei, frm):
+        to = E[ei, 1] if E[ei, 0] == frm else E[ei, 0]
+        dz = V[to, 2] - V[frm, 2]
+        if dz >= -1e-6 or standing[to]:
+            return True
+        flat = float(np.hypot(*(V[to, :2] - V[frm, :2])))
+        return flat >= slope * (-dz)
+
+    n_bands = int(band.max()) + 1
+    for bi in range(n_bands):
+        if progress:
+            progress(bi / max(n_bands, 1), "Lattice")
+        b.layer = bi
+        deferred_force = False
+        while True:
+            in_band = left & (band <= bi)
+            if not in_band.any():
+                break
+            sa = standing[E[:, 0]]
+            sc = standing[E[:, 1]]
+            cand = in_band & (sa | sc)
+            if not cand.any():
+                break
+            ei = None
+            if cur is not None:
+                # continue from where the nozzle stands
+                opts = [e for e in inc[cur] if cand[e] and printable(e, cur)]
+                if opts:
+                    ei = min(opts, key=lambda e: (band[e], top[e]))
+                    frm = cur
+            if ei is None:
+                ci = np.nonzero(cand)[0]
+                frm_all = np.where(sa[ci] & (~sc[ci] | (V[E[ci, 0], 2] <= V[E[ci, 1], 2])),
+                                   E[ci, 0], E[ci, 1])
+                ok = np.array([printable(e, f) for e, f in zip(ci.tolist(), frm_all.tolist())]) \
+                    if len(ci) < 4000 else np.ones(len(ci), bool)
+                if not ok.any():
+                    if deferred_force:
+                        ok[:] = True
+                    else:
+                        deferred_force = True
+                        continue
+                ci, frm_all = ci[ok], frm_all[ok]
+                here = b.last if b.last is not None else V[frm_all[0]]
+                d = np.linalg.norm(V[frm_all] - here, axis=1) + (top[ci] - zmin) * 0.05
+                k = int(np.argmin(d))
+                ei, frm = int(ci[k]), int(frm_all[k])
+                if not printable(ei, frm):
+                    forced += 1
+                p = V[frm]
+                b.travel_to(p, hop=max(b.d["zhop"], zmax_done + b.d["zhop"] - max(p[2], b.last[2]
+                                                                                    if b.last is not None else p[2])))
+            deferred_force = False
+            to = E[ei, 1] if E[ei, 0] == frm else E[ei, 0]
+            dz = V[to, 2] - V[frm, 2]
+            flat = abs(dz) < 0.2 * np.hypot(*(V[to, :2] - V[frm, :2])) + 1e-6
+            first = V[frm, 2] <= zmin + bed_tol and V[to, 2] <= zmin + bed_tol
+            pause = dwell if (dz > 0.3 and fresh[to]) else 0.0
+            b.run(V[to][None, :], F["RING"] if flat else F["STRUT"],
+                  speed=s["speed_first"] if first else (s["speed_ring"] if flat else s["speed_strut"]),
+                  width=s["line_width"] if first else w,
+                  height=s["first_layer_height"] if first else w,
+                  pause=np.array([pause]), flow=s.get("ring_flow" if flat else "strut_flow", 1.0),
+                  connect="print")
+            left[ei] = False
+            standing[to] = True
+            fresh[to] = False
+            zmax_done = max(zmax_done, V[to, 2], V[frm, 2])
+            cur = int(to)
+    tp = b.build({"mode": "WIRE_LATTICE", "warnings": []})
+    if left.any():
+        tp.meta["warnings"].append(f"{int(left.sum())} edge(s) could not be reached from the "
+                                   f"bed (a part that floats): left out")
+    if forced:
+        tp.meta["warnings"].append(f"{forced} edge(s) had to be printed downwards more steeply "
+                                   f"than the hot end clears")
+    _wire_status(tp, s, f"{len(E):,} edges in {n_bands} bands of {H:.1f} mm, "
+                        f"{int((~left).sum()):,} printed")
     return tp

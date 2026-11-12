@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 def line_area(w, h):
@@ -153,6 +153,7 @@ TIME_GROUPS = [
     ("Wireframe", ("RING", "STRUT")),
     ("Custom path", ("CUSTOM",)),
     ("Skirt/brim", ("SKIRT", "BRIM")),
+    ("Support", ("SUPPORT", "INTERFACE")),
 ]
 
 
@@ -600,4 +601,5 @@ def emit_standalone(tp, s, slug):
 _TYPE = {F["OUTER"]: "WALL-OUTER", F["INNER"]: "WALL-INNER", F["INFILL"]: "FILL",
          F["SOLID"]: "SKIN", F["SPIRAL"]: "WALL-OUTER", F["STRUT"]: "SUPPORT",
          F["RING"]: "WALL-OUTER", F["CUSTOM"]: "WALL-OUTER", F["BOTTOM"]: "SKIN",
-         F["SKIRT"]: "SKIRT", F["BRIM"]: "SKIRT"}
+         F["SKIRT"]: "SKIRT", F["BRIM"]: "SKIRT", F["SUPPORT"]: "SUPPORT",
+         F["INTERFACE"]: "SUPPORT-INTERFACE"}

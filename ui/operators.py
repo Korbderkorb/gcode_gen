@@ -505,6 +505,7 @@ class GCG_OT_effect_add(bpy.types.Operator):
             elif p == "TEXTURE":
                 e.type, e.pattern, e.amount = "DISPLACE", "TEXTURE", 0.6
                 e.texture = next(iter(bpy.data.textures), None) or bpy.data.textures.new("GCG Texture", 'CLOUDS')
+                show_texture(context, e.texture)
             elif p == "FLOW_GROUP":
                 e.type, e.mask, e.mask_name, e.amount = "FLOW", "VGROUP", _first_group(context), 1.5
             elif p == "SPEED_GROUP":
@@ -1323,6 +1324,79 @@ class GCG_OT_view_bed(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def show_texture(context, tex):
+    """Open tex in the Texture tab of a Properties editor. Blender only shows
+    textures there that something it knows uses (a brush, a modifier), so
+    the editor is pinned to the texture. Returns False if no Properties
+    editor is open."""
+    if tex is None:
+        return False
+    wm = context.window_manager
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type != 'PROPERTIES':
+                continue
+            sp = area.spaces.active
+            sp.pin_id = tex
+            sp.use_pin_id = True
+            try:
+                sp.context = 'TEXTURE'
+            except TypeError:
+                # the tab list is rebuilt at the next redraw (checked in a GUI
+                # session: the pinned texture then opens its tab by itself);
+                # make sure once more after it
+                def later(sp=sp):
+                    try:
+                        if sp.pin_id is not None and sp.context != 'TEXTURE':
+                            sp.context = 'TEXTURE'
+                    except (TypeError, ReferenceError):
+                        pass
+                    return None
+                bpy.app.timers.register(later, first_interval=0.1)
+            area.tag_redraw()
+            return True
+    return False
+
+
+class GCG_OT_texture_new(bpy.types.Operator):
+    """Make a new procedural texture (Clouds) for this effect and open it in the Texture tab of the Properties editor, where you can change its type, size and contrast"""
+    bl_idname = "gcg.texture_new"
+    bl_label = "New Texture"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        g = _g(context)
+        if not len(g.effects):
+            return {'CANCELLED'}
+        e = g.effects[min(g.effect_index, len(g.effects) - 1)]
+        tex = bpy.data.textures.new("GCG Texture", 'CLOUDS')
+        tex.noise_scale = 0.5
+        e.texture = tex
+        if not show_texture(context, tex):
+            self.report({'INFO'}, "Open a Properties editor to edit the texture (Texture tab)")
+        return {'FINISHED'}
+
+
+class GCG_OT_texture_show(bpy.types.Operator):
+    """Open this effect's texture in the Texture tab of the Properties editor to edit it (type, size, contrast, colours)"""
+    bl_idname = "gcg.texture_show"
+    bl_label = "Edit Texture"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        g = _g(context)
+        return len(g.effects) and g.effects[min(g.effect_index, len(g.effects) - 1)].texture is not None
+
+    def execute(self, context):
+        g = _g(context)
+        e = g.effects[min(g.effect_index, len(g.effects) - 1)]
+        if not show_texture(context, e.texture):
+            self.report({'WARNING'}, "No Properties editor is open: open one to edit the texture")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 CLASSES = (GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,
            GCG_OT_printer_edit, GCG_OT_printer_dialog, GCG_OT_printer_take_gcode,
@@ -1331,7 +1405,8 @@ CLASSES = (GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_
            GCG_OT_effect_move, GCG_OT_effect_duplicate, GCG_OT_paint_group,
            GCG_OT_copy_weights, GCG_OT_select_toolpath, GCG_OT_hide_toolpath,
            GCG_OT_load_reference, GCG_OT_edit_gcode, GCG_OT_export, GCG_OT_export_mesh_3mf,
-           GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_view_bed)
+           GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_view_bed, GCG_OT_texture_new,
+           GCG_OT_texture_show)
 
 
 def register():

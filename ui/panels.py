@@ -37,6 +37,28 @@ class Step(Tab):
             key, lambda: graphs.badge(self.digit, graphs.COLOURS[self.colour])))
 
 
+class Sub(Tab):
+    """A sub-panel with a colour-coded pictogram in its header; toggle names
+    a setting shown as a checkbox there (the whole panel on / off);
+    glyph_for(context) may pick the pictogram from the settings. The header
+    is made per class (it only reads the class's own constants)."""
+    glyph = "SPEEDS"
+    toggle = None
+    glyph_for = None
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        kind0, toggle, pick = cls.glyph, cls.toggle, cls.glyph_for
+
+        def draw_header(self, context):
+            kind = pick(context) if pick else kind0
+            row = self.layout.row(align=True)
+            if toggle:
+                row.prop(context.scene.gcg, toggle, text="")
+            row.label(text="", icon_value=graphs.icon(f"glyph {kind}", lambda: graphs.glyph(kind)))
+        cls.draw_header = draw_header
+
+
 def _split(layout):
     layout.use_property_split = True
     layout.use_property_decorate = False
@@ -91,6 +113,16 @@ def marked(layout, n, data, prop, **kw):
     row.label(text="", icon_value=num(n))
     row.prop(data, prop, **kw)
     return row
+
+
+def _texture_ui(col, e):
+    """Texture picker: New makes a Clouds texture and opens it in the Texture
+    tab of the Properties editor, the pencil opens the current one there."""
+    row = col.row(align=True)
+    row.template_ID(e, "texture", new="gcg.texture_new")
+    if e.texture is not None:
+        row.operator("gcg.texture_show", text="", icon='GREASEPENCIL')
+    col.prop(e, "tex_scale")
 
 
 def item(layout, icon, text, alert=False):
@@ -290,8 +322,9 @@ class GCG_PT_printer(Step, bpy.types.Panel):
         row.operator("gcg.view_bed", text="", icon='VIEW_PERSPECTIVE')
 
 
-class GCG_PT_filament(Tab, bpy.types.Panel):
+class GCG_PT_filament(Sub, bpy.types.Panel):
     bl_label = "Filament"
+    glyph = "FILAMENT"
     bl_parent_id = "GCG_PT_printer"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -466,11 +499,17 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             col.prop(g, "layer_height")
             col.prop(g, "seam")
         elif m == "WIRE_LATTICE":
-            marked(col, 1, g, "wire_mode")
-            marked(col, 2, g, "neighbors")
-            marked(col, 3, g, "clearance")
-            marked(col, 4, g, "dwell_ms")
-            col.prop(g, "strand_width")
+            col.prop(g, "lattice_source")
+            if g.lattice_source == "EDGES":
+                marked(col, 1, g, "wire_height", text="Band Height")
+                marked(col, 3, g, "dwell_ms")
+                marked(col, 4, g, "strand_width")
+            else:
+                marked(col, 1, g, "wire_mode")
+                marked(col, 2, g, "neighbors")
+                marked(col, 3, g, "clearance")
+                marked(col, 4, g, "dwell_ms")
+                col.prop(g, "strand_width")
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")
@@ -488,8 +527,9 @@ class GCG_PT_settings(Step, bpy.types.Panel):
         lay.prop(g, "use_mesh_normals")
 
 
-class GCG_PT_adhesion(Tab, bpy.types.Panel):
+class GCG_PT_adhesion(Sub, bpy.types.Panel):
     bl_label = "Skirt & Brim"
+    glyph = "ADHESION"
     bl_parent_id = "GCG_PT_settings"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -513,8 +553,9 @@ class GCG_PT_adhesion(Tab, bpy.types.Panel):
             col.label(text=f"Brim width {g.brim_lines * g.line_width:.1f} mm", icon='INFO')
 
 
-class GCG_PT_speeds(Tab, bpy.types.Panel):
+class GCG_PT_speeds(Sub, bpy.types.Panel):
     bl_label = "Speeds"
+    glyph = "SPEEDS"
     bl_parent_id = "GCG_PT_settings"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -535,6 +576,8 @@ class GCG_PT_speeds(Tab, bpy.types.Panel):
         if m in ("WIRE_RINGS", "WIRE_LATTICE"):
             col.prop(g, "speed_ring")
             col.prop(g, "speed_strut")
+        if m in ("SHELL", "SOLID") and g.support:
+            col.prop(g, "speed_support")
         col.prop(g, "speed_first")
         col.prop(g, "travel_speed")
         col = lay.column(heading="Overhangs", align=True)
@@ -567,8 +610,9 @@ class GCG_PT_speeds(Tab, bpy.types.Panel):
                            f"{g.line_width:.2f} x {g.layer_height:.2f} mm", icon='INFO')
 
 
-class GCG_PT_retraction(Tab, bpy.types.Panel):
+class GCG_PT_retraction(Sub, bpy.types.Panel):
     bl_label = "Retraction & Travel"
+    glyph = "RETRACT"
     bl_parent_id = "GCG_PT_settings"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -594,8 +638,9 @@ class GCG_PT_retraction(Tab, bpy.types.Panel):
         lay.prop(g, "retract_override")
 
 
-class GCG_PT_wire(Tab, bpy.types.Panel):
+class GCG_PT_wire(Sub, bpy.types.Panel):
     bl_label = "Wireframe"
+    glyph = "WIRE"
     bl_parent_id = "GCG_PT_settings"
 
     @classmethod
@@ -606,9 +651,7 @@ class GCG_PT_wire(Tab, bpy.types.Panel):
         g = context.scene.gcg
         lay = self.layout
         _split(lay)
-        if g.mode == "WIRE_RINGS":
-            lay.prop(g, "reorder")
-        else:
+        if g.mode == "WIRE_LATTICE" and g.lattice_source == "POINTS":
             col = lay.column(align=True)
             col.prop(g, "triangulate")
             col.prop(g, "tol")
@@ -617,6 +660,82 @@ class GCG_PT_wire(Tab, bpy.types.Panel):
         col.prop(g, "strut_flow")
         lay.prop(g, "check_collisions")
         lay.prop(g, "nozzle_profile", text="Hot End")
+
+
+class GCG_PT_mix(Sub, bpy.types.Panel):
+    bl_label = "Shell Areas"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    glyph = "MIX"
+    toggle = "use_mix"
+
+    @classmethod
+    def poll(cls, context):
+        g = context.scene.gcg
+        return g.mode == "WIRE_RINGS" or (g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES")
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.active = g.use_mix
+        _split(lay)
+        src = g.source
+        if src is not None and src.type == 'MESH':
+            lay.prop_search(g, "mix_group", src, "vertex_groups")
+        else:
+            lay.prop(g, "mix_group")
+        lay.prop(g, "mix_walls")
+        col = lay.column(align=True)
+        col.label(text="Painted faces print as solid walls,", icon='INFO')
+        col.label(text="the rest as wireframe. Struts keep", icon='BLANK1')
+        col.label(text="clear of the shell, rings join it.", icon='BLANK1')
+
+
+class GCG_PT_support(Sub, bpy.types.Panel):
+    bl_label = "Support"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    toggle = "support"
+    glyph_for = staticmethod(lambda context: "TREE" if context.scene.gcg.support_type == "TREE"
+                             else "SUPPORT")
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode in ("SHELL", "SOLID")
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.active = g.support
+        lay.row().prop(g, "support_type", expand=True)
+        _split(lay)
+        col = lay.column(align=True)
+        col.prop(g, "support_angle")
+        col.prop(g, "support_bed_only")
+        col = lay.column(align=True)
+        col.prop(g, "support_z_gap")
+        col.prop(g, "support_xy_gap")
+        col = lay.column(align=True)
+        if g.support_type == "TREE":
+            col.prop(g, "tree_angle")
+            col.prop(g, "tree_tip")
+            col.prop(g, "tree_max")
+            col.prop(g, "tree_growth")
+            col.prop(g, "tree_spacing")
+            col = lay.column(align=True)
+        col.prop(g, "support_percent")
+        col.prop(g, "support_pattern")
+        if g.support_type == "NORMAL":
+            col.prop(g, "support_walls")
+        col = lay.column(align=True)
+        col.prop(g, "support_interface")
+        sub = col.column(align=True)
+        sub.enabled = g.support_interface > 0
+        sub.prop(g, "support_interface_percent")
+        lay.prop(g, "speed_support")
+        info = state.SLICE_INFO.get("support")
+        if info:
+            lay.label(text=info, icon='INFO')
 
 
 # ------------------------------------------------------------------ 4 Slice
@@ -808,6 +927,8 @@ class GCG_PT_modify(Step, bpy.types.Panel):
         elif e.mask == "LAYERS":
             col.prop(e, "layer_from")
             col.prop(e, "layer_to")
+        elif e.mask == "TEXTURE":
+            _texture_ui(col, e)
         if e.mask != "ALL":
             sub = box.column(align=True)
             sub.prop(e, "remap_lo")
@@ -865,9 +986,8 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             col.template_ID(e, "image", open="image.open")
             if src is not None and src.type == 'MESH':
                 col.prop_search(e, "uv_map", src.data, "uv_layers", text="UV Map")
-        elif p == "TEXTURE":
-            col.template_ID(e, "texture", new="texture.new")
-            col.prop(e, "tex_scale")
+        elif p == "TEXTURE" and e.mask != "TEXTURE":
+            _texture_ui(col, e)
         if t == "PAUSE":
             col.prop(e, "threshold")
             col.prop(e, "min_gap")
@@ -1068,7 +1188,8 @@ class GCG_PT_export(Step, bpy.types.Panel):
 
 
 CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
-           GCG_PT_settings, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction, GCG_PT_wire,
+           GCG_PT_settings, GCG_PT_support, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
+           GCG_PT_wire, GCG_PT_mix,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 

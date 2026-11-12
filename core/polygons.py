@@ -172,6 +172,20 @@ def resample(p, spacing, closed=True, corner_deg=35.0):
     return clean(out) if closed else out
 
 
+def densify(p, step):
+    """An open polyline with extra points so no segment is longer than step;
+    every original point (corner) is kept."""
+    p = np.asarray(p, float)
+    if len(p) < 2 or step <= 0:
+        return p.copy()
+    d = np.linalg.norm(np.diff(p, axis=0), axis=1)
+    k = np.maximum(np.ceil(d / step).astype(np.int64), 1)
+    seg = np.repeat(np.arange(len(d)), k)
+    t = (np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)) / np.repeat(k, k)
+    out = p[seg] + (p[seg + 1] - p[seg]) * t[:, None]
+    return np.vstack([out, p[-1:]])
+
+
 def resample_count(p, count, closed=True):
     """Exactly count points, evenly by arc length (for matching two loops)."""
     pts = np.vstack([p, p[:1]]) if closed else p
