@@ -38,7 +38,10 @@ def printer_items(self, context):
                 _PRINTER_ITEMS.append(("", vendor, ""))
             n = _num(slug)
             _NUM_TO_SLUG[n] = slug
-            desc = f"{p['bed'][0]} x {p['bed'][1]} x {p['height']} mm, {printers.firmware(p['firmware'])['label']}"
+            size = (f"Ø{p['bed'][0]:g} x {p['height']:g} mm, round"
+                    if printers.bed_shape(p) == "round" else
+                    f"{p['bed'][0]} x {p['bed'][1]} x {p['height']} mm")
+            desc = f"{size}, {printers.firmware(p['firmware'])['label']}"
             label = p["label"] + (" (customised)" if p.get("user") and p.get("builtin") else "")
             _PRINTER_ITEMS.append((slug, label, desc, n))
     return _PRINTER_ITEMS
@@ -66,12 +69,90 @@ def apply_printer(g, slug):
     p = printers.get(slug)
     g.bed_x, g.bed_y = float(p["bed"][0]), float(p["bed"][1])
     g.bed_z = float(p["height"])
+    g.bed_shape = "ROUND" if printers.bed_shape(p) == "round" else "RECT"
+    mode = printers.origin_mode(p)
+    g.bed_origin = mode.upper()
+    if mode == "custom":
+        g.origin_x, g.origin_y = printers.origin_offset(p)
+    sync_heaters(g, slug)
     if p.get("nozzle"):
         try:
             g.nozzle_diameter = float(p["nozzle"])
         except (TypeError, ValueError):
             pass
+    g.profile_id = ""
     live.request("preview")
+
+
+def sync_heaters(g, slug, temps=None):
+    """The printer's extra heaters on the scene, keeping the temperatures of
+    heaters that were already there (by key) unless 'temps' gives new ones."""
+    old = {h.key: h.temp for h in g.heaters}
+    old.update(temps or {})
+    g.heaters.clear()
+    for h in printers.get(slug).get("heaters") or []:
+        it = g.heaters.add()
+        it.key = h.get("key", "heater")
+        it.label = h.get("label", it.key)
+        it.temp = int(round(float(old.get(it.key, h.get("temp", 0)) or 0)))
+
+
+def origin_offset(g):
+    """Where machine X0 Y0 lies on the scene's bed (mm from its front-left)."""
+    if g.bed_origin == "CENTER":
+        return (g.bed_x / 2.0, g.bed_y / 2.0)
+    if g.bed_origin == "CUSTOM":
+        return (g.origin_x, g.origin_y)
+    return (0.0, 0.0)
+
+
+# ---- print profiles (core/profiles.py) ------------------------------------
+_PROFILE_ITEMS = []
+
+
+def profile_items(self, context):
+    _PROFILE_ITEMS.clear()
+    from ..core import profiles
+    _PROFILE_ITEMS.append(("NONE", "Choose a profile...", "Settings for this printer: extruder, "
+                                                        "nozzle and material", 0))
+    for i, (pid, pr) in enumerate(profiles.for_printer(self.printer_slug)):
+        tag = "" if pr.get("builtin") else " (yours)"
+        desc = pr.get("source") or "Saved in GCODE_GEN"
+        _PROFILE_ITEMS.append((pid, pr["name"] + tag, f"From {desc}", _num(pid)))
+    return _PROFILE_ITEMS
+
+
+def _get_profile(self):
+    return _num(self.profile_id) if self.profile_id else 0
+
+
+def _set_profile(self, value):
+    from ..core import profiles
+    for pid, pr in profiles.for_printer(self.printer_slug):
+        if _num(pid) == value:
+            apply_profile(self, pid)
+            return
+    self.profile_id = ""
+
+
+def apply_profile(g, pid):
+    """Put a profile's settings on the scene (the order of profiles.KEYS)."""
+    from ..core import profiles
+    pr = profiles.get(pid)
+    if pr is None:
+        return False
+    st = pr.get("settings") or {}
+    for k in profiles.KEYS:
+        if k not in st:
+            continue
+        try:
+            setattr(g, k, st[k])
+        except (TypeError, ValueError, AttributeError):
+            print("GCODE_GEN: profile value not taken", k, st[k])
+    sync_heaters(g, g.printer_slug, {k: v for k, v in (pr.get("heaters") or {}).items()})
+    g.profile_id = pid
+    live.request("slice")
+    return True
 
 
 FILAMENTS = {
@@ -83,7 +164,10 @@ FILAMENTS = {
     "TPU": (225, 225, 40, 40, 1.21, 0.8, 3.6),
     "PA": (275, 280, 90, 90, 1.12, 0.2, 12.0),
     "PVA": (220, 220, 55, 55, 1.23, 0.5, 8.0),
+    # not heated: no temperature commands are written; no flow limit
+    "CLAY": (0, 0, 0, 0, 1.9, 0.0, 0.0),
 }
+FILAMENT_LABELS = {"CLAY": "Clay / Paste"}
 
 
 def _upd(kind):
@@ -257,29 +341,57 @@ class GCG_Effect(bpy.types.PropertyGroup):
     show_expanded: BoolProperty(default=True)
 
 
+class GCG_Heater(bpy.types.PropertyGroup):
+    """One extra heater of the printer (chamber, pellet barrel...) with its
+    temperature for this print. Which heaters there are comes from the
+    printer; the temperatures belong to the print (a profile sets them)."""
+    key: StringProperty()
+    label: StringProperty()
+    temp: IntProperty(name="Temperature", default=0, min=0, max=500, update=STATS)
+
+
+class GCG_HeaterDef(bpy.types.PropertyGroup):
+    """A heater in the printer editor: what it is and its commands."""
+    key: StringProperty(name="Key", default="")
+    label: StringProperty(name="Name", default="Chamber")
+    set_cmd: StringProperty(name="Set", default="M141 S{t}")
+    wait_cmd: StringProperty(name="Wait", default="M191 S{t}")
+
+
 class GCG_Settings(bpy.types.PropertyGroup):
     # ---------------------------------------------------------------- printer
     printer_slug: StringProperty(default="bambu_p1s")
     printer: EnumProperty(name="Printer", items=printer_items, get=_get_printer, set=_set_printer)
-    bed_x: FloatProperty(name="Bed X", default=256.0, min=1.0, update=PREVIEW, unit='NONE')
-    bed_y: FloatProperty(name="Bed Y", default=256.0, min=1.0, update=PREVIEW)
-    bed_z: FloatProperty(name="Height", default=250.0, min=1.0, update=PREVIEW)
-    nozzle_diameter: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=2.0, step=10,
-                                   precision=2, update=_nozzle_update)
+    bed_x: FloatProperty(name="Bed X", default=256.0, min=1.0, update=STATS, unit='NONE')
+    bed_y: FloatProperty(name="Bed Y", default=256.0, min=1.0, update=STATS)
+    bed_z: FloatProperty(name="Height", default=250.0, min=1.0, update=STATS)
+    nozzle_diameter: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=30.0, soft_max=2.0,
+                                   step=10, precision=2, update=_nozzle_update)
+    bed_shape: EnumProperty(name="Bed Shape", update=STATS, items=[
+        ("RECT", "Rectangle", "", "MESH_PLANE", 0), ("ROUND", "Round", "", "MESH_CIRCLE", 1)])
+    bed_origin: EnumProperty(name="Machine Origin", update=STATS, items=[
+        ("CORNER", "Front-Left Corner", "", 0), ("CENTER", "Centre", "", 1),
+        ("CUSTOM", "Custom", "", 2)])
+    origin_x: FloatProperty(name="Origin X", default=0.0, update=STATS)
+    origin_y: FloatProperty(name="Origin Y", default=0.0, update=STATS)
+    heaters: CollectionProperty(type=GCG_Heater)
+    profile_id: StringProperty(default="")
+    profile: EnumProperty(name="Profile", items=profile_items, get=_get_profile, set=_set_profile)
     units: EnumProperty(name="Model Units", update=SLICE, items=[
         ("MM", "1 unit = 1 mm", "Blender units are millimetres (recommended)"),
         ("SCENE", "Scene Units", "Follow the scene's unit scale"),
         ("CM", "1 unit = 1 cm", ""), ("M", "1 unit = 1 m", "")])
     # ---------------------------------------------------------------- filament
     filament: EnumProperty(name="Filament", update=_filament_update, items=[
-        (k, k, "") for k in FILAMENTS] + [("CUSTOM", "Custom", "")])
-    filament_diameter: FloatProperty(name="Diameter", default=1.75, min=0.5, max=3.5, update=STATS)
+        (k, FILAMENT_LABELS.get(k, k), "") for k in FILAMENTS] + [("CUSTOM", "Custom", "")])
+    filament_diameter: FloatProperty(name="Diameter", default=1.75, min=0.5, max=12.0, soft_max=3.5,
+                                     update=STATS)
     filament_density: FloatProperty(name="Density", default=1.24, min=0.5, max=3.0, update=STATS,
                                     description="g/cm³")
     filament_colour: FloatVectorProperty(name="Colour", subtype='COLOR', size=3, min=0, max=1,
                                          default=(0.95, 0.95, 0.95))
-    nozzle_temp: IntProperty(name="Nozzle", default=215, min=0, max=450)
-    nozzle_temp_first: IntProperty(name="First Layer", default=220, min=0, max=450)
+    nozzle_temp: IntProperty(name="Nozzle", default=215, min=0, max=500)
+    nozzle_temp_first: IntProperty(name="First Layer", default=220, min=0, max=500)
     bed_temp: IntProperty(name="Bed", default=60, min=0, max=150)
     bed_temp_first: IntProperty(name="First Layer", default=65, min=0, max=150)
     fan_speed: FloatProperty(name="Fan", default=1.0, min=0.0, max=1.0, subtype='FACTOR')
@@ -299,14 +411,15 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("WIRE_LATTICE", "Point Lattice", "Wireframe through the mesh's vertices (point cloud)", "OUTLINER_DATA_POINTCLOUD", 4),
         ("CURVE", "Authored Path", "Use a curve / edge chain as the toolpath itself", "CURVE_DATA", 5),
     ])
-    layer_height: FloatProperty(name="Layer Height", default=0.2, min=0.02, max=2.0, step=1,
-                                precision=3, update=SLICE)
-    first_layer_height: FloatProperty(name="First Layer", default=0.25, min=0.05, max=2.0, step=1,
-                                      precision=3, update=SLICE)
+    layer_height: FloatProperty(name="Layer Height", default=0.2, min=0.02, max=20.0, soft_max=2.0,
+                                step=1, precision=3, update=SLICE)
+    first_layer_height: FloatProperty(name="First Layer", default=0.25, min=0.05, max=20.0,
+                                      soft_max=2.0, step=1, precision=3, update=SLICE)
     auto_width: BoolProperty(name="Width from Nozzle", default=True, update=_nozzle_update)
-    line_width: FloatProperty(name="Line Width", default=0.45, min=0.1, max=3.0, step=1,
-                              precision=3, update=_width_update)
-    point_spacing: FloatProperty(name="Point Spacing", default=0.5, min=0.05, max=10.0, update=SLICE,
+    line_width: FloatProperty(name="Line Width", default=0.45, min=0.1, max=40.0, soft_max=3.0,
+                              step=1, precision=3, update=_width_update)
+    point_spacing: FloatProperty(name="Point Spacing", default=0.5, min=0.05, max=50.0, soft_max=10.0,
+                                 update=SLICE,
                                  description="Distance between path points: small enough for the "
                                              "finest texture you want (fuzzy skin ~0.3-0.5 mm)")
     walls: IntProperty(name="Walls", default=2, min=1, max=20, update=SLICE)
@@ -338,7 +451,8 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("BRIM", "Brim", "Lines around the part, touching it: holds it down"),
         ("BOTH", "Skirt + Brim", "")])
     skirt_loops: IntProperty(name="Skirt Loops", default=2, min=1, max=20, update=SLICE)
-    skirt_distance: FloatProperty(name="Skirt Distance", default=4.0, min=0.0, max=50.0, update=SLICE,
+    skirt_distance: FloatProperty(name="Skirt Distance", default=4.0, min=0.0, max=200.0, soft_max=50.0,
+                                  update=SLICE,
                                   description="Gap between the skirt and the part (or its brim), mm")
     brim_lines: IntProperty(name="Brim Lines", default=8, min=1, max=100, update=SLICE)
     brim_gap: FloatProperty(name="Brim Gap", default=0.0, min=0.0, max=2.0, update=SLICE,
@@ -401,15 +515,17 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                               description="Share of the line width in the air where "
                                                           "slowing starts")
     max_speed: FloatProperty(name="Max Speed", default=300.0, min=10.0, update=STATS)
-    global_flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=STATS)
+    global_flow: FloatProperty(name="Flow", default=1.0, min=0.05, max=10.0, soft_max=3.0,
+                               update=STATS)
     speed_factor: FloatProperty(name="Speed Factor", default=1.0, min=0.05, max=5.0, update=STATS)
     # retraction
     retract_travel: BoolProperty(name="Retract on Travel", default=True, update=STATS)
-    retract_length: FloatProperty(name="Length", default=0.8, min=0.0, max=15.0, update=STATS)
+    retract_length: FloatProperty(name="Length", default=0.8, min=0.0, max=100.0, soft_max=15.0,
+                                  update=STATS)
     retract_speed: FloatProperty(name="Speed", default=35.0, min=1.0, update=STATS)
     deretract_speed: FloatProperty(name="Prime Speed", default=30.0, min=1.0, update=STATS)
     retract_min_dist: FloatProperty(name="Min Travel", default=1.5, min=0.0, update=STATS)
-    zhop: FloatProperty(name="Z Hop", default=0.4, min=0.0, max=10.0, update=SLICE)
+    zhop: FloatProperty(name="Z Hop", default=0.4, min=0.0, max=50.0, soft_max=10.0, update=SLICE)
     hop_min: FloatProperty(name="Hop Above", default=2.0, min=0.0, update=SLICE,
                            description="Only travels longer than this lift (mm)")
     pause_retract: BoolProperty(name="Retract on Pauses", default=False, update=STATS)
@@ -569,7 +685,20 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     bed_x: FloatProperty(name="X", default=220.0, min=10.0, max=2000.0)
     bed_y: FloatProperty(name="Y", default=220.0, min=10.0, max=2000.0)
     height: FloatProperty(name="Z", default=250.0, min=10.0, max=2000.0)
-    nozzle: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=2.0, precision=2)
+    nozzle: FloatProperty(name="Nozzle", default=0.4, min=0.1, max=30.0, soft_max=2.0, precision=2)
+    shape: EnumProperty(name="Bed Shape", items=[
+        ("RECT", "Rectangle", "", "MESH_PLANE", 0), ("ROUND", "Round", "", "MESH_CIRCLE", 1)])
+    origin: EnumProperty(name="Machine Origin", items=[
+        ("CORNER", "Front-Left Corner", "", 0), ("CENTER", "Centre", "", 1),
+        ("CUSTOM", "Custom", "", 2)])
+    origin_x: FloatProperty(name="Origin X", default=0.0)
+    origin_y: FloatProperty(name="Origin Y", default=0.0)
+    prime: EnumProperty(name="Prime", items=[(k, v, "") for k, v in printers.PRIMES])
+    leveling: EnumProperty(name="Bed Leveling", items=[
+        ("FIRMWARE", "Firmware Default", ""), ("NONE", "None", ""), ("CUSTOM", "Custom", "")])
+    leveling_cmd: StringProperty(name="Command", default="G29")
+    progress: BoolProperty(name="Progress (M73)", default=True)
+    heaters: CollectionProperty(type=GCG_HeaterDef)
     firmware: EnumProperty(name="Firmware", items=[(k, v, "") for k, v in printers.FIRMWARES])
     model_id: StringProperty(name="Bambu Model ID",
                              description="printer_model_id for .gcode.3mf (Bambu only, e.g. C12)")
@@ -588,7 +717,7 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
                                 description="Empty = the firmware's default (M400 U1, M601, PAUSE...)")
 
 
-CLASSES = (GCG_Effect, GCG_Settings, GCG_PrinterEdit)
+CLASSES = (GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings, GCG_PrinterEdit)
 
 
 def register():

@@ -20,6 +20,19 @@ TIPS = {
         "bed_y": "Depth of the build plate (Y), in mm. Set by the printer; change it only for a "
                  "custom machine",
         "bed_z": "Highest printable height (Z), in mm. The export refuses paths that go above it",
+        "bed_shape": "Rectangular plate, or a round one (deltas like the WASP printers): then X "
+                     "and Y are the circle's diameter and the export refuses paths outside the "
+                     "circle",
+        "bed_origin": "Where the printer's X0 Y0 is. The model stays where it is in Blender; "
+                      "only the exported coordinates move. Deltas have it in the centre",
+        "origin_x": "Where X0 is, in mm from the bed's left edge",
+        "origin_y": "Where Y0 is, in mm from the bed's front edge",
+        "heaters": "The printer's extra heaters (chamber, pellet barrel...) and their "
+                   "temperatures for this print",
+        "profile_id": "The print profile picked last (its id), so the list shows it",
+        "profile": "Print profiles of this printer: settings for one extruder, nozzle and "
+                   "material (built in, imported from a slicer, or saved by you). Picking one "
+                   "sets layer height, widths, speeds, temperatures, flow and retraction",
         "nozzle_diameter": "Diameter of the nozzle's hole, in mm (usually 0.4). With 'Width from "
                            "Nozzle' on, the line width follows it",
         "units": "How long one Blender unit is. GCODE GEN works in millimetres: '1 unit = 1 mm' "
@@ -365,7 +378,33 @@ TIPS = {
         "enabled": "Turn this effect on or off",
         "name": "Name of this effect in the list",
     },
+    "GCG_Heater": {
+        "temp": "Temperature of this heater for the print, in °C (0 = not heated: no "
+                "command is written)",
+    },
+    "GCG_HeaterDef": {
+        "key": "Internal name the print profiles use for this heater",
+        "label": "Name of the heater, shown with its temperature under Filament",
+        "set_cmd": "Command that sets the temperature without waiting; {t} is the "
+                   "temperature (e.g. M141 S{t}, or M104 T5 S{t} on a WASP)",
+        "wait_cmd": "Command that waits until the temperature is reached (e.g. M191 S{t}); "
+                    "empty = do not wait",
+    },
     "GCG_PrinterEdit": {
+        "shape": "Rectangular plate, or a round one (a delta): X and Y are then the circle's "
+                 "diameter",
+        "origin": "Where the printer's X0 Y0 is: the front-left corner (most printers), the "
+                  "centre (deltas) or somewhere else",
+        "origin_x": "Where X0 is, in mm from the bed's left edge",
+        "origin_y": "Where Y0 is, in mm from the bed's front edge",
+        "prime": "How the generic start primes the nozzle: a line along the front edge, an "
+                 "arc along a round bed's rim, or nothing",
+        "leveling": "Bed leveling in the generic start: the firmware's usual command, none "
+                    "(the machine keeps its own calibration) or your own command",
+        "leveling_cmd": "Your bed leveling command (e.g. G29, BED_MESH_CALIBRATE)",
+        "progress": "Write M73 progress lines so the printer's display shows the progress. "
+                    "Turn off for firmware that does not know M73",
+        "heaters": "Extra heaters the start G-code heats and the end G-code switches off",
         "label": "Name of the printer in the list",
         "vendor": "Maker: printers are grouped by it in the list",
         "bed_x": "Width of the build plate (X), in mm",
@@ -388,6 +427,17 @@ TIPS = {
 
 ENUMS = {
     "GCG_PrinterEdit": {
+        "shape": {"RECT": "A rectangular plate", "ROUND": "A round plate (delta printers)"},
+        "origin": {"CORNER": "X0 Y0 at the front-left corner (most printers)",
+                   "CENTER": "X0 Y0 in the middle of the bed (deltas, some big printers)",
+                   "CUSTOM": "X0 Y0 somewhere else: enter where"},
+        "prime": {"auto": "A purge line on a rectangular bed, a purge arc on a round one",
+                  "line": "Two passes along the front edge",
+                  "arc": "An arc along the front of a round bed's rim",
+                  "none": "No priming (the machine or the skirt does it)"},
+        "leveling": {"FIRMWARE": "The firmware's usual command (G29, BED_MESH_CALIBRATE...)",
+                     "NONE": "No leveling: the printer keeps its own calibration",
+                     "CUSTOM": "Your own command"},
         "firmware": {"bambu": "Bambu Lab printers (X1, P1, A1, H2): Bambu's own commands, "
                               ".gcode.3mf files",
                      "marlin": "Marlin: most Creality, Elegoo, Anycubic, Sovol and other "
@@ -399,6 +449,10 @@ ENUMS = {
                      "rrf": "RepRapFirmware: Duet boards"},
     },
     "GCG_Settings": {
+        "bed_shape": {"RECT": "A rectangular plate", "ROUND": "A round plate (delta printers)"},
+        "bed_origin": {"CORNER": "X0 Y0 at the front-left corner (most printers)",
+                       "CENTER": "X0 Y0 in the middle of the bed (deltas)",
+                       "CUSTOM": "X0 Y0 somewhere else: enter where"},
         "units": {"MM": "1 Blender unit = 1 mm: the model's numbers are millimetres "
                         "(recommended)",
                   "SCENE": "Follow the scene's unit settings (Scene Properties > Units)",
@@ -412,6 +466,8 @@ ENUMS = {
                      "TPU": "Rubbery and flexible. Print slowly. ~225 °C",
                      "PA": "Nylon: strong and tough, absorbs water (keep dry). ~270 °C",
                      "PVA": "Dissolves in water: for supports",
+                     "CLAY": "Clay, paste, concrete: nothing is heated (no temperature "
+                             "commands), no flow limit. Usually with Min Layer Time on",
                      "CUSTOM": "Your own values below"},
         "mode": {"SPIRAL": "Vase mode: one seamless spiral up the outer wall, one line thick. "
                            "Fast, no seam, open top",

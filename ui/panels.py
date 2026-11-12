@@ -14,8 +14,8 @@ import numpy as np
 from ..core import gcode, printers
 from ..core.effects import profile_curve
 from ..core.toolpath import F, FEATURES
-from . import bridge, graphs, state
-from .operators import PRESETS
+from . import bridge, graphs, props, state
+from .operators import PRESETS, _wrap as _wrap_text
 
 
 _MASKS = {}
@@ -282,36 +282,68 @@ class GCG_PT_printer(Step, bpy.types.Panel):
         if p.get("user"):
             row.operator("gcg.printer_remove", text="",
                          icon='LOOP_BACK' if p.get("builtin") else 'TRASH')
+        row.operator("gcg.import_profile", text="", icon='IMPORT')
+        # print profiles of this printer (extruder + nozzle + material)
+        from ..core import profiles
+        row = lay.row(align=True)
+        row.prop(g, "profile", text="", icon='PRESET')
+        row.operator("gcg.profile_save", text="", icon='FILE_TICK')
+        if (profiles.get(g.profile_id) or {}).get("user"):
+            row.operator("gcg.profile_remove", text="", icon='TRASH')
+        pr = profiles.get(g.profile_id)
+        if pr and pr.get("notes"):
+            col = lay.column(align=True)
+            for k, note in enumerate(n for n in pr["notes"].split("; ") if n):
+                for j, line in enumerate(_wrap_text(note, 48)):
+                    col.label(text=line, icon='INFO' if j == 0 else 'BLANK1')
+                if k >= 3:
+                    break
+        rnd = g.bed_shape == "ROUND"
+        shape = "round" if rnd else "rect"
         bb = model_bbox(context)
         ckey, cmake = model_cloud(context)
         mcol = tuple(g.filament_colour[:3]) + (1.0,)
-        key = ("vol", g.bed_x, g.bed_y, g.bed_z, g.printer_slug,
+        key = ("vol", g.bed_x, g.bed_y, g.bed_z, g.printer_slug, g.bed_shape, g.bed_origin,
+               g.origin_x, g.origin_y,
                None if bb is None else tuple(np.round(np.concatenate(bb), 1)), ckey,
                tuple(round(c, 2) for c in mcol))
+        origin = props.origin_offset(g)
         pic = graphs.icon(str(key), lambda: graphs.volume_axo(
             g.bed_x, g.bed_y, g.bed_z, None if bb is None else (tuple(bb[0]), tuple(bb[1])),
-            p.get("exclude"), cmake() if cmake else None, _visible(mcol)))
+            p.get("exclude"), cmake() if cmake else None, _visible(mcol),
+            round_bed=rnd, origin=origin))
         picture(lay, context, pic, 0.82)
         if bb is not None:
             size = bb[1] - bb[0]
-            fits = (bb[0][0] >= -0.01 and bb[0][1] >= -0.01 and bb[1][0] <= g.bed_x + 0.01
-                    and bb[1][1] <= g.bed_y + 0.01 and bb[1][2] <= g.bed_z + 0.01)
+            fits = printers.bbox_fits(bb[0], bb[1], g.bed_x, g.bed_y, g.bed_z, shape)
             item(lay, 'CHECKMARK' if fits else 'ERROR',
                  (f"Fits: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm" if fits else
                   f"Does not fit: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm "
                   f"(or not on the bed)"), alert=not fits)
         col = lay.column(align=True)
         row = col.row(align=True)
-        row.prop(g, "bed_x", text="X")
-        row.prop(g, "bed_y", text="Y")
+        row.prop(g, "bed_x", text="Ø X" if rnd else "X")
+        row.prop(g, "bed_y", text="Ø Y" if rnd else "Y")
         row.prop(g, "bed_z", text="Z")
+        row = col.row(align=True)
+        row.prop(g, "bed_shape", text="")
+        row.prop(g, "bed_origin", text="")
+        if g.bed_origin == "CUSTOM":
+            row = col.row(align=True)
+            row.prop(g, "origin_x", text="X0 at")
+            row.prop(g, "origin_y", text="Y0 at")
         row = lay.row(align=True)
         row.prop(g, "nozzle_diameter")
         row.label(text=printers.firmware(p["firmware"])["label"], icon='SETTINGS')
         st = printers.gcode_status(g.printer_slug)
         if st["verified"]:
-            item(lay, 'CHECKMARK', "Start/end G-code: " + ("from a sliced file" if st["start"] == "sliced"
-                                                           else "your own"))
+            item(lay, 'CHECKMARK', "Start/end G-code: " + {
+                "sliced": "from a sliced file", "imported": "from your slicer profile"}.get(
+                    st["start"], "your own"))
+        elif st["start"] == "vendor":
+            r = lay.row(align=True)
+            r.label(text=f"Start G-code: {p.get('vendor', 'maker')}'s sequence", icon='INFO')
+            r.operator("gcg.printer_edit", text="Check", icon='PREFERENCES').new = False
         else:
             r = lay.row(align=True)
             r.label(text="Generic start G-code", icon='INFO')
@@ -339,6 +371,11 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
         col = lay.column(align=True)
         col.prop(g, "bed_temp", text="Bed °C")
         col.prop(g, "bed_temp_first", text="First Layer")
+        if len(g.heaters):
+            col = lay.column(align=True)
+            for h in g.heaters:
+                col.prop(h, "temp", text=f"{h.label} °C")
+            col.label(text="0 °C = not heated", icon='INFO')
         col = lay.column(align=True)
         col.prop(g, "fan_speed")
         col.prop(g, "fan_first_layer")
@@ -371,8 +408,14 @@ class GCG_PT_analyze(Step, bpy.types.Panel):
         sx, sy, sz = a["size"]
         col = lay.column(align=True)
         lo, hi = np.array(a["bbox_min"]), np.array(a["bbox_max"])
-        fits = sx <= g.bed_x and sy <= g.bed_y and sz <= g.bed_z
-        placed = lo[0] >= -0.01 and lo[1] >= -0.01 and hi[0] <= g.bed_x + 0.01 and hi[1] <= g.bed_y + 0.01
+        shape = "round" if g.bed_shape == "ROUND" else "rect"
+        # does it fit when centred, and does it fit where it is
+        c = np.array([g.bed_x / 2, g.bed_y / 2, 0.0])
+        half = np.array([sx / 2, sy / 2, 0.0])
+        fits = printers.bbox_fits(c - half, c + half + np.array([0, 0, sz]),
+                                  g.bed_x, g.bed_y, g.bed_z, shape)
+        placed = printers.bbox_fits(np.array([lo[0], lo[1], 0.0]), np.array([hi[0], hi[1], 0.0]),
+                                    g.bed_x, g.bed_y, g.bed_z, shape)
         item(col, 'CUBE', f"{sx:.1f} x {sy:.1f} x {sz:.1f} mm, {a['volume'] / 1000:.1f} cm³")
         if not fits:
             item(col, 'ERROR', "Larger than the print volume", alert=True)

@@ -95,6 +95,10 @@ def settings(scene):
         "bed_temp": g.bed_temp, "bed_temp_first": g.bed_temp_first,
         "fan_speed": g.fan_speed, "fan_first_layer": g.fan_first_layer,
         "nozzle_diameter": g.nozzle_diameter, "printable_height": g.bed_z,
+        # the bed as the export sees it: machine X/Y = add-on X/Y - origin_offset
+        "bed": (g.bed_x, g.bed_y), "bed_shape": "round" if g.bed_shape == "ROUND" else "rect",
+        "origin_offset": _origin_offset(g),
+        "heaters": [{"key": h.key, "temp": h.temp} for h in g.heaters],
         "bed_leveling": g.bed_leveling, "purge": g.purge,
         "pause_gcode": g.pause_gcode.strip() or None,
         "seed": 0,
@@ -125,6 +129,11 @@ def settings(scene):
     if g.end_text is not None:
         s["end_gcode_override"] = g.end_text.as_string()
     return s
+
+
+def _origin_offset(g):
+    from . import props
+    return props.origin_offset(g)
 
 
 def _floats(text):
@@ -955,7 +964,8 @@ def update_stats(scene):
     state.EST = gcode.estimate(state.FINAL, s, state.SEG)
     g = scene.gcg
     state.PROBLEMS = gcode.check_volume(state.FINAL, g.bed_x, g.bed_y, g.bed_z,
-                                        printers.get(g.printer_slug).get("exclude"))
+                                        printers.get(g.printer_slug).get("exclude"),
+                                        shape="round" if g.bed_shape == "ROUND" else "rect")
     state.bump()
 
 

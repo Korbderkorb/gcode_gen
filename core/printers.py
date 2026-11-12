@@ -91,6 +91,59 @@ ADDED = {
                "aliases": []},
 }
 
+# --------------------------------------------------------------------------
+# WASP deltas (3dwasp.com). Round beds, machine X0 Y0 in the centre. Sizes
+# are the cylinders from WASP's manuals (the Simplify3D profiles enter the
+# square that fits inside the circle: 2040 = 141, 4070 = 283, 60100 = 424,
+# 3MT = 708). The firmware is Marlin-derived. The machine keeps its own
+# auto-calibration, so the start is only heat + G28 (no G29, no purge line);
+# heater numbering from WASP's profiles: T0 nozzle, T1 second nozzle or
+# the HDP pellet barrel, T5 the heated chamber, T2 the 60100 HDP firecap.
+# The start / end below is the sequence WASP's own Simplify3D profiles
+# produce; it has not been run on a machine by GCODE_GEN.
+# --------------------------------------------------------------------------
+WASP_START = ("G90 ; absolute positioning\n"
+              "M82\n"
+              "M106 S0\n"
+              "{heat_up}\n"
+              "G28 ; home (the machine keeps its own calibration)\n"
+              "G92 E0\n"
+              "T0")
+WASP_END = ("M107 ; fan off\n"
+            "{heaters_off}\n"
+            "G28 ; home: a delta parks at the top")
+
+
+def _wasp_heaters(*keys):
+    table = {
+        "tool1": {"label": "Barrel / 2nd Nozzle (T1)", "set": "M104 T1 S{t}", "wait": "M109 T1 S{t}"},
+        "firecap": {"label": "Firecap (T2)", "set": "M104 T2 S{t}", "wait": "M109 T2 S{t}"},
+        "chamber": {"label": "Chamber (T5)", "set": "M104 T5 S{t}", "wait": "M109 T5 S{t}"},
+    }
+    return [dict(table[k], key=k, temp=0) for k in keys]
+
+
+def _wasp(label, diameter, height, nozzle, heaters, aliases):
+    return {"label": label, "vendor": "WASP", "bed": (diameter, diameter), "height": height,
+            "firmware": "marlin", "shape": "round", "origin": "center", "nozzle": nozzle,
+            "heaters": _wasp_heaters(*heaters), "leveling": "", "prime": "none",
+            "progress": False, "start_gcode": WASP_START, "end_gcode": WASP_END,
+            "start_source": "vendor", "aliases": aliases}
+
+
+ADDED.update({
+    "wasp_2040": _wasp("Delta WASP 2040", 200, 400, 0.4, ("tool1", "chamber"),
+                       ["WASP 2040", "Delta WASP 2040"]),
+    "wasp_4070": _wasp("Delta WASP 4070", 400, 700, 0.7, ("tool1", "chamber"),
+                       ["WASP 4070", "Delta WASP 4070"]),
+    "wasp_40100": _wasp("Delta WASP 40100 Clay", 400, 1000, 3.0, (),
+                        ["WASP 40100", "Delta WASP 40100"]),
+    "wasp_60100": _wasp("Delta WASP 60100", 600, 1000, 1.0, ("tool1", "firecap"),
+                        ["WASP 60100", "Delta WASP 60100"]),
+    "wasp_3mt": _wasp("Delta WASP 3MT", 1000, 1000, 3.0, ("tool1",),
+                      ["WASP 3MT", "Delta WASP 3MT"]),
+})
+
 # Travel speed used by the time estimate when the user sets none (mm/s).
 TRAVEL_SPEED = {"bambu": 300.0, "klipper": 200.0, "prusa_buddy": 180.0}
 
@@ -129,12 +182,15 @@ def all_printers():
 
 # ---- the user's own printers (a JSON file next to the add-on's user data) --
 USER = {}
+USER_PROFILES = {}      # print profiles (core/profiles.py), saved in the same file
 USER_FILE = None
 
 # fields a user printer may set
 USER_FIELDS = ("label", "vendor", "bed", "height", "firmware", "model_id", "exclude",
                "nozzle", "start_gcode", "end_gcode", "pause_gcode", "based_on",
-               "start_source", "temps_in_start")
+               "start_source", "temps_in_start",
+               # 0.7: bed shape and origin, extra heaters, start options
+               "shape", "origin", "heaters", "leveling", "prime", "progress", "imported_from")
 
 
 def set_user_file(path):
@@ -148,12 +204,16 @@ def load_user():
     import json
     global PRINTERS
     USER.clear()
+    USER_PROFILES.clear()
     if USER_FILE and os.path.exists(USER_FILE):
         try:
             with open(USER_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             for slug, p in (data.get("printers") or {}).items():
                 USER[slug] = {k: p[k] for k in USER_FIELDS if k in p}
+            for pid, pr in (data.get("profiles") or {}).items():
+                if isinstance(pr, dict) and pr.get("name"):
+                    USER_PROFILES[pid] = pr
         except Exception as e:  # a broken file must not take the add-on down
             print("GCODE_GEN: could not read", USER_FILE, e)
     PRINTERS = all_printers()
@@ -161,13 +221,14 @@ def load_user():
 
 
 def save_user():
+    """The user's printers and print profiles, in one file."""
     import json
     if not USER_FILE:
         raise RuntimeError("No place to save printers (user folder unknown)")
     os.makedirs(os.path.dirname(USER_FILE), exist_ok=True)
     tmp = USER_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "printers": USER}, f, indent=2)
+        json.dump({"version": 2, "printers": USER, "profiles": USER_PROFILES}, f, indent=2)
     os.replace(tmp, USER_FILE)
 
 
@@ -239,32 +300,237 @@ def detect_from_lines(lines):
 # Bambu printers the reference workflow (a BambuStudio .gcode.3mf) is the more
 # faithful route because it keeps Bambu's own calibration sequence.
 
-def _purge_line(bed_x, bed_y, s, exclude):
+# ---- bed shape and machine origin -----------------------------------------
+# Inside the add-on every position is measured from the front-left corner of
+# the bed's bounding box (a round bed of diameter D is a D x D square with
+# the circle in it). Only the export moves to machine coordinates, by
+# subtracting the origin offset: a WASP delta (X0 Y0 in the middle) gets
+# X - D/2, Y - D/2. The slicer, the effects and the viewport never change.
+
+SHAPES = (("rect", "Rectangle"), ("round", "Round"))
+ORIGINS = (("corner", "Front-Left Corner"), ("center", "Centre"), ("custom", "Custom"))
+PRIMES = (("auto", "Automatic"), ("line", "Purge Line"), ("arc", "Purge Arc"), ("none", "None"))
+
+
+def bed_shape(p):
+    return "round" if p.get("shape") == "round" else "rect"
+
+
+def origin_mode(p):
+    o = p.get("origin")
+    if isinstance(o, (list, tuple)):
+        return "custom"
+    return o if o in ("corner", "center") else "corner"
+
+
+def origin_offset(p, bed=None):
+    """Where the machine's X0 Y0 lies, in mm from the front-left corner of
+    the bed's bounding box."""
+    bx, by = bed or p["bed"]
+    o = p.get("origin")
+    if o == "center":
+        return (float(bx) / 2.0, float(by) / 2.0)
+    if isinstance(o, (list, tuple)) and len(o) == 2:
+        return (float(o[0]), float(o[1]))
+    return (0.0, 0.0)
+
+
+def inside_bed(x, y, bx, by, shape="rect", tol=0.001):
+    """True where (x, y) (add-on coordinates, scalars or arrays) is on the
+    bed. A round bed is the ellipse in the bed's bounding box."""
+    import numpy as np
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    if shape == "round":
+        rx, ry = max(bx / 2.0, 1e-9), max(by / 2.0, 1e-9)
+        # tolerance as a distance at the rim
+        return ((x - bx / 2.0) / (rx + tol)) ** 2 + ((y - by / 2.0) / (ry + tol)) ** 2 <= 1.0
+    return (x >= -tol) & (x <= bx + tol) & (y >= -tol) & (y <= by + tol)
+
+
+def bbox_fits(lo, hi, bx, by, bz, shape="rect", tol=0.01):
+    """A bounding box (lo, hi: x, y, z) on the bed and under the height. On
+    a round bed all four floor corners must be inside the circle (safe)."""
+    if hi[2] > bz + tol or lo[2] < -tol:
+        return False
+    xs = (lo[0], hi[0], hi[0], lo[0])
+    ys = (lo[1], lo[1], hi[1], hi[1])
+    return bool(inside_bed(xs, ys, bx, by, shape, tol).all())
+
+
+def machine_geometry(slug, s=None):
+    """(bed_x, bed_y, shape, (origin_x, origin_y)) for the export: the
+    settings' values (the scene can change them) before the printer's."""
+    p = get(slug)
+    s = s or {}
+    bed = s.get("bed") or p["bed"]
+    bx, by = float(bed[0]), float(bed[1])
+    shape = s.get("bed_shape") or bed_shape(p)
+    off = s.get("origin_offset")
+    if off is None:
+        off = origin_offset(p, (bx, by))
+    return bx, by, shape, (float(off[0]), float(off[1]))
+
+
+def heaters(slug, s=None):
+    """The printer's extra heaters (chamber, barrel, second nozzle...) with
+    the temperatures of the settings (s['heaters'], by key) or the printer's
+    defaults. Each: key, label, set, wait (commands with {t}), temp."""
+    p = get(slug)
+    temps = {}
+    for h in (s or {}).get("heaters") or []:
+        temps[h.get("key")] = h.get("temp", 0)
+    out = []
+    for h in p.get("heaters") or []:
+        q = dict(h)
+        if q.get("key") in temps:
+            q["temp"] = temps[q["key"]]
+        out.append(q)
+    return out
+
+
+def _cmd(template, t):
+    return str(template).replace("{t}", str(int(round(t))))
+
+
+def heat_up_lines(slug, s):
+    """Set every heater, then wait for each: bed, extra heaters, nozzle.
+    A temperature of 0 means 'not heated' (clay, paste, no bed): no command."""
+    T0 = int(round(s.get("nozzle_temp_first", 0)))
+    B0 = int(round(s.get("bed_temp_first", 0)))
+    sets, waits = [], []
+    if B0 > 0:
+        sets.append(f"M140 S{B0} ; bed")
+        waits.append(f"M190 S{B0} ; wait for the bed")
+    for h in heaters(slug, s):
+        t = float(h.get("temp") or 0)
+        if t <= 0:
+            continue
+        if h.get("set"):
+            sets.append(f"{_cmd(h['set'], t)} ; {h.get('label', h.get('key', 'heater'))}")
+        if h.get("wait"):
+            waits.append(f"{_cmd(h['wait'], t)} ; wait: {h.get('label', h.get('key', 'heater'))}")
+    if T0 > 0:
+        sets.append(f"M104 S{T0} ; nozzle")
+        waits.append(f"M109 S{T0} ; wait for the nozzle")
+    return sets + waits
+
+
+def heaters_off_lines(slug, s):
+    out = ["M104 S0 ; nozzle off", "M140 S0 ; bed off"]
+    for h in heaters(slug, s):
+        if h.get("set"):
+            out.append(f"{_cmd(h['set'], 0)} ; {h.get('label', h.get('key', 'heater'))} off")
+    return out
+
+
+def prime_style(slug, s=None):
+    p = get(slug)
+    pr = p.get("prime") or "auto"
+    if pr == "auto":
+        bx, by, shape, _off = machine_geometry(slug, s)
+        return "arc" if shape == "round" else "line"
+    return pr
+
+
+def leveling_command(slug):
+    """The bed leveling command of this printer: its own ('' = the machine
+    has none or keeps its calibration), else the firmware's usual one."""
+    p = get(slug)
+    lv = p.get("leveling")
+    if lv is not None:
+        return lv.strip()
+    return {"klipper": "BED_MESH_CALIBRATE", "prusa_buddy": "G29 ; mesh bed leveling",
+            "prusa_einsy": "G29 ; mesh bed leveling", "rrf": "G29 S1 ; load height map",
+            "bambu": "G29 ; bed leveling"}.get(p["firmware"], "G29 ; auto bed leveling")
+
+
+def uses_progress(slug):
+    """M73 progress lines: the printer's own choice, else by firmware."""
+    p = get(slug)
+    if p.get("progress") is not None:
+        return bool(p["progress"])
+    return p["firmware"] in ("bambu", "marlin", "prusa_buddy", "prusa_einsy")
+
+
+def _to_machine(s_geo, x, y):
+    off = s_geo[3]
+    return x - off[0], y - off[1]
+
+
+def _e_per_mm(s, width_factor=1.5):
+    """Extrusion per mm for a purge: a line 1.5 nozzles wide."""
+    import math
+    d = float(s.get("nozzle_diameter", 0.4))
+    h = float(s.get("first_layer_height", 0.2))
+    fd = float(s.get("filament_diameter", 1.75))
+    return d * width_factor * h * float(s.get("global_flow", 1.0)) / (math.pi * (fd / 2.0) ** 2)
+
+
+def _purge_line(bed_x, bed_y, s, exclude, geo=None):
     """Two passes along the front edge, clear of an exclusion corner."""
+    geo = geo or (bed_x, bed_y, "rect", (0.0, 0.0))
     x0 = 20.0
     for (ex, ey) in exclude:
         x0 = max(x0, float(ex) + 2.0)
     x1 = min(bed_x - 20.0, x0 + 120.0)
     y = 2.0 if not exclude else 1.0
+    a = _to_machine(geo, x0, y)
+    b = _to_machine(geo, x1, y + 0.6)
+    c = _to_machine(geo, x0 + 10, y + 0.6)
     return [
         f"G1 Z5 F1200 ; lift",
-        f"G1 X{x0:.1f} Y{y:.1f} F{s['travel_speed'] * 60:.0f} ; to purge start",
+        f"G1 X{a[0]:.1f} Y{a[1]:.1f} F{s['travel_speed'] * 60:.0f} ; to purge start",
         f"G1 Z{s['first_layer_height']:.2f} F600",
         "G92 E0",
-        f"G1 X{x1:.1f} E{(x1 - x0) * 0.06:.3f} F1500 ; purge line",
-        f"G1 Y{y + 0.6:.1f} F1500",
-        f"G1 X{x0 + 10:.1f} E{(x1 - x0 - 10) * 0.03:.3f} F2400 ; purge line back",
+        f"G1 X{b[0]:.1f} E{(x1 - x0) * 0.06:.3f} F1500 ; purge line",
+        f"G1 Y{b[1]:.1f} F1500",
+        f"G1 X{c[0]:.1f} E{(x1 - x0 - 10) * 0.03:.3f} F2400 ; purge line back",
         "G92 E0",
         "G1 E-0.5 F2100 ; small retraction",
         "G1 Z2 F1200",
     ]
 
 
+def _purge_arc(s, geo):
+    """A purge along the front rim of a round bed: one arc of about 60
+    degrees, 6 mm inside the edge (on a big bed further in, never closer
+    to the centre than half the radius)."""
+    import math
+    bx, by = geo[0], geo[1]
+    cx, cy = bx / 2.0, by / 2.0
+    r = max(min(bx, by) / 2.0 - max(6.0, 3.0 * float(s.get("nozzle_diameter", 0.4))),
+            min(bx, by) / 4.0)
+    e_mm = _e_per_mm(s)
+    angs = [math.radians(a) for a in range(240, 301, 5)]
+    pts = [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in angs]
+    m = [_to_machine(geo, x, y) for x, y in pts]
+    out = ["G1 Z5 F1200 ; lift",
+           f"G1 X{m[0][0]:.2f} Y{m[0][1]:.2f} F{s['travel_speed'] * 60:.0f} ; to the purge arc",
+           f"G1 Z{s['first_layer_height']:.2f} F600", "G92 E0"]
+    speed = min(25.0, float(s.get("speed_first", 20.0))) * 60
+    for (x0, y0), (x1, y1), (mx, my) in zip(pts[:-1], pts[1:], m[1:]):
+        out.append(f"G1 X{mx:.2f} Y{my:.2f} E{math.hypot(x1 - x0, y1 - y0) * e_mm:.4f} F{speed:.0f}")
+    out[4] += " ; purge arc"
+    out += ["G92 E0", "G1 E-0.5 F2100 ; small retraction", "G1 Z2 F1200"]
+    return out
+
+
 # ---- the user's own start / end gcode -------------------------------------
 
 def placeholder_values(slug, s, max_z=0.0):
     p = get(slug)
+    geo = machine_geometry(slug, s)
+    cx, cy = _to_machine(geo, geo[0] / 2.0, geo[1] / 2.0)
     v = {
+        # whole blocks the add-on writes (so one template fits every material:
+        # heaters at 0 °C are left out)
+        "heat_up": "\n".join(heat_up_lines(slug, s)) or "; (nothing to heat)",
+        "heaters_off": "\n".join(heaters_off_lines(slug, s)),
+        # the bed in machine coordinates
+        "bed_center_x": round(cx, 3), "bed_center_y": round(cy, 3),
+        "bed_min_x": round(-geo[3][0], 3), "bed_min_y": round(-geo[3][1], 3),
+        "bed_max_x": round(geo[0] - geo[3][0], 3), "bed_max_y": round(geo[1] - geo[3][1], 3),
         "nozzle_temp": int(round(s.get("nozzle_temp", 210))),
         "nozzle_temp_first": int(round(s.get("nozzle_temp_first", s.get("nozzle_temp", 210)))),
         "bed_temp": int(round(s.get("bed_temp", 60))),
@@ -290,9 +556,16 @@ def placeholder_values(slug, s, max_z=0.0):
         "material_bed_temperature_layer_0": "bed_temp_first",
         "material_bed_temperature": "bed_temp",
         "max_layer_z": "max_z", "initial_layer_print_height": "first_layer_height",
+        # Simplify3D
+        "extruder0_temperature": "nozzle_temp_first", "bed0_temperature": "bed_temp_first",
+        "layer_height_mm": "layer_height",
     }
     for a, b in alias.items():
         v[a] = v[b]
+    # the extra heaters: {chamber_temp}, {tool1_temp}...
+    for h in heaters(slug, s):
+        if h.get("key"):
+            v[f"{h['key']}_temp"] = int(round(float(h.get("temp") or 0)))
     return v
 
 
@@ -351,6 +624,15 @@ def gcode_status(slug):
     p = get(slug)
     src = p.get("start_source") or ("user" if p.get("start_gcode") else "generic")
     has_end = bool(p.get("end_gcode"))
+    if src == "vendor" and p.get("start_gcode"):
+        return {"verified": False, "start": "vendor",
+                "text": f"Start/end G-code: the sequence {p.get('vendor', 'the maker')}'s own "
+                        "slicer profiles use (heat, home), not yet run on this printer from "
+                        "GCODE_GEN."}
+    if src == "imported" and p.get("start_gcode"):
+        return {"verified": True, "start": "imported",
+                "text": "Start/end G-code: from your imported slicer profile"
+                        + (f" ({p['imported_from']})." if p.get("imported_from") else ".")}
     if p.get("start_gcode") and has_end:
         how = "taken from a file sliced for this printer" if src == "sliced" else "your own"
         return {"verified": True, "start": src,
@@ -444,45 +726,61 @@ def start_gcode(slug, s):
             return retemper(lines, t.get("nozzle"), t.get("bed"), s)
         return fill_template(p["start_gcode"], slug, s)[0]
     fw = p["firmware"]
-    bx, by = p["bed"]
+    geo = machine_geometry(slug, s)
+    bx, by = geo[0], geo[1]
     T0 = int(round(s["nozzle_temp_first"]))
     B0 = int(round(s["bed_temp_first"]))
+    level = leveling_command(slug) if s.get("bed_leveling") else ""
+    extra = heaters(slug, s)
     out = [f"; ---- GCODE_GEN start ({p['label']}, {fw}) ----",
-           "G90 ; absolute positioning", "M83 ; relative extrusion",
-           f"M140 S{B0} ; bed"]
+           "G90 ; absolute positioning", "M83 ; relative extrusion"]
+    if B0 > 0:
+        out.append(f"M140 S{B0} ; bed")
+    # extra heaters (chamber, barrel...) start first: they are the slowest
+    for h in extra:
+        t = float(h.get("temp") or 0)
+        if t > 0 and h.get("set"):
+            out.append(f"{_cmd(h['set'], t)} ; {h.get('label', h.get('key'))}")
+
+    def warm(t):
+        # the nozzle warms below oozing while the bed heats; nothing when unheated
+        return [f"M104 S{t}"] if t > 0 else []
+
+    def wait_bed():
+        return [f"M190 S{B0} ; wait for bed"] if B0 > 0 else []
+
+    def wait_nozzle(comment=""):
+        return [f"M104 S{T0}", f"M109 S{T0}{comment}"] if T0 > 0 else []
+
     if fw == "bambu":
-        out += [
-            "M220 S100 ; reset feedrate", "M221 S100 ; reset flow",
-            f"M104 S{min(T0, 150)} ; warm the nozzle without oozing",
-            f"M190 S{B0} ; wait for bed",
-            "G28 ; home",
-        ]
-        if s.get("bed_leveling"):
-            out += ["G29 ; bed leveling"]
-        out += [f"M104 S{T0}", f"M109 S{T0} ; wait for nozzle"]
-    elif fw == "klipper":
-        out += [f"M104 S{min(T0, 150)}", f"M190 S{B0}", "G28"]
-        if s.get("bed_leveling"):
-            out += ["BED_MESH_CALIBRATE"]
-        out += [f"M104 S{T0}", f"M109 S{T0}"]
+        out += ["M220 S100 ; reset feedrate", "M221 S100 ; reset flow"]
+        out += [f"{l} ; warm the nozzle without oozing" for l in warm(min(T0, 150))]
+        out += wait_bed() + ["G28 ; home"]
+        out += [level] if level else []
+        out += wait_nozzle(" ; wait for nozzle")
     elif fw in ("prusa_buddy", "prusa_einsy"):
-        out += [f"M104 S170", f"M190 S{B0}", "G28 W ; home without mesh"]
-        if s.get("bed_leveling"):
-            out += ["G29 ; mesh bed leveling"]
-        out += [f"M104 S{T0}", f"M109 S{T0}"]
+        out += warm(min(T0, 170)) + wait_bed() + ["G28 W ; home without mesh"]
+        out += [level] if level else []
+        out += wait_nozzle()
     elif fw == "rrf":
-        out += [f"M190 S{B0}", "G28"]
-        if s.get("bed_leveling"):
-            out += ["G29 S1 ; load height map"]
-        out += [f"M109 S{T0}"]
-    else:  # marlin / unknown
-        out += [f"M104 S{min(T0, 150)}", f"M190 S{B0}", "G28"]
-        if s.get("bed_leveling"):
-            out += ["G29 ; auto bed leveling"]
-        out += [f"M104 S{T0}", f"M109 S{T0}"]
+        out += wait_bed() + ["G28"]
+        out += [level] if level else []
+        out += [f"M109 S{T0}"] if T0 > 0 else []
+    else:  # marlin / klipper / unknown
+        out += warm(min(T0, 150)) + wait_bed() + ["G28"]
+        out += [level] if level else []
+        out += wait_nozzle()
+    for h in extra:
+        t = float(h.get("temp") or 0)
+        if t > 0 and h.get("wait"):
+            out.append(f"{_cmd(h['wait'], t)} ; wait: {h.get('label', h.get('key'))}")
     out += ["M83", "G92 E0"]
     if s.get("purge", True):
-        out += _purge_line(bx, by, s, p.get("exclude") or [])
+        style = prime_style(slug, s)
+        if style == "arc":
+            out += _purge_arc(s, geo)
+        elif style == "line":
+            out += _purge_line(bx, by, s, p.get("exclude") or [], geo)
     out += ["M106 S0 ; part fan off for the first layer",
             "; ---- GCODE_GEN start end ----"]
     return out
@@ -493,15 +791,21 @@ def end_gcode(slug, s, max_z):
     if p.get("end_gcode"):
         return fill_template(p["end_gcode"], slug, s, max_z)[0]
     fw = p["firmware"]
-    bx, by = p["bed"]
+    geo = machine_geometry(slug, s)
+    bx, by, shape = geo[0], geo[1], geo[2]
     height = float(s.get("printable_height") or p["height"])
     park_z = min(max(max_z + 20.0, 30.0), height)
+    if shape == "round":
+        # front of the circle, a little inside the rim (a corner is off the bed)
+        px, py = _to_machine(geo, bx / 2.0, by / 2.0 - 0.8 * by / 2.0)
+    else:
+        px, py = _to_machine(geo, min(10.0, bx), min(by - 10.0, by))
     out = ["; ---- GCODE_GEN end ----",
            "M400",
            "G1 E-1.5 F2100 ; retract",
            f"G1 Z{park_z:.2f} F900 ; lift clear of the print",
-           f"G1 X{min(10.0, bx):.1f} Y{min(by - 10.0, by):.1f} F{s['travel_speed'] * 60:.0f} ; park",
-           "M104 S0 ; nozzle off", "M140 S0 ; bed off", "M106 S0 ; fan off"]
+           f"G1 X{px:.1f} Y{py:.1f} F{s['travel_speed'] * 60:.0f} ; park"]
+    out += heaters_off_lines(slug, s) + ["M106 S0 ; fan off"]
     if fw == "bambu":
         out += ["M106 P2 S0", "M106 P3 S0"]
     if fw in ("marlin", "prusa_buddy", "prusa_einsy", "bambu", "unknown"):

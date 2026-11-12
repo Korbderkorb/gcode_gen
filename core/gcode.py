@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 def line_area(w, h):
@@ -241,17 +241,31 @@ def format_duration(seconds):
 # Validation
 # --------------------------------------------------------------------------
 
-def check_volume(tp, bed_x, bed_y, height, exclude=None, tol=0.001):
-    """Problems as text lines; empty when the path fits the machine."""
+def machine_offset(s):
+    """Add-on X/Y minus this = machine X/Y (printers.origin_offset): (0, 0)
+    for a printer with X0 Y0 at the bed's front-left corner."""
+    off = s.get("origin_offset") or (0.0, 0.0)
+    return float(off[0]), float(off[1])
+
+
+def check_volume(tp, bed_x, bed_y, height, exclude=None, tol=0.001, shape="rect"):
+    """Problems as text lines; empty when the path fits the machine. A round
+    bed is the circle (ellipse) in the bed_x x bed_y bounding box."""
     out = []
     if len(tp.pos) == 0:
         return ["the toolpath is empty"]
     lo = tp.pos.min(axis=0)
     hi = tp.pos.max(axis=0)
-    if lo[0] < -tol or hi[0] > bed_x + tol:
-        out.append(f"X {lo[0]:.1f}..{hi[0]:.1f} mm leaves the bed 0..{bed_x:.0f}")
-    if lo[1] < -tol or hi[1] > bed_y + tol:
-        out.append(f"Y {lo[1]:.1f}..{hi[1]:.1f} mm leaves the bed 0..{bed_y:.0f}")
+    if shape == "round":
+        ok = printers.inside_bed(tp.pos[:, 0], tp.pos[:, 1], bed_x, bed_y, "round", tol)
+        if not ok.all():
+            d = f"Ø{bed_x:.0f}" if abs(bed_x - bed_y) < 0.01 else f"{bed_x:.0f} x {bed_y:.0f}"
+            out.append(f"{int((~ok).sum())} point(s) leave the round bed ({d} mm)")
+    else:
+        if lo[0] < -tol or hi[0] > bed_x + tol:
+            out.append(f"X {lo[0]:.1f}..{hi[0]:.1f} mm leaves the bed 0..{bed_x:.0f}")
+        if lo[1] < -tol or hi[1] > bed_y + tol:
+            out.append(f"Y {lo[1]:.1f}..{hi[1]:.1f} mm leaves the bed 0..{bed_y:.0f}")
     if lo[2] < -tol:
         out.append(f"Z goes down to {lo[2]:.2f} mm, below the bed")
     if hi[2] > height + tol:
@@ -298,16 +312,21 @@ def write_geometry(tp, s):
     area = line_area(tp.width, tp.height)
     flow_tag = tp.flow * np.where(tp.travel, 1.0, area / max(nominal, 1e-9))
     spd_tag = tp.speed / max(base_speed, 1e-6)
+    ox, oy = machine_offset(s)
     lines = ["; Generated from Blender (GCODE_GEN %s) - FLOW + SPEED" % VERSION,
              ";GH_CONFIG SPEED_MMS={:.4f} FLOW={:.4f} BED_LEVELING={}".format(
                  base_speed, float(s.get("global_flow", 1.0)), 1 if s.get("bed_leveling", True) else 0)]
+    if ox or oy:
+        lines.append(f"; machine coordinates: X0 Y0 is {ox:.3f}, {oy:.3f} mm from the bed's "
+                     "front-left corner")
     org = s.get("origin")
     if org is not None:
+        x, y, z = org["xyz"]
         if org.get("confirm", True):
-            lines.append(";GH_ORIGIN X{:.3f} Y{:.3f} Z{:.3f} CONFIRM=1".format(*org["xyz"]))
+            lines.append(";GH_ORIGIN X{:.3f} Y{:.3f} Z{:.3f} CONFIRM=1".format(x - ox, y - oy, z))
         else:
             lines.append(";GH_ORIGIN X{:.3f} Y{:.3f} Z{:.3f} PAUSE={:.0f}".format(
-                *org["xyz"], float(org.get("pause_ms", 0))))
+                x - ox, y - oy, z, float(org.get("pause_ms", 0))))
     lines.append("; Points: {}".format(len(tp.pos)))
     lines.append(";GH_SETTINGS TRAVEL_RETRACTION={}".format(1 if s.get("retract_travel", True) else 0))
     if s.get("retract_override", False):
@@ -322,7 +341,7 @@ def write_geometry(tp, s):
     lines.append("; Tags per line: ;GH FLOW=<mult> SPEED=<mult> PAUSE=<ms> TRAVEL=<0|1>")
     lines.append("; TRAVEL: a segment is dry only when BOTH its endpoints are flagged")
     lines.append("")
-    pos = tp.pos
+    pos = tp.pos - np.array([ox, oy, 0.0]) if (ox or oy) else tp.pos
     for (i, flag, dup) in _rule_b(tp):
         x, y, z = pos[i]
         if dup:
@@ -363,6 +382,13 @@ def merge_reference(tp, s, reference, out_path, overrides=None):
             ref_name = "reference_" + ref_name
         shutil.copy2(reference, os.path.join(work, ref_name))
         config = {"custom_file": name + ".gcode", "reference_file": ref_name}
+        ox, oy = machine_offset(s)
+        if (ox or oy) and s.get("bed"):
+            # the geometry is in machine coordinates: so must be the bed the
+            # merger checks it against (an explicit override wins over the
+            # reference and the registry, both of which assume 0..size)
+            bx, by = s["bed"]
+            config["printable_area"] = (-ox, -oy, float(bx) - ox, float(by) - oy)
         config.update(overrides or {})
         with contextlib.redirect_stdout(log):
             m = merger.GCodeMerger(work, None, config=config)
@@ -392,6 +418,7 @@ def emit_standalone(tp, s, slug):
     n = len(tp.pos)
     out = []
     w = out.append
+    ox, oy = machine_offset(s)
     max_z = float(tp.pos[:, 2].max()) if n else 0.0
     nl = int(tp.layer.max()) + 1 if n else 0
     if bambu:
@@ -430,15 +457,19 @@ def emit_standalone(tp, s, slug):
         w(f";TIME:{int(round(est['time_s']))}")
         w(f";Filament used: {est['filament_mm'] / 1000.0:.4f}m")
         w(f";Layer height: {s['layer_height']}")
-        lo = tp.pos.min(axis=0) if n else np.zeros(3)
-        hi = tp.pos.max(axis=0) if n else np.zeros(3)
+        shift = np.array([ox, oy, 0.0])
+        lo = tp.pos.min(axis=0) - shift if n else np.zeros(3)
+        hi = tp.pos.max(axis=0) - shift if n else np.zeros(3)
         for k, a in zip("XYZ", range(3)):
             w(f";MIN{k}:{lo[a]:.3f}")
             w(f";MAX{k}:{hi[a]:.3f}")
         w(f";Generated with GCODE_GEN {VERSION} (Blender) {datetime.now():%Y-%m-%d %H:%M}")
         w(f";TARGET_MACHINE.NAME:{p['label']}")
         w(f";LAYER_COUNT:{nl}")
-    use_m73 = fw in ("bambu", "marlin", "prusa_buddy", "prusa_einsy")
+        if ox or oy:
+            w(f"; machine coordinates: X0 Y0 is {ox:.3f}, {oy:.3f} mm from the bed's "
+              "front-left corner")
+    use_m73 = printers.uses_progress(slug)
     if use_m73:
         w(f"M73 P0 R{int(est['time_s'] // 60)}")
     start = s.get("start_gcode_override")
@@ -452,6 +483,7 @@ def emit_standalone(tp, s, slug):
     warnings = []
     if org is not None:
         x, y, z = org["xyz"]
+        x, y = x - ox, y - oy
         w("; [ORIGIN] 0-Point - place the object to print on, then confirm")
         w(f"G0 Z{max(z, 10.0):.3f} F1200")
         w(f"G0 X{x:.3f} Y{y:.3f} F{s['travel_speed'] * 60:.0f}")
@@ -494,7 +526,7 @@ def emit_standalone(tp, s, slug):
     cur_layer = -1
     elapsed = 0.0
     total_t = max(est["time_s"], 1e-6)
-    pos = tp.pos
+    pos = tp.pos - np.array([ox, oy, 0.0]) if (ox or oy) else tp.pos
     E = seg["E"]
     V = seg["v"]
     feats = tp.feature
@@ -509,7 +541,8 @@ def emit_standalone(tp, s, slug):
         w(f"G0 Z{max(z0 + 5.0, 10.0) if org is None else z0 + 2.0:.3f} F1200 ; [SAFETY] lift before the first travel")
         w(f"G0 X{x0:.3f} Y{y0:.3f} F{s['travel_speed'] * 60:.0f}")
         w(f"G1 Z{z0:.3f} F1200")
-        if s.get("purge", True) and not start and not p.get("start_gcode"):
+        if (s.get("purge", True) and not start and not p.get("start_gcode")
+                and printers.prime_style(slug, s) != "none"):
             # the built-in start sequence ends 0.5 mm retracted after the purge
             w(f"G1 E0.5 F{ds * 60:.0f} ; prime back the purge retraction")
     for i in range(n):
@@ -530,9 +563,9 @@ def emit_standalone(tp, s, slug):
             if use_m73 and cur_layer > 0:
                 w(f"M73 P{min(int(100 * elapsed / total_t), 99)} R{int(max(total_t - elapsed, 0) // 60)}")
             if cur_layer == 1:
-                if temp != temp_first:
+                if temp != temp_first and (temp > 0 or temp_first > 0):
                     w(f"M104 S{temp}")
-                if bed != bed_first:
+                if bed != bed_first and (bed > 0 or bed_first > 0):
                     w(f"M140 S{bed}")
             if cur_layer == fan_layer:
                 w(f"M106 S{fan_val}")

@@ -354,25 +354,54 @@ def _bed(scene):
     p = printers.get(g.printer_slug)
     sh_u = gpu.shader.from_builtin('UNIFORM_COLOR')
     sh_l = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
-    plate = batch_for_shader(sh_u, 'TRIS', {"pos": [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)]},
-                             indices=[(0, 1, 2), (0, 2, 3)])
     step = 10.0 / k
+    if max(g.bed_x, g.bed_y) > 600:
+        step = 50.0 / k                   # big machines: a 5 cm grid
     grid = []
-    x = step
-    while x < bx - 1e-6:
-        grid += [(x, 0, 0), (x, by, 0)]
-        x += step
-    y = step
-    while y < by - 1e-6:
-        grid += [(0, y, 0), (bx, y, 0)]
-        y += step
+    if g.bed_shape == "ROUND":
+        # a disc, the grid cut at the rim, a cylinder
+        n = 128
+        t = np.linspace(0, 2 * math.pi, n, endpoint=False)
+        rx, ry = bx / 2, by / 2
+        ring = np.column_stack([rx + rx * np.cos(t), ry + ry * np.sin(t), np.zeros(n)])
+        verts = np.vstack([[(rx, ry, 0)], ring]).astype(np.float32)
+        plate = batch_for_shader(sh_u, 'TRIS', {"pos": verts},
+                                 indices=[(0, 1 + i, 1 + (i + 1) % n) for i in range(n)])
+        x = step
+        while x < bx - 1e-6:
+            h = ry * math.sqrt(max(1 - ((x - rx) / rx) ** 2, 0.0))
+            grid += [(x, ry - h, 0), (x, ry + h, 0)]
+            x += step
+        y = step
+        while y < by - 1e-6:
+            h = rx * math.sqrt(max(1 - ((y - ry) / ry) ** 2, 0.0))
+            grid += [(rx - h, y, 0), (rx + h, y, 0)]
+            y += step
+        top = ring + np.array([0, 0, bz])
+        pts = np.vstack([ring, top]).astype(np.float32)
+        idx = [(i, (i + 1) % n) for i in range(n)] + [(n + i, n + (i + 1) % n) for i in range(n)]
+        idx += [(i, n + i) for i in range(0, n, n // 4)]
+        box = batch_for_shader(sh_l, 'LINES', {"pos": pts}, indices=idx)
+        outline = batch_for_shader(sh_l, 'LINES', {"pos": ring.astype(np.float32)},
+                                   indices=[(i, (i + 1) % n) for i in range(n)])
+    else:
+        plate = batch_for_shader(sh_u, 'TRIS', {"pos": [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)]},
+                                 indices=[(0, 1, 2), (0, 2, 3)])
+        x = step
+        while x < bx - 1e-6:
+            grid += [(x, 0, 0), (x, by, 0)]
+            x += step
+        y = step
+        while y < by - 1e-6:
+            grid += [(0, y, 0), (bx, y, 0)]
+            y += step
+        c = [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0),
+             (0, 0, bz), (bx, 0, bz), (bx, by, bz), (0, by, bz)]
+        box_idx = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+                   (0, 4), (1, 5), (2, 6), (3, 7)]
+        box = batch_for_shader(sh_l, 'LINES', {"pos": c}, indices=box_idx)
+        outline = batch_for_shader(sh_l, 'LINES', {"pos": c[:4]}, indices=box_idx[:4])
     gridb = batch_for_shader(sh_l, 'LINES', {"pos": grid}) if grid else None
-    c = [(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0),
-         (0, 0, bz), (bx, 0, bz), (bx, by, bz), (0, by, bz)]
-    box_idx = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
-               (0, 4), (1, 5), (2, 6), (3, 7)]
-    box = batch_for_shader(sh_l, 'LINES', {"pos": c}, indices=box_idx)
-    outline = batch_for_shader(sh_l, 'LINES', {"pos": c[:4]}, indices=box_idx[:4])
     excl = None
     ex = p.get("exclude") or []
     if ex:
@@ -382,9 +411,14 @@ def _bed(scene):
         excl = batch_for_shader(sh_u, 'TRIS', {"pos": [(x0, y0, 0.001), (x1, y0, 0.001),
                                                         (x1, y1, 0.001), (x0, y1, 0.001)]},
                                 indices=[(0, 1, 2), (0, 2, 3)])
-    a = 15.0 / k
+    a = max(15.0, 0.04 * max(g.bed_x, g.bed_y)) / k
+    # the axes stand where the machine's X0 Y0 is (the centre of a delta)
+    from . import props
+    ox, oy = props.origin_offset(g)
+    ox, oy = ox / k, oy / k
     axes = batch_for_shader(gpu.shader.from_builtin('POLYLINE_FLAT_COLOR'), 'LINES',
-                            {"pos": [(0, 0, 0), (a, 0, 0), (0, 0, 0), (0, a, 0), (0, 0, 0), (0, 0, a)],
+                            {"pos": [(ox, oy, 0), (ox + a, oy, 0), (ox, oy, 0), (ox, oy + a, 0),
+                                     (ox, oy, 0), (ox, oy, a)],
                              "color": [(1, .25, .25, 1)] * 2 + [(.3, 1, .3, 1)] * 2 + [(.3, .5, 1, 1)] * 2})
     return {"plate": (sh_u, plate), "grid": (sh_l, gridb), "box": (sh_l, box),
             "outline": (sh_l, outline), "excl": (sh_u, excl), "tag": _tag(k, sh_l),
@@ -518,7 +552,8 @@ def draw_view():
     try:
         gpu.state.blend_set('ALPHA')
         if g.show_bed:
-            key = (g.bed_x, g.bed_y, g.bed_z, g.printer_slug, g.units)
+            key = (g.bed_x, g.bed_y, g.bed_z, g.printer_slug, g.units, g.bed_shape,
+                   g.bed_origin, g.origin_x, g.origin_y)
             if _bed_cache["key"] != key:
                 _bed_cache.update(_bed(scene))
                 _bed_cache["key"] = key

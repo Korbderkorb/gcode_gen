@@ -740,16 +740,19 @@ def inspect_reference(g, path):
         info.append(f"{det['profile']['label']}")
     else:
         info.append(f"unknown printer '{det.get('declared_name') or '?'}'")
-    area = _config_value(lines, "printable_area")
+    area = _config_value(lines, "printable_area") or _config_value(lines, "bed_shape")
     if area:
-        xs, ys = [], []
-        for c in area.split(","):
-            if "x" in c:
-                a, b = c.split("x", 1)
-                xs.append(float(a))
-                ys.append(float(b))
-        if xs:
-            g.bed_x, g.bed_y = max(xs) - min(xs), max(ys) - min(ys)
+        from ..core import importers
+        pts = importers._corner_list(area)
+        if pts:
+            bx, by, shape, origin = importers.bed_from_corners(pts)
+            g.bed_x, g.bed_y = bx, by
+            g.bed_shape = "ROUND" if shape == "round" else "RECT"
+            if isinstance(origin, list):
+                g.bed_origin = "CUSTOM"
+                g.origin_x, g.origin_y = origin
+            else:
+                g.bed_origin = origin.upper()
     h = _config_value(lines, "printable_height")
     if h:
         try:
@@ -832,6 +835,22 @@ def _fill_edit(wm, slug, as_new):
         e.ex_x0, e.ex_x1 = min(q[0] for q in ex), max(q[0] for q in ex)
         e.ex_y0, e.ex_y1 = min(q[1] for q in ex), max(q[1] for q in ex)
     e.pause_gcode = p.get("pause_gcode") or ""
+    e.shape = "ROUND" if printers.bed_shape(p) == "round" else "RECT"
+    e.origin = printers.origin_mode(p).upper()
+    e.origin_x, e.origin_y = printers.origin_offset(p)
+    e.prime = p.get("prime") or "auto"
+    lv = p.get("leveling")
+    e.leveling = "FIRMWARE" if lv is None else ("NONE" if not lv.strip() else "CUSTOM")
+    e.leveling_cmd = lv.strip() if lv else (printers.leveling_command(slug) or "G29")
+    e.progress = printers.uses_progress(slug)
+    e.heaters.clear()
+    for h in p.get("heaters") or []:
+        d = e.heaters.add()
+        d.key = h.get("key", "heater")
+        d.label = h.get("label", d.key)
+        d.set_cmd = h.get("set", "")
+        d.wait_cmd = h.get("wait", "")
+    e["imported_from"] = p.get("imported_from") or ""
     e.start_source = p.get("start_source") or ""
     t = p.get("temps_in_start") or {}
     e.temp_nozzle = float(t.get("nozzle") or 0.0)
@@ -848,6 +867,67 @@ def _fill_edit(wm, slug, as_new):
         else:
             setattr(e, which + "_text", None)
     e["pending"] = False
+
+
+def _heater_defs(e):
+    """The heaters of the printer editor as printer fields. A heater keeps
+    its key (profiles give temperatures by key); a new one gets one from
+    what it is: 'chamber', 'firecap', else its tool number ('tool1')."""
+    import re
+    from ..core.importers import _heater_key
+    out, used = [], set()
+    for d in e.heaters:
+        if not (d.label.strip() or d.set_cmd.strip()):
+            continue
+        key = d.key.strip()
+        if not key:
+            m = re.search(r"\bT(\d+)", d.set_cmd, re.I)
+            key = _heater_key(d.label, int(m.group(1)) if m else 9,
+                              chamber="M141" in d.set_cmd.upper())
+        base, i = key, 2
+        while key in used:
+            key = f"{base}_{i}"
+            i += 1
+        used.add(key)
+        out.append({"key": key, "label": d.label.strip() or key, "set": d.set_cmd.strip(),
+                    "wait": d.wait_cmd.strip(), "temp": 0})
+    return out
+
+
+class GCG_OT_printer_heater_add(bpy.types.Operator):
+    """Add a heater the start G-code heats and the end G-code switches off
+    (a heated chamber, a pellet extruder's barrel...). Its temperature is set
+    under Filament"""
+    bl_idname = "gcg.printer_heater_add"
+    bl_label = "Add Heater"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        e = context.window_manager.gcg_printer
+        d = e.heaters.add()
+        d.key = ""
+        d.label = "Chamber"
+        d.set_cmd = "M141 S{t}"
+        d.wait_cmd = "M191 S{t}"
+        e["pending"] = True
+        bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+        return {'FINISHED'}
+
+
+class GCG_OT_printer_heater_remove(bpy.types.Operator):
+    """Remove this heater from the printer"""
+    bl_idname = "gcg.printer_heater_remove"
+    bl_label = "Remove Heater"
+    bl_options = {'INTERNAL'}
+    index: IntProperty(default=0)
+
+    def execute(self, context):
+        e = context.window_manager.gcg_printer
+        if 0 <= self.index < len(e.heaters):
+            e.heaters.remove(self.index)
+        e["pending"] = True
+        bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+        return {'FINISHED'}
 
 
 class GCG_OT_printer_edit(bpy.types.Operator):
@@ -889,15 +969,46 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
         col.prop(e, "label")
         col.prop(e, "vendor")
         col.prop(e, "firmware")
-        lay.label(text="Build volume (mm), origin at the front-left corner")
+        row = lay.row(align=True)
+        row.prop(e, "shape", expand=True)
+        lay.label(text="Build volume (mm)" + (": X and Y are the circle's size (diameter)"
+                                              if e.shape == "ROUND" else ""))
         row = lay.row(align=True)
         row.prop(e, "bed_x")
         row.prop(e, "bed_y")
         row.prop(e, "height")
         row = lay.row(align=True)
+        row.prop(e, "origin", text="X0 Y0 at")
+        if e.origin == "CUSTOM":
+            row = lay.row(align=True)
+            row.label(text="from the front-left:")
+            row.prop(e, "origin_x", text="X")
+            row.prop(e, "origin_y", text="Y")
+        row = lay.row(align=True)
         row.prop(e, "nozzle")
         if e.firmware == "bambu":
             row.prop(e, "model_id", text="Model ID")
+        box = lay.box()
+        box.label(text="Generic start (used when no start G-code is set)", icon='SETTINGS')
+        row = box.row(align=True)
+        row.prop(e, "leveling", text="Leveling")
+        if e.leveling == "CUSTOM":
+            row.prop(e, "leveling_cmd", text="")
+        row = box.row(align=True)
+        row.prop(e, "prime")
+        row.prop(e, "progress")
+        box = lay.box()
+        row = box.row()
+        row.label(text="Extra heaters (chamber, pellet barrel...)", icon='LIGHT_SUN')
+        row.operator("gcg.printer_heater_add", text="", icon='ADD')
+        for i, d in enumerate(e.heaters):
+            r = box.row(align=True)
+            r.prop(d, "label", text="")
+            r.prop(d, "set_cmd", text="")
+            r.prop(d, "wait_cmd", text="")
+            r.operator("gcg.printer_heater_remove", text="", icon='X').index = i
+        if len(e.heaters):
+            box.label(text="Commands: {t} is the temperature (Set: M104 T5 S{t}, Wait: M109 T5 S{t})")
         lay.prop(e, "use_exclude")
         if e.use_exclude:
             row = lay.row(align=True)
@@ -929,8 +1040,8 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
         r = box.row(align=True)
         r.prop(e, "end_text", text="End")
         r.operator("gcg.printer_open_text", text="", icon='WINDOW').which = "END"
-        box.label(text="Placeholders: {nozzle_temp} {nozzle_temp_first} {bed_temp} "
-                       "{bed_temp_first} {max_z} ...")
+        box.label(text="Placeholders: {heat_up} {heaters_off} {nozzle_temp_first} "
+                       "{bed_temp_first} {chamber_temp} {max_z} ...")
         lay.prop(e, "pause_gcode")
 
     def execute(self, context):
@@ -950,6 +1061,15 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
             "start_source": e.start_source or ("user" if e.start_text else None),
             "temps_in_start": ({"nozzle": e.temp_nozzle, "bed": e.temp_bed}
                                if e.start_source == "sliced" else None),
+            "shape": "round" if e.shape == "ROUND" else "rect",
+            "origin": ("center" if e.origin == "CENTER" else
+                       [e.origin_x, e.origin_y] if e.origin == "CUSTOM" else "corner"),
+            "prime": e.prime,
+            "leveling": (None if e.leveling == "FIRMWARE" else
+                         "" if e.leveling == "NONE" else e.leveling_cmd.strip()),
+            "progress": e.progress,
+            "heaters": _heater_defs(e),
+            "imported_from": e.get("imported_from") or None,
         }
         if e.is_new:
             fields["based_on"] = _g(context).printer_slug
@@ -1129,6 +1249,156 @@ class GCG_OT_edit_gcode(bpy.types.Operator):
                 area.spaces[0].text = txt
                 break
         self.report({'INFO'}, f"'{name}' created: open it in a Text Editor to change it")
+        return {'FINISHED'}
+
+
+# --------------------------------------------------------------------------
+# Import from other slicers, print profiles
+# --------------------------------------------------------------------------
+
+def import_files(context, paths):
+    """Import slicer files: the printer (a known one, one of yours, or a new
+    one) and the print profile. Returns (printer slug, profile id, messages)."""
+    from ..core import importers, profiles
+    from . import props
+    g = _g(context)
+    msgs, last_slug, last_pid = [], None, None
+    for path in paths:
+        name = os.path.basename(path)
+        try:
+            res = importers.load(path)
+        except Exception as ex:
+            msgs.append(('ERROR', f"{name}: {ex}"))
+            continue
+        slug, fields = importers.resolve_printer(res)
+        if fields is not None:
+            slug = printers.new_slug(fields["label"])
+            printers.put_user(slug, fields)
+            msgs.append(('INFO', f"{name}: new printer '{fields['label']}'"))
+        elif slug is not None:
+            msgs.append(('INFO', f"{name}: printer '{printers.get(slug)['label']}'"))
+        else:
+            slug = g.printer_slug
+            msgs.append(('WARNING', f"{name}: no machine in the file, the settings go to "
+                                    f"'{printers.get(slug)['label']}'"))
+        prof = res.get("profile") or {}
+        if prof.get("settings"):
+            pid = profiles.new_id(prof.get("name") or name)
+            profiles.put(pid, dict(prof, printers=[slug]))
+            last_pid = pid
+        else:
+            msgs.append(('WARNING', f"{name}: no print settings in it"))
+        for n in res.get("notes") or []:
+            msgs.append(('INFO', f"{name}: {n}"))
+        last_slug = slug
+    if last_slug:
+        props.refresh_printer_items()
+        g.printer_slug = last_slug
+        props.apply_printer(g, last_slug)
+        if last_pid:
+            props.apply_profile(g, last_pid)
+        draw.invalidate()
+    return last_slug, last_pid, msgs
+
+
+class GCG_OT_import_profile(bpy.types.Operator):
+    """Read printers and print settings from other slicers: Simplify3D (.fff or its G-code), PrusaSlicer / SuperSlicer (.ini), OrcaSlicer / BambuStudio (.json, .gcode.3mf), Cura (.def.json, .curaprofile) or any sliced G-code. Pick several files at once to import a whole set"""
+    bl_idname = "gcg.import_profile"
+    bl_label = "Import from a Slicer..."
+    filepath: StringProperty(subtype='FILE_PATH')
+    directory: StringProperty(subtype='DIR_PATH')
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: StringProperty(default="*.fff;*.ini;*.json;*.gcode;*.3mf;*.curaprofile;*.cfg",
+                                options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files if f.name] \
+            or [self.filepath]
+        slug, pid, msgs = import_files(context, paths)
+        errors = [t for lv, t in msgs if lv == 'ERROR']
+        for lv, t in msgs[:12]:
+            self.report({lv if lv != 'ERROR' else 'WARNING'}, t)
+        if slug is None:
+            self.report({'ERROR'}, errors[0] if errors else "Nothing could be imported")
+            return {'CANCELLED'}
+        txt = bpy.data.texts.get("GCG Import Log") or bpy.data.texts.new("GCG Import Log")
+        txt.clear()
+        txt.write("\n".join(f"[{lv}] {t}" for lv, t in msgs) + "\n")
+        self.report({'INFO'}, f"Imported {len(paths) - len(errors)} of {len(paths)} file(s): "
+                              "see the text block 'GCG Import Log'")
+        return {'FINISHED'}
+
+
+def current_settings(g):
+    """The scene's settings a profile keeps (not the design: no mode)."""
+    from ..core import profiles
+    out = {}
+    for k in profiles.KEYS:
+        if k == "mode":
+            continue
+        v = getattr(g, k)
+        out[k] = round(v, 5) if isinstance(v, float) else v
+    return out
+
+
+class GCG_OT_profile_save(bpy.types.Operator):
+    """Save the current settings (layer height, widths, speeds, temperatures, flow, retraction, heaters) as a print profile of this printer. A profile of yours with the same name is replaced"""
+    bl_idname = "gcg.profile_save"
+    bl_label = "Save Profile"
+    name: StringProperty(name="Name", default="My Profile")
+
+    def invoke(self, context, event):
+        from ..core import profiles
+        pr = profiles.get(_g(context).profile_id)
+        if pr is not None:
+            self.name = pr["name"] if pr.get("user") else pr["name"] + " (mine)"
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def execute(self, context):
+        from ..core import profiles
+        from . import props
+        g = _g(context)
+        name = self.name.strip() or "My Profile"
+        pid = next((k for k, pr in profiles.for_printer(g.printer_slug)
+                    if pr.get("user") and pr["name"] == name), None) or profiles.new_id(name)
+        try:
+            profiles.put(pid, {"name": name, "printers": [g.printer_slug],
+                               "settings": current_settings(g),
+                               "heaters": {h.key: h.temp for h in g.heaters},
+                               "source": "saved in GCODE_GEN"})
+        except Exception as ex:
+            self.report({'ERROR'}, f"Could not save the profile: {ex}")
+            return {'CANCELLED'}
+        g.profile_id = pid
+        props.profile_items(g, context)
+        self.report({'INFO'}, f"Saved profile '{name}'")
+        return {'FINISHED'}
+
+
+class GCG_OT_profile_remove(bpy.types.Operator):
+    """Delete this print profile of yours (built-in profiles stay)"""
+    bl_idname = "gcg.profile_remove"
+    bl_label = "Delete Profile"
+
+    @classmethod
+    def poll(cls, context):
+        from ..core import profiles
+        pr = profiles.get(_g(context).profile_id)
+        return bool(pr and pr.get("user"))
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        from ..core import profiles
+        g = _g(context)
+        profiles.remove(g.profile_id)
+        g.profile_id = ""
+        self.report({'INFO'}, "Profile deleted")
         return {'FINISHED'}
 
 
@@ -1401,6 +1671,8 @@ CLASSES = (GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,
            GCG_OT_printer_edit, GCG_OT_printer_dialog, GCG_OT_printer_take_gcode,
            GCG_OT_printer_open_text, GCG_OT_printer_remove,
+           GCG_OT_printer_heater_add, GCG_OT_printer_heater_remove,
+           GCG_OT_import_profile, GCG_OT_profile_save, GCG_OT_profile_remove,
            GCG_OT_refresh, GCG_OT_effect_add, GCG_OT_effect_remove,
            GCG_OT_effect_move, GCG_OT_effect_duplicate, GCG_OT_paint_group,
            GCG_OT_copy_weights, GCG_OT_select_toolpath, GCG_OT_hide_toolpath,

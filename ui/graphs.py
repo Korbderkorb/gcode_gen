@@ -726,23 +726,53 @@ def _dimension(img, P, a, b, off, label, colour, size, up, width=0.9):
     text3d(img, P, label, mid + up * size * 0.35, d, up, size, colour, 1.0, align="center")
 
 
-def volume_axo(bx, by, bz, model=None, exclude=None, cloud=None, model_colour=None):
+def _ellipse(bx, by, z, n=96, t0=0.0, t1=2 * math.pi):
+    t = np.linspace(t0, t1, n)
+    return np.column_stack([bx / 2 + bx / 2 * np.cos(t), by / 2 + by / 2 * np.sin(t),
+                            np.full(n, z)])
+
+
+def _chord(bx, by, along, v):
+    """Ends of a grid line across a round bed (x = v when along == 0, else
+    y = v), or None outside it."""
+    rx, ry = bx / 2, by / 2
+    if along == 0:
+        k = 1 - ((v - rx) / rx) ** 2
+        if k <= 0:
+            return None
+        h = ry * math.sqrt(k)
+        return (v, ry - h, 0), (v, ry + h, 0)
+    k = 1 - ((v - ry) / ry) ** 2
+    if k <= 0:
+        return None
+    h = rx * math.sqrt(k)
+    return (rx - h, v, 0), (rx + h, v, 0)
+
+
+def volume_axo(bx, by, bz, model=None, exclude=None, cloud=None, model_colour=None,
+               round_bed=False, origin=(0.0, 0.0)):
     """The print volume in axonometric view with its dimensions, the model
     in it (a shaded rendering of 'cloud' = (points, normals) in mm when
     given) and the model's bounding box with its dimensions (green when it
-    fits, red when not)."""
+    fits, red when not). A round bed is a cylinder; 'origin' (mm from the
+    front-left) is where the machine's X0 Y0 is, marked when not 0, 0."""
+    from ..core import printers
     img = canvas(BIG, grid=False)
     P = Iso((0, 0, 0), (bx, by, bz), margin=30)
     fs = 7.5 / P.k                                    # lettering, in mm
     line = (0.62, 0.65, 0.72, 1.0)
     # the bed
-    bed = P([(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)])
+    bed = P(_ellipse(bx, by, 0)) if round_bed else P([(0, 0, 0), (bx, 0, 0), (bx, by, 0), (0, by, 0)])
     fill_poly(img, bed, (0.165, 0.175, 0.20, 1))
-    step = 10.0 if max(bx, by) <= 120 else 50.0
+    step = 10.0 if max(bx, by) <= 120 else 50.0 if max(bx, by) <= 600 else 100.0
     for gx in np.arange(step, bx - 1e-6, step):
-        polyline(img, P([(gx, 0, 0), (gx, by, 0)]), FAINT, 0.7, alpha=0.45)
+        seg = _chord(bx, by, 0, gx) if round_bed else ((gx, 0, 0), (gx, by, 0))
+        if seg:
+            polyline(img, P(list(seg)), FAINT, 0.7, alpha=0.45)
     for gy in np.arange(step, by - 1e-6, step):
-        polyline(img, P([(0, gy, 0), (bx, gy, 0)]), FAINT, 0.7, alpha=0.45)
+        seg = _chord(bx, by, 1, gy) if round_bed else ((0, gy, 0), (bx, gy, 0))
+        if seg:
+            polyline(img, P(list(seg)), FAINT, 0.7, alpha=0.45)
     if exclude:
         xs = [e[0] for e in exclude]
         ys = [e[1] for e in exclude]
@@ -750,16 +780,28 @@ def volume_axo(bx, by, bz, model=None, exclude=None, cloud=None, model_colour=No
                           (min(xs), max(ys), 0)]), WARN, alpha=0.35)
     # the volume's hidden edges (behind the model)
     vis_edges = []
-    for a, b, ia, ib in _box_edges((0, 0, 0), (bx, by, bz)):
-        if ia == (0, 1, 0) or ib == (0, 1, 0):
-            polyline(img, P([a, b]), FAINT, 0.8, dash=3.0)
-        else:
-            vis_edges.append((a, b))
+    vis_curves = []
+    if round_bed:
+        # the back half of the floor circle is hidden; the sides are the two
+        # lines where the cylinder turns away from the view (at 135 and 315 deg)
+        polyline(img, P(_ellipse(bx, by, 0, 64, -math.pi / 4, 3 * math.pi / 4)), FAINT, 0.8, dash=3.0)
+        vis_curves.append(_ellipse(bx, by, 0, 64, 3 * math.pi / 4, 7 * math.pi / 4))
+        vis_curves.append(_ellipse(bx, by, bz, 128))
+        for tt in (3 * math.pi / 4, 7 * math.pi / 4):
+            x, y = bx / 2 + bx / 2 * math.cos(tt), by / 2 + by / 2 * math.sin(tt)
+            vis_edges.append(((x, y, 0), (x, y, bz)))
+    else:
+        for a, b, ia, ib in _box_edges((0, 0, 0), (bx, by, bz)):
+            if ia == (0, 1, 0) or ib == (0, 1, 0):
+                polyline(img, P([a, b]), FAINT, 0.8, dash=3.0)
+            else:
+                vis_edges.append((a, b))
     fits = True
     col = GOOD
     if model is not None:
         (x0, y0, z0), (x1, y1, z1) = model
-        fits = x0 >= -0.01 and y0 >= -0.01 and z0 >= -0.01 and x1 <= bx + 0.01             and y1 <= by + 0.01 and z1 <= bz + 0.01
+        fits = printers.bbox_fits((x0, y0, z0), (x1, y1, z1), bx, by, bz,
+                                  "round" if round_bed else "rect")
         col = GOOD if fits else WARN
         fill_poly(img, P([(x0, y0, max(z0, 0)), (x1, y0, max(z0, 0)), (x1, y1, max(z0, 0)),
                           (x0, y1, max(z0, 0))]), col, alpha=0.12)
@@ -774,12 +816,25 @@ def volume_axo(bx, by, bz, model=None, exclude=None, cloud=None, model_colour=No
                 polyline(img, P([a, b]), col, 0.9, alpha=0.9)
     for a, b in vis_edges:
         polyline(img, P([a, b]), line, 1.0)
+    for c in vis_curves:
+        polyline(img, P(c), line, 1.0)
+    ox, oy = origin
+    if abs(ox) > 1e-6 or abs(oy) > 1e-6:
+        # the machine's X0 Y0: a small red X / green Y cross
+        a = max(bx, by) * 0.06
+        polyline(img, P([(ox, oy, 0), (ox + a, oy, 0)]), (0.95, 0.3, 0.3, 1), 1.6)
+        polyline(img, P([(ox, oy, 0), (ox, oy + a, 0)]), (0.35, 0.9, 0.35, 1), 1.6)
     # the volume's dimensions, lying in the bed plane / the front face
     off = fs * 1.2
-    text3d(img, P, f"X {_fmt(bx)}", (bx / 2, -off - fs, 0), (1, 0, 0), (0, 1, 0), fs, INK,
-           align="center")
-    text3d(img, P, f"Y {_fmt(by)}", (-off - fs, by / 2, 0), (0, -1, 0), (1, 0, 0), fs, INK,
-           align="center")
+    pre = "Ø " if round_bed and abs(bx - by) < 0.01 else ""
+    if pre:
+        text3d(img, P, f"Ø {_fmt(bx)}", (bx / 2, -off - fs, 0), (1, 0, 0), (0, 1, 0), fs, INK,
+               align="center")
+    else:
+        text3d(img, P, f"X {_fmt(bx)}", (bx / 2, -off - fs, 0), (1, 0, 0), (0, 1, 0), fs, INK,
+               align="center")
+        text3d(img, P, f"Y {_fmt(by)}", (-off - fs, by / 2, 0), (0, -1, 0), (1, 0, 0), fs, INK,
+               align="center")
     text3d(img, P, f"Z {_fmt(bz)}", (bx + off + fs, 0, bz / 2), (0, 0, 1), (-1, 0, 0), fs, INK,
            align="center")
     # the model's size: dimension lines on its own front edges when it is
