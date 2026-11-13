@@ -214,6 +214,14 @@ def _set_scrub(self, value):
 
 
 SLICE = _upd("slice")
+
+
+def _source_update(self, context):
+    """Picking a model switches GCODE GEN on in the viewport (it starts off,
+    so a new Blender file looks as usual)."""
+    if self.source is not None and not self.tool_on:
+        self.tool_on = True
+    SLICE(self, context)
 EFFECTS = _upd("effects")
 PREVIEW = _upd("preview")
 STATS = _upd("stats")
@@ -399,7 +407,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     max_volumetric: FloatProperty(name="Max Flow", default=21.0, min=0.0, update=STATS,
                                   description="Max volumetric speed in mm³/s; faster moves are slowed (0 = off)")
     # ---------------------------------------------------------------- slicing
-    source: PointerProperty(name="Model", type=bpy.types.Object, update=SLICE,
+    source: PointerProperty(name="Model", type=bpy.types.Object, update=_source_update,
                             poll=lambda self, o: o.type in {'MESH', 'CURVE', 'CURVES', 'POINTCLOUD'}
                             and not o.get("gcg_toolpath"))
     toolpath: PointerProperty(name="Toolpath", type=bpy.types.Object)
@@ -543,6 +551,14 @@ class GCG_Settings(bpy.types.PropertyGroup):
     speed_strut: FloatProperty(name="Strut Speed", default=8.0, min=0.5, update=SLICE)
     ring_flow: FloatProperty(name="Ring Flow", default=1.0, min=0.0, update=SLICE)
     strut_flow: FloatProperty(name="Strut Flow", default=1.0, min=0.0, update=SLICE)
+    speed_down: FloatProperty(name="Down Speed", default=8.0, min=0.5, update=SLICE)
+    foot_dwell_ms: FloatProperty(name="Foot Dwell", default=0.0, min=0.0, update=SLICE)
+    apex_sag: FloatProperty(name="Sag Compensation", default=0.0, min=0.0, max=10.0,
+                            subtype='DISTANCE', update=SLICE)
+    apex_knot: FloatProperty(name="Apex Knot", default=0.0, min=0.0, max=5.0, update=SLICE)
+    strut_twist: FloatProperty(name="Strut Twist", default=0.0, min=-30.0, max=30.0, update=SLICE)
+    twist_alternate: BoolProperty(name="Alternate (Diamonds)", default=False, update=SLICE)
+    wire_base: IntProperty(name="Solid Base", default=0, min=0, max=20, update=SLICE)
     reorder: BoolProperty(name="Sort Rings by Angle", default=False, update=SLICE)
     wire_mode: EnumProperty(name="Motif", update=SLICE, items=[
         ("TRUSS", "Truss", "Warren truss between bands (recommended)"),
@@ -631,7 +647,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                   description="Follow the nozzle through the current layer")
     play_speed: FloatProperty(name="Speed", default=20.0, min=0.1, max=1000.0,
                               description="Playback speed (x real time)")
-    tool_on: BoolProperty(name="GCODE GEN in the Viewport", default=True, update=PREVIEW,
+    tool_on: BoolProperty(name="GCODE GEN in the Viewport", default=False, update=PREVIEW,
                           description="Show GCODE GEN in the viewport (print volume, toolpath, "
                                       "controls). Off: the viewport is left alone")
     show_hud: BoolProperty(name="Viewport Controls", default=True, update=PREVIEW,

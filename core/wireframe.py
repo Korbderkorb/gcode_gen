@@ -127,13 +127,15 @@ class HeightMap:
         return out
 
 
-def check_collisions(pos, seg_travel, profile=None, limit=2000):
+def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
     """Run the cone check along a path. pos (N,3), seg_travel (N,) per segment.
     Returns (points, worst_penetration, first_index, hit_count).
 
     A segment is checked against everything printed before it EXCEPT the
     segment just before it: that strand is still attached to the nozzle tip
-    (at the shared point the tip's own radius always 'overlaps' it)."""
+    (at the shared point the tip's own radius always 'overlaps' it).
+    tol: material up to this far above the tip is not a collision (the
+    nozzle presses onto it: a ring on sag-compensated apexes)."""
     profile = profile or DEFAULT_PROFILE
     hmap = HeightMap(max(max(r for _, r in profile) / 6.0, 1.0), profile)
     pts = []
@@ -143,7 +145,7 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000):
     pending = None
     for i in range(1, len(P)):
         a, b = P[i - 1], P[i]
-        for (pt, pen) in hmap.hits(a, b):
+        for (pt, pen) in hmap.hits(a, b, tol):
             n_hits += 1
             if len(pts) < limit:
                 pts.append(pt)
@@ -600,11 +602,11 @@ def lattice_toolpath(points, s):
 # 2_3: rings + zig-zag struts
 # --------------------------------------------------------------------------
 
-def _wire_status(tp, s, head):
+def _wire_status(tp, s, head, tol=0.2):
     profile, measured = parse_profile(s.get("nozzle_profile") or [])
     lines = [head, f"Hot end: {'measured' if measured else 'DEFAULT GUESS - measure yours'}"]
     if s.get("check", True) and len(tp.pos) > 1:
-        pts, worst, first, hits = check_collisions(tp.pos, tp.travel, profile)
+        pts, worst, first, hits = check_collisions(tp.pos, tp.travel, profile, tol=tol)
         tp.meta["collisions"] = pts
         lines.append("COLLISIONS: none detected" if not hits else
                      f"COLLISIONS: {hits} sample(s), worst {worst:.1f} mm inside the envelope "
@@ -612,9 +614,18 @@ def _wire_status(tp, s, head):
     tp.meta["status"] = "\n".join(lines)
 
 
+def base_heights(mesh, s):
+    """The solid base under a ring print (wire_base layers, 0 = none): its
+    last layer is the first ring height."""
+    n = int(max(s.get("wire_base", 0), 0))
+    lh = float(s.get("layer_height", 0.2))
+    return [mesh.lo[2] + s["first_layer_height"] + i * lh for i in range(n)]
+
+
 def ring_heights(mesh, s):
     H = max(float(s.get("wire_height", 5.0)), 0.3)
-    zs = [mesh.lo[2] + s["first_layer_height"]]
+    base = base_heights(mesh, s)
+    zs = [base[-1] if base else mesh.lo[2] + s["first_layer_height"]]
     while zs[-1] + H <= mesh.hi[2] + 1e-6:
         zs.append(zs[-1] + H)
     return zs
@@ -648,8 +659,14 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
     cap = int(max(s.get("wire_segments", 48), 3))
     w = float(s.get("strand_width", s["line_width"]))
     dwell = float(s.get("dwell_ms", 600.0))
-    reach = max(H * 2.5, 3.0)           # the furthest a strut may lean (about 68 deg)
+    foot_dwell = float(s.get("foot_dwell_ms", 0.0))
+    sag = max(float(s.get("apex_sag", 0.0)), 0.0)
+    knot = max(float(s.get("apex_knot", 0.0)), 0.0)
+    twist = float(s.get("strut_twist", 0.0))
+    twist_alt = bool(s.get("twist_alternate", False))
+    reach = max(H * 2.5, 3.0) + abs(twist)   # the furthest a strut may lean
     zs = ring_heights(mesh, s)
+    base_zs = base_heights(mesh, s)
     levels = []
     for k, z in enumerate(zs):
         if progress:
@@ -705,12 +722,41 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
         top_z[0] = max(top_z[0], z)
         return r[keep]
 
-    # level 0 sits on the bed
+    # the solid base: perimeter + lines on every base layer (the last base
+    # layer's perimeter is ring level 0)
+    off = max(len(base_zs) - 1, 0)
+    for bi, zb in enumerate(base_zs):
+        b.layer = bi
+        first = bi == 0
+        hh = s["first_layer_height"] if first else float(s.get("layer_height", 0.2))
+        lw = float(s["line_width"])
+        zc = min(max(zb - 0.05, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
+        loops, _ = mesh.slice_closed(zc, float(s.get("close_gaps", 2.0)))
+        loops = [lp for lp in loops if abs(pg.signed_area(lp)) >= (2 * lw) ** 2]
+        if bi < len(base_zs) - 1:
+            for lp in loops:
+                b.run(np.column_stack([lp, np.full(len(lp), zb)]), F["OUTER"],
+                      speed=s["speed_first"] if first else s["speed_ring"],
+                      width=lw, height=hh, closed=True)
+        inner = []
+        for o, hs in pg.nest(loops):
+            inner += pg.offset_island(o, list(hs), lw * 0.9)
+        angle = 45.0 + (90.0 if bi % 2 else 0.0)
+        segs = [np.vstack([a, c]) for row in pg.scanlines(inner, angle, lw) for a, c in row]
+        from .slicer import zigzag_chains
+        for chain in zigzag_chains(segs, angle, lw):
+            P = np.vstack(chain)
+            b.run(np.column_stack([P, np.full(len(P), zb)]), F["BOTTOM"],
+                  speed=s["speed_first"] if first else s["speed_ring"], width=lw, height=hh)
+        top_z[0] = max(top_z[0], zb)
+
+    # level 0 sits on the bed (or tops the base)
     z0, rings0 = levels[0]
-    b.layer = 0
+    b.layer = off
     done0 = []
     for ring in rings0:
-        got = print_ring(ring, z0, 0, b.last[:2] if b.last is not None else None)
+        got = print_ring(ring, z0, 0 if len(base_zs) <= 1 else 1,
+                         b.last[:2] if b.last is not None else None)
         if got is not None:
             done0.append(got)
     printed.append(done0)
@@ -720,7 +766,8 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
         z1, rings = levels[k]
         z = levels[k - 1][0]
         below = printed[-1]
-        b.layer = k
+        b.layer = off + k
+        tw = twist * (-1.0 if (twist_alt and k % 2 == 0) else 1.0)
         done = []
         B = np.vstack(below) if below else np.zeros((0, 2))
         for ring in _nearest_first(rings, b.last):
@@ -737,13 +784,16 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
                 continue
             # apexes along the ring, spaced for a printable downward strand
             per = pg.perimeter(ring)
-            pitch = max(slope * (z1 - z) * 1.05, per / cap, 2.0 * w)
+            # (a twist leaning back and a knot both shorten the downward strand)
+            pitch = max(slope * (z1 - z + sag) * 1.05 + max(tw, 0.0) + knot, per / cap, 2.0 * w)
             n_ap = max(int(per // pitch), 3)
             ap = pg.resample_count(ring, n_ap)
             if b.last is not None:
                 ap = pg.roll_to(ap, pg.nearest_on_loop(ap, b.last[:2]))
+            tan = np.roll(ap, -1, axis=0) - np.roll(ap, 1, axis=0)
+            tan /= np.maximum(np.linalg.norm(tan, axis=1), 1e-9)[:, None]
             ok = np.ones(n_ap, bool) if blocked is None else ~blocked(ap, z1)
-            j, dist = pg.nearest_by_key(B, np.zeros(len(B), np.int64), ap,
+            j, dist = pg.nearest_by_key(B, np.zeros(len(B), np.int64), ap - tan * tw,
                                         np.zeros(n_ap, np.int64), radius=reach)
             ok &= j >= 0
             if blocked is not None and ok.any():
@@ -766,17 +816,23 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
                                 hop=max(b.d["zhop"], top_z[0] + b.d["zhop"] - z))
                 else:
                     pts.append([feet[i, 0], feet[i, 1], z])
-                    pauses.append(0.0)
-                pts.append([ap[i, 0], ap[i, 1], z1])
+                    pauses.append(foot_dwell)
+                pts.append([ap[i, 0], ap[i, 1], z1 + sag])
                 pauses.append(dwell)
+                if knot > 0:
+                    # a short flick along the ring: the strand hooks onto it
+                    kp = ap[i] + tan[i] * knot
+                    pts.append([kp[0], kp[1], z1 + sag])
+                    pauses.append(0.0)
                 last_i = i
             _emit_struts(b, pts, pauses, s, w)
-            top_z[0] = max(top_z[0], z1)
+            top_z[0] = max(top_z[0], z1 + sag)
             got = print_ring(ring, z1, k, b.last[:2])
             if got is not None:
                 done.append(got)
         printed.append(done)
-    tp = b.build({"mode": "WIRE_RINGS", "layer_z": [z for z, _ in levels], "warnings": []})
+    tp = b.build({"mode": "WIRE_RINGS", "warnings": [],
+                  "layer_z": list(base_zs[:-1]) + [z for z, _ in levels]})
     if skipped:
         tp.meta["warnings"].append(f"{skipped} ring(s) have nothing below them to stand on "
                                    f"(an island starting in mid-air): left out")
@@ -785,7 +841,7 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
                                    f"enough: the ring above bridges them")
     n_r = sum(len(p) for p in printed)
     _wire_status(tp, s, f"{n_r} rings on {len(levels)} heights, struts {H:.1f} mm tall, "
-                        f"apexes at least {slope * H * 1.05:.1f} mm apart")
+                        f"apexes at least {slope * H * 1.05:.1f} mm apart", tol=0.2 + sag)
     return tp
 
 
@@ -807,7 +863,11 @@ def _emit_struts(b, pts, pauses, s, w):
     if not pts:
         return
     P = np.asarray(pts, float)
-    b.run(P, F["STRUT"], speed=s["speed_strut"], width=w, height=w,
+    prev_z = np.concatenate([[b.last[2] if b.last is not None else P[0, 2]], P[:-1, 2]])
+    down = P[:, 2] < prev_z - 0.05
+    up_v = float(s["speed_strut"])
+    speed = np.where(down, float(s.get("speed_down") or up_v), up_v)
+    b.run(P, F["STRUT"], speed=speed, width=w, height=w,
           pause=np.asarray(pauses, float), flow=s.get("strut_flow", 1.0), connect="print")
 
 
@@ -849,6 +909,9 @@ def edges_path(verts, edges, s, progress=None, skip_edge=None, band_of=None, sta
     slope = down_slope(profile)
     w = float(s.get("strand_width", s["line_width"]))
     dwell = float(s.get("dwell_ms", 600.0))
+    foot_dwell = float(s.get("foot_dwell_ms", 0.0))
+    knot = max(float(s.get("apex_knot", 0.0)), 0.0)
+    speed_down = float(s.get("speed_down") or s["speed_strut"])
     zmin = float(V[:, 2].min())
     bed_tol = max(float(s.get("first_layer_height", 0.2)), 0.3)
     standing = V[:, 2] <= zmin + bed_tol
@@ -928,13 +991,24 @@ def edges_path(verts, edges, s, progress=None, skip_edge=None, band_of=None, sta
             dz = V[to, 2] - V[frm, 2]
             flat = abs(dz) < 0.2 * np.hypot(*(V[to, :2] - V[frm, :2])) + 1e-6
             first = V[frm, 2] <= zmin + bed_tol and V[to, 2] <= zmin + bed_tol
-            pause = dwell if (dz > 0.3 and fresh[to]) else 0.0
+            apex = dz > 0.3 and fresh[to]
+            pause = dwell if apex else (foot_dwell if dz < -0.3 else 0.0)
+            sp = s["speed_first"] if first else (
+                s["speed_ring"] if flat else (speed_down if dz < -0.05 else s["speed_strut"]))
             b.run(V[to][None, :], F["RING"] if flat else F["STRUT"],
-                  speed=s["speed_first"] if first else (s["speed_ring"] if flat else s["speed_strut"]),
+                  speed=sp,
                   width=s["line_width"] if first else w,
                   height=s["first_layer_height"] if first else w,
                   pause=np.array([pause]), flow=s.get("ring_flow" if flat else "strut_flow", 1.0),
                   connect="print")
+            if apex and knot > 0:
+                # out along the edge's direction and back: a knot on the node
+                d2 = V[to, :2] - V[frm, :2]
+                n2 = float(np.hypot(*d2))
+                d2 = d2 / n2 if n2 > 1e-6 else np.array([1.0, 0.0])
+                kp = np.array([V[to, 0] + d2[0] * knot, V[to, 1] + d2[1] * knot, V[to, 2]])
+                b.run(np.vstack([kp, V[to]]), F["STRUT"], speed=s["speed_strut"], width=w,
+                      height=w, flow=s.get("strut_flow", 1.0), connect="print")
             left[ei] = False
             standing[to] = True
             fresh[to] = False

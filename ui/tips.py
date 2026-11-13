@@ -225,6 +225,23 @@ TIPS = {
                        "while printing",
         "ring_flow": "Extrusion multiplier for the rings (1.0 = normal)",
         "strut_flow": "Extrusion multiplier for the struts in the air (1.0 = normal)",
+        "speed_down": "Speed of the strands going DOWN, in mm/s (Speed > Strut Speed is "
+                      "the speed going up). Faster down pulls the strand straight",
+        "foot_dwell_ms": "Pause at the bottom of every strut, where it meets the ring "
+                         "below, in ms: welds the joint before the nozzle climbs again",
+        "apex_sag": "Wire Rings: print every apex this much higher than its ring (mm). "
+                    "A strand sags while it cools; the ring then presses it onto itself",
+        "apex_knot": "At every apex, a short move along the ring (Wire Rings) or out and "
+                     "back (mesh edges), in mm: a small knot the next strand hooks onto. "
+                     "0 = none",
+        "strut_twist": "Wire Rings: lean the struts sideways, in mm along the ring. Every "
+                       "foot stands this far behind its apex: twisted, helical walls. "
+                       "Negative leans the other way",
+        "twist_alternate": "Lean every second ring height the other way: the struts form "
+                           "diamonds",
+        "wire_base": "Wire Rings: solid layers at the bottom (perimeter and lines), so the "
+                     "print sticks to the bed and stands on a closed floor. 0 = the first "
+                     "ring is the only contact",
         "reorder": "Start every ring at the same angle, so the struts line up from ring to "
                    "ring",
         "wire_mode": "The pattern the lattice is printed in",
@@ -262,7 +279,8 @@ TIPS = {
                           "layer, 100% = finished",
         "play_speed": "How fast Play runs, as a multiple of the real print time",
         "tool_on": "GCODE GEN in the viewport: print volume, toolpath, slice button and layer "
-                   "bar. Turn off to leave the viewport clean when you are not slicing",
+                   "bar. Off in a new file (Blender looks as usual); it turns on by itself when you set up "
+                   "the scene, pick a model or slice",
         "show_hud": "Show the slice button and the layer bar in the viewport",
         "show_overlay": "Show the sliced toolpath in the viewport",
         "show_overhang_mesh": "Colour the model's faces by how much they overhang (from "

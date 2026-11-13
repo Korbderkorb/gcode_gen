@@ -698,9 +698,24 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             col = lay.column(align=True)
             col.prop(g, "triangulate")
             col.prop(g, "tol")
+        rings = g.mode == "WIRE_RINGS"
+        edges = g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES"
         col = lay.column(align=True)
         col.prop(g, "ring_flow")
         col.prop(g, "strut_flow")
+        if rings or edges:
+            col = lay.column(heading="Struts", align=True)
+            col.prop(g, "speed_down")
+            col.prop(g, "foot_dwell_ms")
+            col.prop(g, "apex_knot")
+        if rings:
+            col.prop(g, "apex_sag")
+            col = lay.column(align=True)
+            col.prop(g, "strut_twist")
+            sub = col.row(align=True)
+            sub.enabled = abs(g.strut_twist) > 1e-6
+            sub.prop(g, "twist_alternate")
+            lay.prop(g, "wire_base")
         lay.prop(g, "check_collisions")
         lay.prop(g, "nozzle_profile", text="Hot End")
 

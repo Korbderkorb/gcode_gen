@@ -57,8 +57,16 @@ def _on_depsgraph(scene, depsgraph):
 
 def _migrate(scene):
     """Settings saved by older versions under another name (0.1: infill as a
-    0..1 factor, now a percentage)."""
+    0..1 factor, now a percentage). 0.8: tool_on defaults to off; a file
+    that already uses GCODE GEN (a model picked, never switched off) keeps
+    it on."""
     g = scene.gcg
+    if g.get("tool_on") is None and (g.source is not None or g.toolpath is not None):
+        live.SUSPEND += 1
+        try:
+            g.tool_on = True
+        finally:
+            live.SUSPEND -= 1
     old = g.get("infill_density")
     if old is not None:
         live.SUSPEND += 1

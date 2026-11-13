@@ -42,6 +42,7 @@ class GCG_OT_setup_scene(bpy.types.Operator):
 
     def execute(self, context):
         sc = context.scene
+        sc.gcg.tool_on = True
         us = sc.unit_settings
         us.system = 'METRIC'
         us.scale_length = 0.001
@@ -172,6 +173,7 @@ class GCG_OT_slice(bpy.types.Operator):
 
     def execute(self, context):
         # the blocking way (scripts, tests, background mode)
+        _g(context).tool_on = True
         wm = context.window_manager
         wm.progress_begin(0, 100)
 
@@ -200,6 +202,7 @@ class GCG_OT_slice(bpy.types.Operator):
         import threading
         import time
         P = state.PROGRESS
+        _g(context).tool_on = True
         try:
             self.job = bridge.Job(context.scene)
         except Exception as e:
