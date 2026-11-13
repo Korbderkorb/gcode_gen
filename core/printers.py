@@ -25,31 +25,49 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _VENDOR = os.path.join(_HERE, "vendor")
 
 
-def _load_vendor(name, alias):
-    """Import a vendored module under a private name, and also under the name
-    the merger imports it by, so 'import printer_profiles' inside the merger
-    finds this copy and never a stray one on sys.path."""
+# Vendored modules live under this package's own name (e.g.
+# bl_ext.user_default.gcode_gen.core.vendor.printer_profiles): a Blender
+# extension must not add top-level modules to sys.modules.
+_PKG = __name__.rsplit(".", 1)[0] if "." in __name__ else "gcode_gen_core"
+
+
+def _load_vendor(name):
+    """Import a vendored file (unchanged) as <package>.vendor.<name>."""
+    alias = f"{_PKG}.vendor.{name}"
     if alias in sys.modules:
         return sys.modules[alias]
     spec = importlib.util.spec_from_file_location(alias, os.path.join(_VENDOR, name + ".py"))
     mod = importlib.util.module_from_spec(spec)
     sys.modules[alias] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules[alias]
+        raise
     return mod
 
 
-profiles = _load_vendor("printer_profiles", "gcode_gen_printer_profiles")
+profiles = _load_vendor("printer_profiles")
 
 
 def load_merger():
-    """The vendored GCodeMerger module. 'printer_profiles' is bound to the
-    vendored copy for the duration of the import."""
-    prev = sys.modules.get("printer_profiles")
+    """The vendored GCodeMerger module. It does 'import printer_profiles':
+    that top-level name points at the vendored copy only while the merger
+    loads (so it never picks up a stray one on sys.path), and is removed
+    (or the previous one restored) right after. The merger keeps its own
+    reference."""
+    alias = f"{_PKG}.vendor.gcode_merger"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    missing = object()
+    prev = sys.modules.get("printer_profiles", missing)
     sys.modules["printer_profiles"] = profiles
     try:
-        return _load_vendor("gcode_merger", "gcode_gen_gcode_merger")
+        return _load_vendor("gcode_merger")
     finally:
-        if prev is not None:
+        if prev is missing:
+            sys.modules.pop("printer_profiles", None)
+        else:
             sys.modules["printer_profiles"] = prev
 
 
