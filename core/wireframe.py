@@ -664,6 +664,11 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
     knot = max(float(s.get("apex_knot", 0.0)), 0.0)
     twist = float(s.get("strut_twist", 0.0))
     twist_alt = bool(s.get("twist_alternate", False))
+    # the pattern (older settings: a twist, alternating or not)
+    pattern = s.get("wire_pattern") or ("DIAMOND" if (twist and twist_alt) else
+                                        "TWISTED" if twist else "VERTICAL")
+    stagger = s.get("wire_stagger")         # None: apexes start next to the nozzle
+    min_sp = max(float(s.get("strut_spacing", 0.0)), 0.0)
     reach = max(H * 2.5, 3.0) + abs(twist)   # the furthest a strut may lean
     zs = ring_heights(mesh, s)
     base_zs = base_heights(mesh, s)
@@ -767,7 +772,7 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
         z = levels[k - 1][0]
         below = printed[-1]
         b.layer = off + k
-        tw = twist * (-1.0 if (twist_alt and k % 2 == 0) else 1.0)
+        tw = {"TWISTED": twist, "DIAMOND": abs(twist) * (-1.0 if k % 2 == 0 else 1.0)}.get(pattern, 0.0)
         done = []
         B = np.vstack(below) if below else np.zeros((0, 2))
         for ring in _nearest_first(rings, b.last):
@@ -784,10 +789,23 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
                 continue
             # apexes along the ring, spaced for a printable downward strand
             per = pg.perimeter(ring)
-            # (a twist leaning back and a knot both shorten the downward strand)
-            pitch = max(slope * (z1 - z + sag) * 1.05 + max(tw, 0.0) + knot, per / cap, 2.0 * w)
+            # (a lean back and a knot both shorten the downward strand;
+            # a symmetric zig-zag leans each strand by half a pitch)
+            down = slope * (z1 - z + sag) * 1.05
+            need = {"ZIGZAG": 2.0 * (down + knot), "DIAMOND": down + abs(twist) + knot,
+                    "TWISTED": down + max(twist, 0.0) + knot}.get(pattern, down + knot)
+            pitch = max(need, per / cap, 2.0 * w, min_sp)
             n_ap = max(int(per // pitch), 3)
-            ap = pg.resample_count(ring, n_ap)
+            if stagger is None:
+                ap = pg.resample_count(ring, n_ap)
+            else:
+                # fixed places: from the ring's +X end, shifted by 'stagger'
+                # of a pitch at every height (0 = columns, 0.5 = brick-like)
+                r0 = pg.roll_to(ring, int(np.argmax(ring[:, 0])))
+                off = (float(stagger) * k) % 1.0
+                ap = _at_arclength(r0, (off + np.arange(n_ap)) * per / n_ap)
+            if pattern == "ZIGZAG":
+                tw = 0.5 * per / n_ap
             if b.last is not None:
                 ap = pg.roll_to(ap, pg.nearest_on_loop(ap, b.last[:2]))
             tan = np.roll(ap, -1, axis=0) - np.roll(ap, 1, axis=0)
@@ -843,6 +861,17 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
     _wire_status(tp, s, f"{n_r} rings on {len(levels)} heights, struts {H:.1f} mm tall, "
                         f"apexes at least {slope * H * 1.05:.1f} mm apart", tol=0.2 + sag)
     return tp
+
+
+def _at_arclength(loop, d):
+    """Points at arc lengths d along a closed loop (from its first point)."""
+    P = np.vstack([loop, loop[:1]])
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    d = np.asarray(d, float) % max(cum[-1], 1e-12)
+    i = np.clip(np.searchsorted(cum, d, side="right") - 1, 0, len(seg) - 1)
+    t = (d - cum[i]) / np.maximum(seg[i], 1e-12)
+    return P[i] + (P[i + 1] - P[i]) * t[:, None]
 
 
 def _nearest_first(rings, last):

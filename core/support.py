@@ -173,9 +173,11 @@ class Plan:
         s = self.s
         ang = math.radians(min(max(float(s.get("support_angle", 50.0)), 0.0), 89.0))
         h = float(s["layer_height"])
-        r_cells = max(1, int(round(h * math.tan(ang) / R.cell)))
         out = [R.empty()]
         for L in range(1, self.nl):
+            # (adaptive layers: each layer's own height)
+            hl = float(self.zs[L] - self.zs[L - 1]) if len(self.zs) > L else h
+            r_cells = max(1, int(round(max(hl, 1e-3) * math.tan(ang) / R.cell)))
             n = self.model[L] & ~grow(self.model[L - 1], r_cells)
             n &= ~_speckles(n)
             if n.any():

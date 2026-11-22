@@ -177,8 +177,29 @@ TIPS = {
                        "band",
         "wire_segments": "The most zig-zag struts around one ring. Fewer are used where the hot "
                          "end could not clear a steeper downward strand (from its profile)",
-        "lattice_source": "What the lattice is made of: the model's own edges (any mesh), or "
-                          "its points joined by a motif (a regular 3D grid of points)",
+        "wire_structure": "What the wireframe is made of: horizontal rings joined by "
+                          "struts (any shape), or the model's own edges as strands, "
+                          "printed bottom-up (model a lattice, print it as it is)",
+        "wire_pattern": "How the struts between two rings run (see the picture)",
+        "strut_spacing": "The least distance between two struts along a ring, in mm "
+                         "(sparser, more open pattern). 0 = as close as the hot end allows",
+        "wire_stagger": "How far the struts move along the ring from one height to the "
+                        "next, as a share of their spacing. 0 = straight columns, 0.5 = "
+                        "each strut between two below (brick-like)",
+        "adaptive": "Thinner layers where the wall leans so far that a normal layer would "
+                    "leave openings (a sphere's top and bottom), full height elsewhere",
+        "adaptive_mode": "Where Needed: only the leaning parts of a layer get thin "
+                         "part-layers, a vertical side next to them stays at full height. "
+                         "Whole Layers: every layer as thick as its most leaning spot allows",
+        "adaptive_min": "The thinnest layer used, in mm. Where even this is not enough the "
+                        "wall is close to flat (a ceiling): that needs support instead",
+        "adaptive_step": "How far a layer may step out (overhang) or in (a shell closing "
+                         "in) from the one below, as a share of the line width. Lower = "
+                         "thinner layers sooner, closed surface; 40% suits most printers",
+        "adaptive_smooth": "Whole Layers: how quickly the layer height may change, per "
+                           "layer. Lower = gentler, more gradual transitions",
+        "adaptive_blend": "Where Needed: how far the thin part-layers reach past the area "
+                          "that needs them along the wall, in mm (a smooth transition)",
         "use_mix": "Mix two modes: faces in a vertex group print as solid shell walls, the "
                    "rest as wireframe",
         "mix_group": "The vertex group painted on the faces that should print as solid shell "
@@ -234,11 +255,9 @@ TIPS = {
         "apex_knot": "At every apex, a short move along the ring (Wire Rings) or out and "
                      "back (mesh edges), in mm: a small knot the next strand hooks onto. "
                      "0 = none",
-        "strut_twist": "Wire Rings: lean the struts sideways, in mm along the ring. Every "
-                       "foot stands this far behind its apex: twisted, helical walls. "
+        "strut_twist": "Twisted / Diamonds: how far each strut leans sideways along the "
+                       "ring, in mm (every foot stands this far behind its apex). "
                        "Negative leans the other way",
-        "twist_alternate": "Lean every second ring height the other way: the struts form "
-                           "diamonds",
         "wire_base": "Wire Rings: solid layers at the bottom (perimeter and lines), so the "
                      "print sticks to the bed and stands on a closed floor. 0 = the first "
                      "ring is the only contact",
@@ -492,10 +511,11 @@ ENUMS = {
                  "SHELL": "Flat layers of walls only, as many as 'Walls' says. The mode for "
                           "textured shells and vases with thicker walls",
                  "SOLID": "A normal slicer print: walls, solid top and bottom, infill inside",
-                 "WIRE_RINGS": "Wireframe: horizontal rings every few mm, joined by zig-zag "
-                               "struts printed into the air",
-                 "WIRE_LATTICE": "Wireframe through the model's points (or a point cloud): "
-                                 "a 3D lattice printed into the air",
+                 "WIRE_RINGS": "Wireframe: horizontal rings every few mm joined by struts "
+                               "(pick a pattern), or the model's own edges, printed into "
+                               "the air",
+                 "WIRE_LATTICE": "A lattice through the model's points (a regular 3D grid "
+                                 "or a point cloud), joined by a motif",
                  "CURVE": "Your curve or edge chain IS the toolpath. Point attributes set "
                           "flow, speed, pauses and travels (Geometry Nodes can make them)"},
         "wall_order": {"INNER_FIRST": "Inner walls first, outer last: the outer wall leans "
@@ -534,10 +554,22 @@ ENUMS = {
                                  "less material, fewer marks, easy to remove"},
         "support_pattern": {"CROSS": "Lines turned 90° on every layer: stiffer columns",
                             "LINES": "Lines in one direction: easiest to remove"},
-        "lattice_source": {"EDGES": "The model's own edges become strands, printed bottom-up "
-                                    "from the bed (any mesh)",
-                           "POINTS": "The model's points, read as a regular 3D grid, joined "
-                                     "by the motif below"},
+        "wire_structure": {"RINGS": "Horizontal rings every few mm, joined by struts in "
+                                    "the pattern you pick",
+                           "EDGES": "The model's own edges become strands, printed bottom-up "
+                                    "from the bed (any mesh)"},
+        "wire_pattern": {"VERTICAL": "Each strut goes straight up, then down at a slant to "
+                                     "the next: N-shaped, the most struts per ring",
+                         "ZIGZAG": "Up and down at the same slant: even V shapes "
+                                   "(half as many struts)",
+                         "TWISTED": "All struts lean the same way along the ring: a "
+                                    "twisted, helical look (Lean)",
+                         "DIAMOND": "The lean changes direction at every height: crossing "
+                                    "struts form diamonds (Lean)"},
+        "adaptive_mode": {"REGION": "Thin part-layers only where the wall leans too far, "
+                                    "full height everywhere else",
+                          "WHOLE": "Each whole layer as thick as its most leaning spot "
+                                   "allows (simplest, slower on mixed shapes)"},
         "wire_mode": {"TRUSS":"Triangles between the bands, like a bridge truss: the most "
                                "reliable to print (recommended)",
                       "ZIGZAG": "Square waves with bridges in the air",

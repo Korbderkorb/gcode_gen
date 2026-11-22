@@ -55,12 +55,43 @@ def _on_depsgraph(scene, depsgraph):
                 live.request("effects")
 
 
+SETTINGS_VERSION = 9      # bumped when saved settings change meaning
+
+
+@persistent
+def _on_save(_dummy):
+    for sc in bpy.data.scenes:
+        g = getattr(sc, "gcg", None)
+        if g is not None:
+            g["gcg_settings"] = SETTINGS_VERSION
+
+
 def _migrate(scene):
     """Settings saved by older versions under another name (0.1: infill as a
     0..1 factor, now a percentage). 0.8: tool_on defaults to off; a file
     that already uses GCODE GEN (a model picked, never switched off) keeps
     it on."""
     g = scene.gcg
+    # 0.9: Mesh Edges moved from Point Lattice into Wireframe; the twist's
+    # Alternate became the Diamonds pattern. Files saved by 0.9+ carry
+    # gcg_settings (stamped at save): only older ones are migrated.
+    if int(g.get("gcg_settings", 0)) < SETTINGS_VERSION:
+        live.SUSPEND += 1
+        try:
+            if g.get("mode") == 4 and int(g.get("lattice_source", 0)) == 0:
+                g.mode = "WIRE_RINGS"           # Point Lattice from mesh edges (old default)
+                g.wire_structure = "EDGES"
+            tw = g.get("strut_twist")
+            if g.get("twist_alternate"):
+                g.wire_pattern = "DIAMOND"
+            elif tw is not None and abs(float(tw)) > 1e-6:
+                g.wire_pattern = "TWISTED"
+            for k in ("lattice_source", "twist_alternate"):
+                if k in g:
+                    del g[k]
+            g["gcg_settings"] = SETTINGS_VERSION
+        finally:
+            live.SUSPEND -= 1
     if g.get("tool_on") is None and (g.source is not None or g.toolpath is not None):
         live.SUSPEND += 1
         try:
@@ -122,7 +153,8 @@ def _on_undo(scene, _dummy=None):
 
 
 HANDLERS = (("depsgraph_update_post", "_on_depsgraph"), ("load_post", "_on_load"),
-            ("undo_post", "_on_undo"), ("redo_post", "_on_undo"))
+            ("undo_post", "_on_undo"), ("redo_post", "_on_undo"),
+            ("save_pre", "_on_save"))
 
 
 def _user_printer_file():
@@ -161,7 +193,8 @@ def unregister():
     for lst, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
                     (bpy.app.handlers.load_post, _on_load),
                     (bpy.app.handlers.undo_post, _on_undo),
-                    (bpy.app.handlers.redo_post, _on_undo)):
+                    (bpy.app.handlers.redo_post, _on_undo),
+                    (bpy.app.handlers.save_pre, _on_save)):
         if fn in lst:
             lst.remove(fn)
     if bpy.app.timers.is_registered(_restore):

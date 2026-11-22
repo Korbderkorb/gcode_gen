@@ -485,7 +485,7 @@ class GCG_PT_settings(Step, bpy.types.Panel):
     def draw(self, context):
         g = context.scene.gcg
         lay = self.layout
-        grid = lay.grid_flow(columns=3, even_columns=True, align=True)
+        grid = lay.grid_flow(row_major=True, columns=3, even_columns=True, align=True)
         grid.prop(g, "mode", expand=True)
         m = g.mode
         dp = diagram_params(g)
@@ -535,24 +535,24 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             col.prop(g, "corner_deg")
             col.prop(g, "close_gaps")
         elif m == "WIRE_RINGS":
-            marked(col, 1, g, "wire_height")
-            marked(col, 2, g, "wire_segments")
-            marked(col, 3, g, "dwell_ms")
-            marked(col, 4, g, "strand_width")
-            col.prop(g, "layer_height")
-            col.prop(g, "seam")
-        elif m == "WIRE_LATTICE":
-            col.prop(g, "lattice_source")
-            if g.lattice_source == "EDGES":
+            col.row(align=True).prop(g, "wire_structure", expand=True)
+            if g.wire_structure == "EDGES":
                 marked(col, 1, g, "wire_height", text="Band Height")
                 marked(col, 3, g, "dwell_ms")
                 marked(col, 4, g, "strand_width")
             else:
-                marked(col, 1, g, "wire_mode")
-                marked(col, 2, g, "neighbors")
-                marked(col, 3, g, "clearance")
-                marked(col, 4, g, "dwell_ms")
-                col.prop(g, "strand_width")
+                marked(col, 1, g, "wire_height")
+                marked(col, 2, g, "wire_segments")
+                marked(col, 3, g, "dwell_ms")
+                marked(col, 4, g, "strand_width")
+                col.prop(g, "layer_height")
+                col.prop(g, "seam")
+        elif m == "WIRE_LATTICE":
+            marked(col, 1, g, "wire_mode")
+            marked(col, 2, g, "neighbors")
+            marked(col, 3, g, "clearance")
+            marked(col, 4, g, "dwell_ms")
+            col.prop(g, "strand_width")
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")
@@ -694,12 +694,23 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         g = context.scene.gcg
         lay = self.layout
         _split(lay)
-        if g.mode == "WIRE_LATTICE" and g.lattice_source == "POINTS":
+        if g.mode == "WIRE_LATTICE":
             col = lay.column(align=True)
             col.prop(g, "triangulate")
             col.prop(g, "tol")
-        rings = g.mode == "WIRE_RINGS"
-        edges = g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES"
+        rings = g.mode == "WIRE_RINGS" and g.wire_structure == "RINGS"
+        edges = g.mode == "WIRE_RINGS" and g.wire_structure == "EDGES"
+        if rings:
+            # the pattern of the struts between two rings
+            lay.prop(g, "wire_pattern")
+            key = f"wire pattern {g.wire_pattern} {g.wire_stagger:.2f}"
+            picture(lay, context, graphs.icon(key, lambda: graphs.wire_pattern(
+                g.wire_pattern, g.wire_stagger)), 0.45)
+            col = lay.column(align=True)
+            if g.wire_pattern in ("TWISTED", "DIAMOND"):
+                col.prop(g, "strut_twist")
+            col.prop(g, "strut_spacing")
+            col.prop(g, "wire_stagger")
         col = lay.column(align=True)
         col.prop(g, "ring_flow")
         col.prop(g, "strut_flow")
@@ -710,11 +721,6 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             col.prop(g, "apex_knot")
         if rings:
             col.prop(g, "apex_sag")
-            col = lay.column(align=True)
-            col.prop(g, "strut_twist")
-            sub = col.row(align=True)
-            sub.enabled = abs(g.strut_twist) > 1e-6
-            sub.prop(g, "twist_alternate")
             lay.prop(g, "wire_base")
         lay.prop(g, "check_collisions")
         lay.prop(g, "nozzle_profile", text="Hot End")
@@ -730,7 +736,7 @@ class GCG_PT_mix(Sub, bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         g = context.scene.gcg
-        return g.mode == "WIRE_RINGS" or (g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES")
+        return g.mode == "WIRE_RINGS"
 
     def draw(self, context):
         g = context.scene.gcg
@@ -793,6 +799,40 @@ class GCG_PT_support(Sub, bpy.types.Panel):
         lay.prop(g, "speed_support")
         info = state.SLICE_INFO.get("support")
         if info:
+            lay.label(text=info, icon='INFO')
+
+
+class GCG_PT_adaptive(Sub, bpy.types.Panel):
+    bl_label = "Adaptive Layers"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    toggle = "adaptive"
+    glyph = "ADAPTIVE"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode in ("SPIRAL", "SHELL", "SOLID")
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.active = g.adaptive
+        if g.mode == "SPIRAL":
+            lay.label(text="Spiral: whole layers (one line)", icon='INFO')
+        else:
+            lay.row().prop(g, "adaptive_mode", expand=True)
+        _split(lay)
+        col = lay.column(align=True)
+        col.prop(g, "layer_height", text="Max Layer Height")
+        col.prop(g, "adaptive_min")
+        col = lay.column(align=True)
+        col.prop(g, "adaptive_step")
+        if g.adaptive_mode == "WHOLE" or g.mode == "SPIRAL":
+            col.prop(g, "adaptive_smooth")
+        else:
+            col.prop(g, "adaptive_blend")
+        info = state.SLICE_INFO.get("adaptive")
+        if info and g.adaptive:
             lay.label(text=info, icon='INFO')
 
 
@@ -1246,7 +1286,7 @@ class GCG_PT_export(Step, bpy.types.Panel):
 
 
 CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
-           GCG_PT_settings, GCG_PT_support, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
+           GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
            GCG_PT_wire, GCG_PT_mix,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 

@@ -415,9 +415,9 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("SPIRAL", "Spiral Vase", "One seamless spiral up the outer wall", "MOD_SCREW", 0),
         ("SHELL", "Shell", "Walls only, planar layers", "MOD_SOLIDIFY", 1),
         ("SOLID", "Solid", "Walls, skins and infill", "MESH_CUBE", 2),
-        ("WIRE_RINGS", "Wire Rings", "Contour rings joined by zig-zag struts (wireframe)", "MOD_WIREFRAME", 3),
+        ("WIRE_RINGS", "Wireframe", "Rings joined by struts, or the mesh's edges, printed into the air", "MOD_WIREFRAME", 3),
         ("WIRE_LATTICE", "Point Lattice", "Wireframe through the mesh's vertices (point cloud)", "OUTLINER_DATA_POINTCLOUD", 4),
-        ("CURVE", "Authored Path", "Use a curve / edge chain as the toolpath itself", "CURVE_DATA", 5),
+        ("CURVE", "Custom", "Use a curve / edge chain as the toolpath itself", "CURVE_DATA", 5),
     ])
     layer_height: FloatProperty(name="Layer Height", default=0.2, min=0.02, max=20.0, soft_max=2.0,
                                 step=1, precision=3, update=SLICE)
@@ -556,8 +556,18 @@ class GCG_Settings(bpy.types.PropertyGroup):
     apex_sag: FloatProperty(name="Sag Compensation", default=0.0, min=0.0, max=10.0,
                             subtype='DISTANCE', update=SLICE)
     apex_knot: FloatProperty(name="Apex Knot", default=0.0, min=0.0, max=5.0, update=SLICE)
-    strut_twist: FloatProperty(name="Strut Twist", default=0.0, min=-30.0, max=30.0, update=SLICE)
-    twist_alternate: BoolProperty(name="Alternate (Diamonds)", default=False, update=SLICE)
+    wire_structure: EnumProperty(name="Structure", update=SLICE, items=[
+        ("RINGS", "Rings", "Contour rings joined by struts", "MESH_CIRCLE", 0),
+        ("EDGES", "Mesh Edges", "The model's own edges as strands", "MOD_WIREFRAME", 1)])
+    wire_pattern: EnumProperty(name="Pattern", update=SLICE, items=[
+        ("VERTICAL", "Verticals", "", 0), ("ZIGZAG", "Zig-Zag", "", 1),
+        ("TWISTED", "Twisted", "", 2), ("DIAMOND", "Diamonds", "", 3)])
+    strut_twist: FloatProperty(name="Lean", default=3.0, min=-30.0, max=30.0, subtype='DISTANCE',
+                               update=SLICE)
+    strut_spacing: FloatProperty(name="Strut Spacing", default=0.0, min=0.0, max=200.0,
+                                 subtype='DISTANCE', update=SLICE)
+    wire_stagger: FloatProperty(name="Stagger", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+                                update=SLICE)
     wire_base: IntProperty(name="Solid Base", default=0, min=0, max=20, update=SLICE)
     reorder: BoolProperty(name="Sort Rings by Angle", default=False, update=SLICE)
     wire_mode: EnumProperty(name="Motif", update=SLICE, items=[
@@ -574,9 +584,19 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                    update=SLICE,
                                    description="Pairs of height above the tip, radius (mm). MEASURE YOURS")
     check_collisions: BoolProperty(name="Collision Check", default=True, update=SLICE)
-    lattice_source: EnumProperty(name="Members", update=SLICE, items=[
-        ("EDGES", "Mesh Edges", "Print the model's own edges as strands"),
-        ("POINTS", "Point Grid", "Join the model's points (a 3D grid) by a motif")])
+    # adaptive layer height (Spiral / Shell / Solid)
+    adaptive: BoolProperty(name="Adaptive Layers", default=False, update=SLICE)
+    adaptive_mode: EnumProperty(name="Adapt", update=SLICE, items=[
+        ("REGION", "Where Needed", "", "MOD_LATTICE", 0),
+        ("WHOLE", "Whole Layers", "", "ALIGN_JUSTIFY", 1)])
+    adaptive_min: FloatProperty(name="Min Layer Height", default=0.08, min=0.01, max=10.0,
+                                step=1, precision=3, update=SLICE)
+    adaptive_step: FloatProperty(name="Max Step", default=40.0, min=5.0, max=150.0,
+                                 subtype='PERCENTAGE', update=SLICE)
+    adaptive_smooth: FloatProperty(name="Smoothness", default=25.0, min=2.0, max=100.0,
+                                   subtype='PERCENTAGE', update=SLICE)
+    adaptive_blend: FloatProperty(name="Blend", default=2.0, min=0.0, max=50.0,
+                                  subtype='DISTANCE', update=SLICE)
     # mixed: wireframe with shell areas
     use_mix: BoolProperty(name="Shell Areas", default=False, update=SLICE)
     mix_group: StringProperty(name="Vertex Group", default="", update=SLICE)

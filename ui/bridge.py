@@ -86,8 +86,14 @@ def settings(scene):
         "dwell_ms": g.dwell_ms, "strand_width": g.strand_width,
         "ring_flow": g.ring_flow, "strut_flow": g.strut_flow, "reorder": g.reorder,
         "speed_down": g.speed_down, "foot_dwell_ms": g.foot_dwell_ms, "apex_sag": g.apex_sag,
-        "apex_knot": g.apex_knot, "strut_twist": g.strut_twist,
-        "twist_alternate": g.twist_alternate, "wire_base": g.wire_base,
+        "apex_knot": g.apex_knot, "strut_twist": g.strut_twist, "wire_base": g.wire_base,
+        "wire_pattern": g.wire_pattern, "wire_stagger": g.wire_stagger,
+        "strut_spacing": g.strut_spacing,
+        # adaptive layer height (Spiral / Shell / Solid; Spiral: whole layers)
+        "adaptive": bool(g.adaptive) and g.mode in ("SPIRAL", "SHELL", "SOLID"),
+        "adaptive_mode": g.adaptive_mode, "adaptive_min": g.adaptive_min,
+        "adaptive_step": g.adaptive_step / 100.0, "adaptive_smooth": g.adaptive_smooth / 100.0,
+        "adaptive_blend": g.adaptive_blend,
         "wire_mode": g.wire_mode, "neighbors": g.neighbors, "triangulate": g.triangulate,
         "tol": g.tol, "clearance": g.clearance, "check": g.check_collisions,
         "nozzle_profile": _floats(g.nozzle_profile),
@@ -427,7 +433,7 @@ class Job:
             if g.mode == "CURVE":
                 self.ready = _curve_toolpath(src, self.s, scene)
                 return
-            use_edges = (g.mode == "WIRE_LATTICE" and g.lattice_source == "EDGES"
+            use_edges = (g.mode == "WIRE_RINGS" and g.wire_structure == "EDGES"
                          and src.edges is not None and len(src.edges))
             if g.mode == "WIRE_LATTICE" and not use_edges:
                 pts = np.unique(np.round(src.verts, 4), axis=0)
@@ -446,7 +452,7 @@ class Job:
                     return                      # a bare edge net: no faces needed
                 raise ValueError("The model has no faces to slice.")
             self.mesh = slicer.TriMesh(src.verts, src.tris)
-            if g.mode in ("WIRE_RINGS", "WIRE_LATTICE") and g.use_mix:
+            if g.mode == "WIRE_RINGS" and g.use_mix:
                 from ..core import mixed
                 name = g.mix_group
                 if not name or name not in obj.vertex_groups:
@@ -517,6 +523,8 @@ def slice_scene(scene, progress=None, job=None):
     k = mm_per_unit(scene)
     base.pos = (base.pos / k).astype(np.float32).astype(np.float64) * k
     base.normal = base.normal.astype(np.float32).astype(np.float64)
+    old = state.BASE
+    was_top = (old is None or not len(old.layer) or g.layer_hi >= int(old.layer.max()))
     state.BASE = base
     state.CHANNELS = {}
     state.SAMPLE = None
@@ -531,7 +539,21 @@ def slice_scene(scene, progress=None, job=None):
         L = base.seg_lengths()
         state.SLICE_INFO["support"] = (f"{L[sup].sum() / 1000:.2f} m of support on "
                                        f"{len(np.unique(base.layer[sup]))} layers")
-    if g.layer_hi >= 100000 or g.layer_hi > int(base.layer.max()):
+    ad = base.meta.get("adaptive")
+    if ad:
+        if ad.get("region"):
+            state.SLICE_INFO["adaptive"] = (
+                f"{ad['thin']} of {ad['uniform']} layers get thin part-layers "
+                f"({ad['parts']} extra, down to {ad['min_h']:.2f} mm)" if ad["thin"] else
+                "No wall leans too far: every layer at full height")
+        else:
+            state.SLICE_INFO["adaptive"] = (
+                f"{ad['layers']} layers instead of {ad['uniform']}, {ad['thin']} thinner, "
+                f"thinnest {ad['min_h']:.2f} mm" if ad["thin"] else
+                "No wall leans too far: every layer at full height")
+    # the layer bar stays at the top when it was there (adaptive layers
+    # change the number of layers a lot)
+    if was_top or g.layer_hi >= 100000 or g.layer_hi > int(base.layer.max()):
         g.layer_hi = int(base.layer.max())
     apply_effects(scene)
     return base

@@ -217,6 +217,10 @@ class Builder:
         width = self.d["width"] if width is None else width
         height = self.d["height"] if height is None else height
         ov_rest = overhang if overhang is None or not np.ndim(overhang) else overhang[1:]
+
+        def rest(v):
+            # per-point arrays (speed / width / height may be one per point)
+            return v[1:] if np.ndim(v) else v
         if connect != "travel" and self.last is not None:
             if np.linalg.norm(pts[0] - self.last) < 1e-6 and len(pts) > 1:
                 # already standing on the first point: no zero-length move
@@ -225,6 +229,7 @@ class Builder:
                 flow = flow if not np.ndim(flow) else flow[1:]
                 pause = pause if pause is None or not np.ndim(pause) else pause[1:]
                 overhang = ov_rest
+                speed, width, height = rest(speed), rest(width), rest(height)
             self._block(pts, False, False, feature, speed, width, height,
                         normals, flow, pause, overhang)
             return
@@ -246,7 +251,7 @@ class Builder:
                 land["pause"][-1] = pause[0]
             if overhang is not None and np.ndim(overhang):
                 land["overhang"][-1] = overhang[0]
-        self._block(pts[1:], False, False, feature, speed, width, height,
+        self._block(pts[1:], False, False, feature, rest(speed), rest(width), rest(height),
                     None if normals is None else normals[1:],
                     flow if not np.ndim(flow) else flow[1:],
                     None if pause is None or not np.ndim(pause) else pause[1:],

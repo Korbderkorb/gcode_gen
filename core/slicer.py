@@ -256,6 +256,22 @@ def layer_heights(zmin, zmax, first, h, start=None):
     return np.asarray(zs)
 
 
+def layer_plan(mesh, s, progress=None, allow_region=False):
+    """Top heights and layer heights. Adaptive layers (s['adaptive']):
+    WHOLE plans every layer's height from the walls' lean (adaptive.plan);
+    REGION keeps the normal heights here (build_layers adds the thin
+    part-layers). Returns (zs, hs, info or None)."""
+    h = float(s["layer_height"])
+    h0 = float(s["first_layer_height"])
+    if s.get("adaptive") and (s.get("adaptive_mode", "WHOLE") == "WHOLE" or not allow_region):
+        from . import adaptive
+        return adaptive.plan(mesh, s, progress)
+    zs = layer_heights(mesh.lo[2], mesh.hi[2], h0, h, s.get("z_start"))
+    hs = np.full(len(zs), h)
+    hs[0] = h0
+    return zs, hs, None
+
+
 def slice_z_for(z_top, h):
     """Slice in the middle of a layer: the section that layer represents."""
     return z_top - h * 0.5
@@ -559,7 +575,7 @@ def build_spiral(mesh, s, progress=None):
     h = s["layer_height"]
     h0 = s["first_layer_height"]
     w = float(s["line_width"])
-    zs = layer_heights(mesh.lo[2], mesh.hi[2], h0, h, s.get("z_start"))
+    zs, hs, ainfo = layer_plan(mesh, s, progress)
     spacing = s["point_spacing"]
     rng = np.random.default_rng(int(s.get("seed", 0)))
     seam_ref = s.get("seam_point")
@@ -571,7 +587,7 @@ def build_spiral(mesh, s, progress=None):
     repaired = 0
     for li, zt in enumerate(zs):
         _progress(progress, 0.75 * li / max(len(zs), 1), f"Slicing layer {li + 1}/{len(zs)}")
-        zc = slice_z_for(zt, h0 if li == 0 else h)
+        zc = slice_z_for(zt, hs[li])
         zc = min(max(zc, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
         ls, info = mesh.slice_closed(zc, close_tol)
         repaired += info["joined"]
@@ -594,10 +610,10 @@ def build_spiral(mesh, s, progress=None):
     # drop empty layers at the ends
     while loops and loops[-1] is None:
         loops.pop()
-        zs = zs[:-1]
+        zs, hs = zs[:-1], hs[:-1]
     while loops and loops[0] is None:
         loops.pop(0)
-        zs = zs[1:]
+        zs, hs = zs[1:], hs[1:]
     if not loops:
         raise ValueError("Nothing to slice: the object has no closed cross-section.")
     # a layer with no section in the middle: carry the one below (no gap)
@@ -621,7 +637,7 @@ def build_spiral(mesh, s, progress=None):
     for li in range(min(n_bottom, len(loops))):
         lp = loops[li]
         b.layer = li
-        hh = h0 if li == 0 else h
+        hh = hs[li]
         b.run(_loop3(lp, zs[li]), F["OUTER"],
               speed=s["speed_first"] if li == 0 else s["speed_outer"],
               height=hh, normals=_normals3(lp), closed=True, overhang=ovs[li])
@@ -639,7 +655,7 @@ def build_spiral(mesh, s, progress=None):
         b.layer = li
         cur = loops[li]
         zt = zs[li]
-        hh = h0 if li == 0 else h
+        hh = hs[li]
         if li == start:
             # first revolution flat at its layer height: a sound base
             b.run(_loop3(cur, zt), F["SPIRAL"], speed=s["speed_first"] if li == 0 else speed,
@@ -663,7 +679,7 @@ def build_spiral(mesh, s, progress=None):
         nrm = np.vstack([nrm[1:], nrm[:1]])
         ov = np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(ovs[li + 1])), ovs[li + 1])
         b.layer = li + 1
-        b.run(pts, F["SPIRAL"], speed=speed, height=h,
+        b.run(pts, F["SPIRAL"], speed=speed, height=hs[li + 1],
               normals=np.column_stack([nrm, np.zeros(n)]), connect="print", overhang=ov)
     # last revolution: hold the top layer flat to finish the rim
     if s.get("flat_top", True) and len(loops) >= 2:
@@ -672,11 +688,12 @@ def build_spiral(mesh, s, progress=None):
         k = len(top)
         pts = _loop3(np.vstack([top[1:], top[:1]]), zs[-1])
         nrm = pg.right_normals(top)
-        b.run(pts, F["SPIRAL"], speed=speed, height=h,
+        b.run(pts, F["SPIRAL"], speed=speed, height=hs[-1],
               normals=np.column_stack([np.vstack([nrm[1:], nrm[:1]]), np.zeros(k)]),
               flow=np.linspace(1.0, 0.0, k) if s.get("taper_end", True) else 1.0,
               connect="print")
-    tp = b.build({"mode": "SPIRAL", "layer_z": zs.tolist(), "warnings": warn})
+    tp = b.build({"mode": "SPIRAL", "layer_z": zs.tolist(), "warnings": warn,
+                  "adaptive": ainfo})
     _progress(progress, 1.0, "Done")
     return tp
 
@@ -712,7 +729,8 @@ def build_layers(mesh, s, progress=None):
     h0 = s["first_layer_height"]
     w = float(s["line_width"])
     walls = max(int(s.get("walls", 1)), 1)
-    zs = layer_heights(mesh.lo[2], mesh.hi[2], h0, h, s.get("z_start"))
+    zs, hs, ainfo = layer_plan(mesh, s, progress, allow_region=True)
+    region_mode = bool(s.get("adaptive")) and s.get("adaptive_mode", "WHOLE") == "REGION"
     spacing = s["point_spacing"]
     rng = np.random.default_rng(int(s.get("seed", 0)))
     seam_mode = s.get("seam", "NEAREST")
@@ -736,13 +754,21 @@ def build_layers(mesh, s, progress=None):
     # reach: the deepest line asked for, and half a line either side of the
     # outline for the next layer's overhang test
     reach = max((walls - 0.5) * w, inner_level, 0.5 * w) + 0.25 * w
+    if region_mode:
+        # the step test reads the field of the layer below up to the
+        # largest step thin layers can still fix (step limit x H / min)
+        from . import adaptive
+        hmin_, H_ = adaptive.h_range(s)
+        reach = max(reach, (walls - 0.5) * w + adaptive.limits(s)[0] * H_ / hmin_ + w)
     cell = _cell(s)
 
-    def section(li):
-        hh = h0 if li == 0 else h
-        zc = min(max(slice_z_for(zs[li], hh), mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
+    def section_at(zt, hh):
+        zc = min(max(slice_z_for(zt, hh), mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
         ls, info = mesh.slice_closed(zc, close_tol)
         return ls, info, pg.Region(ls, reach=reach, cell=cell)
+
+    def section(li):
+        return section_at(zs[li], hs[li])
 
     done = [0]
 
@@ -754,7 +780,10 @@ def build_layers(mesh, s, progress=None):
         res = []
         for li in range(a, bnd):
             ls, info, R = section(li)
-            res.append(_pass1_layer(li, zs[li], h0 if li == 0 else h, ls, info, R, prev, ctx))
+            L = _pass1_layer(li, zs[li], hs[li], ls, info, R, prev, ctx)
+            if region_mode and li > 0 and prev is not None:
+                R = _part_layers(L, li, zs[li - 1], zs[li], hs[li], prev, R, section_at, ctx)
+            res.append(L)
             prev = R
             done[0] += 1
             _progress(progress, 0.72 * done[0] / max(nl, 1), f"Slicing layer {done[0]}/{nl}")
@@ -777,12 +806,91 @@ def build_layers(mesh, s, progress=None):
         repaired += L.pop("joined")
         dropped += L.pop("dropped")
     first_raw = layers[0].pop("raw") if layers else []
+    if region_mode:
+        n_part = sum(len(L.get("parts", ())) for L in layers)
+        hmin_used = min((p["h"] for L in layers for p in L.get("parts", ())), default=h)
+        ainfo = {"layers": len(zs) + n_part, "thin": sum(1 for L in layers if L.get("parts")),
+                 "parts": n_part, "min_h": hmin_used, "uniform": len(zs), "region": True}
+    ctx["adaptive_info"] = ainfo
     if repaired:
         warn.append(f"{repaired} broken section(s) closed (mesh not watertight)")
     if dropped:
         warn.append(f"{dropped} scrap(s) of open sections ignored")
     return _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
                               seam_mode, seam_point)
+
+
+def _part_layers(L, li, z_below, zt, H, prev, R, section_at, ctx):
+    """Adaptive layers, WHERE NEEDED: the walls of layer li that lean too
+    far for one layer of height H get n - 1 thin part-layers below it (only
+    there, as open arcs widened by a few mm so they blend in), and those
+    stretches of the full layer itself print 1/n as high. Stored as
+    L['parts'] = [{'z', 'h', 'arcs': [(pts, ov, k, wd)]}] and per-wall heights.
+    A layer with part-layers is cut again just below its top (its own
+    walls follow the last part-layer, not the middle of a full-height
+    layer). Returns the region to use as 'the layer below' for the next
+    layer (R unchanged when nothing is needed)."""
+    from . import adaptive
+    s, w = ctx["s"], ctx["w"]
+    L_out, L_in = adaptive.limits(s)
+    hmin, _ = adaptive.h_range(s)
+    gap = max(zt - z_below, 1e-6)
+    grow_n = max(int(round(float(s.get("adaptive_blend", 2.0)) / max(ctx["spacing"], 0.05))), 1)
+    worst = math.inf
+    marks = []
+    for isl in L["islands"]:
+        for k, loops in enumerate(isl["walls"]):
+            for m, (lp, ov, wd, _) in enumerate(loops):
+                too, step, lim = adaptive.need(lp, prev.sample(lp), k, w, H / gap, L_out, L_in)
+                if too.any():
+                    a = H * lim[too] / np.maximum(step[too], 1e-9)
+                    worst = min(worst, float(np.percentile(a, 5)))
+                    marks.append((isl, k, m, adaptive.grow(too, grow_n)))
+    if not marks:
+        return R
+    n = int(min(math.ceil(H / max(worst, hmin) - 1e-6), math.floor(H / hmin + 1e-6)))
+    if n < 2:
+        return R
+    hp = H / n
+    sub_ctx = dict(ctx, solid_mode=False, density=0.0, n_bot=0, n_top=0)
+    parts = []
+    prev_sub = prev
+    for j in range(1, n):
+        zj = z_below + j * hp
+        ls, info, Rj = section_at(zj, hp)
+        Lj = _pass1_layer(li, zj, hp, ls, info, Rj, prev_sub, sub_ctx)
+        arcs = []
+        for isl in Lj["islands"]:
+            for k, loops in enumerate(isl["walls"]):
+                for lp, ov, wd, _ in loops:
+                    too, _, _ = adaptive.need(lp, prev.sample(lp), k, w, H / (zj - z_below),
+                                              L_out, L_in)
+                    if not too.any():
+                        continue
+                    mk = adaptive.grow(too, grow_n)
+                    for a, e in adaptive.runs(mk):
+                        if e - a < 2:
+                            continue
+                        pts = adaptive.take(lp, a, e)
+                        o2 = adaptive.take(ov, a, e)
+                        if (a, e) == (0, len(lp)):
+                            pts, o2 = np.vstack([pts, pts[:1]]), np.concatenate([o2, o2[:1]])
+                        arcs.append((pts, o2, k, wd))
+        if arcs:
+            parts.append({"z": zj, "h": hp, "arcs": arcs})
+        prev_sub = Rj
+    L["parts"] = parts
+    # the layer itself, cut at its top part-layer's middle
+    ls, info, Rt = section_at(zt, hp)
+    Lt = _pass1_layer(li, zt, H, ls, info, Rt, prev_sub, ctx)
+    for isl in Lt["islands"]:
+        for k, loops in enumerate(isl["walls"]):
+            for m, (lp, ov, wd, _) in enumerate(loops):
+                too, _, _ = adaptive.need(lp, prev.sample(lp), k, w, H / gap, L_out, L_in)
+                if too.any():
+                    loops[m] = (lp, ov, wd, np.where(adaptive.grow(too, grow_n), hp, H))
+    L["islands"], L["loops"] = Lt["islands"], Lt["loops"]
+    return Rt
 
 
 def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
@@ -811,7 +919,7 @@ def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
                         if len(lp) < 3:
                             continue
                         ov = overhang_of(lp, prev_region, w) if li else np.zeros(len(lp))
-                        islands[j]["walls"][k].append((lp, ov, None))
+                        islands[j]["walls"][k].append((lp, ov, None, None))
             # thin features (narrower than one line): no wall fits at half a
             # line in, so they would simply vanish -- the gaps a slicer must
             # not leave. Print them as one narrow loop at half their depth.
@@ -836,7 +944,7 @@ def _pass1_layer(li, zt, hh, ls, info, R, prev_region, ctx):
                     ov = overhang_of(lp, prev_region, w) if li else np.zeros(len(lp))
                     # the loop's two sides overlap: a line of about the
                     # feature's width, not a full line width each
-                    isl["walls"][0].append((lp, ov, max(2.0 * lvl, 0.2 * w)))
+                    isl["walls"][0].append((lp, ov, max(2.0 * lvl, 0.2 * w), None))
                 if isl["walls"][0]:
                     islands.append(isl)
             for o, hs in R.offset(inner_level):
@@ -906,11 +1014,17 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
     b = Builder(_defaults(s))
     adhesion(b, first_raw, s, zs[0], h0)
     prev_seams = [np.asarray(seam_point, float)[:2]] if seam_point is not None else []
+    printed_z = []          # Z of every printed layer (part-layers count as layers)
     for li, L in enumerate(layers):
         _progress(progress, 0.77 + 0.23 * li / max(nl, 1), f"Path of layer {li + 1}/{nl}")
-        b.layer = li
         zt, hh = L["z"], L["h"]
         first = li == 0
+        for part in L.get("parts", ()):
+            b.layer = len(printed_z)
+            printed_z.append(part["z"])
+            _lay_arcs(b, part, s)
+        b.layer = len(printed_z)
+        printed_z.append(zt)
         if sup_paths is not None:
             lay_support(b, sup_paths[li], zt, hh, s, first)
         sp_outer = s["speed_first"] if first else s["speed_outer"]
@@ -962,7 +1076,7 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
                     t_ref = target if k == 0 else here
                     m = min(todo, key=lambda q: float(((loops[q][0] - t_ref) ** 2).sum(axis=1).min()))
                     todo.remove(m)
-                    lp, ov, wd = loops[m]
+                    lp, ov, wd, hg = loops[m]
                     if k == 0 and m == 0 and isl["seam"] is not None:
                         i0 = pg.nearest_on_loop(lp, isl["seam"])
                     elif k == 0:
@@ -976,8 +1090,16 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
                     if k == 0 and m == 0:
                         seams_now.append(lp[0].copy())
                     feat = F["OUTER"] if k == 0 else F["INNER"]
-                    b.run(_loop3(lp, zt), feat, speed=sp_outer if k == 0 else sp_inner,
-                          width=wd, height=hh, normals=_normals3(lp), closed=True, overhang=ov)
+                    if hg is None:
+                        b.run(_loop3(lp, zt), feat, speed=sp_outer if k == 0 else sp_inner,
+                              width=wd, height=hh, normals=_normals3(lp), closed=True, overhang=ov)
+                    else:
+                        # adaptive, where needed: thin where part-layers lie below
+                        hg = np.roll(hg, -i0)
+                        c = np.vstack([lp, lp[:1]])
+                        b.run(_loop3(c, zt), feat, speed=sp_outer if k == 0 else sp_inner,
+                              width=wd, height=np.concatenate([hg, hg[:1]]),
+                              normals=_normals3(c), overhang=np.concatenate([ov, ov[:1]]))
             # ---- infill of this island ----
             if not isl["inner"]:
                 continue
@@ -1018,17 +1140,38 @@ def _build_layers_rest(mesh, s, progress, zs, layers, first_raw, warn, ctx, rng,
         if seams_now:
             prev_seams = seams_now
         L["islands"] = None
-    tp = b.build({"mode": s.get("mode", "SHELL"), "layer_z": zs.tolist(), "warnings": warn,
-                  "support_z_gap": int(s.get("support_z_gap", 1))})
+    tp = b.build({"mode": s.get("mode", "SHELL"), "layer_z": [float(z) for z in printed_z],
+                  "warnings": warn, "support_z_gap": int(s.get("support_z_gap", 1)),
+                  "adaptive": ctx.get("adaptive_info")})
     if len(tp.pos):
         pr = tp.printing() & (tp.feature != F["SKIRT"]) & (tp.feature != F["BRIM"])
         if pr.any():
             first = int(tp.layer[pr].min())
             if first > 0:
-                warn.append(f"The first printed layer is at Z {zs[first]:.2f} mm: the model touches "
+                warn.append(f"The first printed layer is at Z {printed_z[first]:.2f} mm: the model touches "
                             f"the bed only in a small spot (flatten the base or add a brim)")
     _progress(progress, 1.0, "Done")
     return tp
+
+
+def _lay_arcs(b, part, s):
+    """The thin part-layer pieces of adaptive layers (where needed),
+    nearest first."""
+    arcs = list(part["arcs"])
+    z, hp = part["z"], part["h"]
+    while arcs:
+        cur = b.last[:2] if b.last is not None else arcs[0][0][0]
+
+        def dist(q):
+            return min(float(((arcs[q][0][0] - cur) ** 2).sum()),
+                       float(((arcs[q][0][-1] - cur) ** 2).sum()))
+        i = min(range(len(arcs)), key=dist)
+        pts, ov, k, wd = arcs.pop(i)
+        if float(((pts[-1] - cur) ** 2).sum()) < float(((pts[0] - cur) ** 2).sum()):
+            pts, ov = pts[::-1], ov[::-1]
+        b.run(_loop3(pts, z), F["OUTER"] if k == 0 else F["INNER"],
+              speed=s["speed_outer"] if k == 0 else s["speed_wall"], width=wd, height=hp,
+              normals=_normals3(pts), overhang=ov)
 
 
 def lay_support(b, sp, z, hh, s, first=False):

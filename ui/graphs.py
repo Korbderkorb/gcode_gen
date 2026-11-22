@@ -187,6 +187,7 @@ GLYPH_COLOURS = {
     "WIRE": (0.36, 0.86, 0.52, 1.0),
     "SUPPORT": (0.52, 0.64, 0.92, 1.0),
     "MIX": (0.98, 0.56, 0.26, 1.0),
+    "ADAPTIVE": (0.98, 0.84, 0.30, 1.0),
 }
 
 
@@ -242,12 +243,50 @@ def glyph(kind, colour=None, ink=(0.06, 0.06, 0.07, 1.0)):
         polyline(img, P(32, 10, 32, 26, 18, 44), ink, lw * 0.8)
         polyline(img, P(32, 26, 46, 44), ink, lw * 0.8)
         polyline(img, P(32, 30, 32, 44), ink, lw * 0.8)
+    elif kind == "ADAPTIVE":                     # thick layers, thin where it leans
+        for y in (12, 22, 32):
+            polyline(img, P(10, y, 34, y), ink, lw * 1.25)
+        for y in range(12, 36, 3):
+            polyline(img, P(36, y, 36 + (y - 12) * 0.8, y), ink, lw * 0.45)
+        polyline(img, P(10, 44, 54, 44), ink, lw * 1.25)
+        polyline(img, P(10, 52, 54, 52), ink, lw * 1.25)
     elif kind == "MIX":                          # half solid, half wire
         for y in range(14, 50, 5):
             polyline(img, P(10, y, 30, y), ink, lw * 0.6)
         polyline(img, P(34, 14, 54, 14), ink, lw * 0.8)
         polyline(img, P(34, 48, 54, 48), ink, lw * 0.8)
         polyline(img, P(34, 14, 42, 48, 48, 14, 54, 48), ink, lw * 0.6)
+    return img
+
+
+def wire_pattern(pattern, stagger=0.5):
+    """Three rings seen from the side, struts between them in the pattern."""
+    img = canvas(grid=False)
+    h, wd = img.shape[0], img.shape[1]
+    ink = COLOURS.get("WIRE", (0.36, 0.86, 0.52, 1.0)) if isinstance(COLOURS, dict) else WHITE
+    ring = (0.15, 0.80, 0.80, 1.0)
+    ys = [h * 0.2, h * 0.5, h * 0.8]          # (rows go up)
+    x0, x1 = wd * 0.06, wd * 0.94
+    for y in ys:
+        polyline(img, np.array([[x0, y], [x1, y]]), ring, 3.0)
+    pitch = (x1 - x0) / (6 if pattern == "ZIGZAG" else 8)
+    lean = pitch * 0.6
+    for k in range(2):
+        yb, yt = ys[k], ys[k + 1]
+        off = ((stagger * k) % 1.0) * pitch
+        tw = {"TWISTED": lean, "DIAMOND": lean * (-1 if k % 2 == 0 else 1),
+              "ZIGZAG": pitch / 2}.get(pattern, 0.0)
+        pts = []
+        x = x0 + off + max(tw, 0) + 2
+        while x + pitch <= x1 + 1e-6 or not pts:
+            pts += [[x - tw, yb], [x, yt]]
+            x += pitch
+            if x - tw > x1:
+                break
+        P_ = np.array(pts, float)
+        P_[:, 0] = np.clip(P_[:, 0], x0, x1)
+        polyline(img, P_, (0.30, 0.85, 0.55, 1.0), 2.2)
+        dots(img, P_[1::2], (0.95, 0.85, 0.30, 1.0), 2.6)
     return img
 
 
