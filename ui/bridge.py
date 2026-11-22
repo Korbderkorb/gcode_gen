@@ -90,6 +90,8 @@ def settings(scene):
         "wire_pattern": g.wire_pattern, "ring_every": g.ring_every,
         "wire_rings": g.wire_rings, "foot_knot": g.foot_knot, "knot_sync": g.knot_sync,
         "strut_spacing": g.strut_spacing, "wire_dense_height": g.wire_dense_height,
+        "wire_density_mode": g.wire_density_mode, "wire_density_steps": g.wire_density_steps,
+        "wire_density_close": g.wire_density_close,
         # adaptive layer height (Spiral / Shell / Solid; Spiral: whole layers)
         "adaptive": bool(g.adaptive) and g.mode in ("SPIRAL", "SHELL", "SOLID"),
         "adaptive_mode": g.adaptive_mode, "adaptive_min": g.adaptive_min,

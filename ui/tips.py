@@ -203,6 +203,12 @@ TIPS = {
                              "to this (0 = the Layer Height). Rings closer than about a strand "
                              "width lie on each other as layer lines and the surface "
                              "closes: at 0 the densest parts print like a shell",
+        "wire_density_mode": "How the wireframe gets denser where painted",
+        "wire_density_steps": "How many times the cells halve from the base (weight 0) to the "
+                              "densest (weight 1). Neighbouring cells differ by one step at "
+                              "most, so transitions pass through every step",
+        "wire_density_close": "At full weight (and right next to shell areas) the cells are "
+                              "filled with layer lines: a closed surface",
         "mix_blend": "Rings: how far from the shell areas the wireframe starts getting denser "
                      "(mm), down to the Densest Ring Height at the shell: a gradient from wire "
                      "to solid. 0 = no gradient",
@@ -578,6 +584,12 @@ ENUMS = {
                                     "the pattern you pick",
                            "EDGES": "The model's own edges become strands, printed bottom-up "
                                     "from the bed (any mesh)"},
+        "wire_density_mode": {"BOTH": "Every step halves the strut spacing AND the ring "
+                                      "height: the struts keep their angle, every step is "
+                                      "as printable as the base pattern",
+                              "SPACING": "Every step halves only the strut spacing, the ring "
+                                         "height stays: struts get steeper (steps the hot end "
+                                         "cannot print are left out; raise Strut Spacing)"},
         "wire_pattern": {"VERTICAL": "Each strut goes straight up, then down at a slant to "
                                      "the next: N-shaped, columns of struts",
                          "ZIGZAG": "Up and down at the same slant: every peak carries the "

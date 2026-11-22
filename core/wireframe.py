@@ -804,6 +804,17 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None, den
     overhang past an apex; no tail ends in the air.
     """
     from . import slicer  # noqa: F401  (mesh is a slicer.TriMesh)
+    if density is not None:
+        if (s.get("wire_pattern") or "VERTICAL") in ("VERTICAL", "ZIGZAG"):
+            # density on a grid of halving cells (core/wiregrid.py)
+            from . import wiregrid
+            return wiregrid.grid_path(mesh, s, density, progress, blocked=blocked, cut=cut,
+                                      solid=solid, resting=resting)
+        density = None
+        density_note = ("Wire Density works with Verticals and Zig-Zag: ignored for "
+                        "this pattern")
+    else:
+        density_note = None
     H = max(float(s.get("wire_height", 5.0)), 0.3)
     profile, _ = parse_profile(s.get("nozzle_profile") or [])
     slope = down_slope(profile)
@@ -1383,7 +1394,8 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None, den
         if len(b.blocks) > n_blocks:
             layer_z.append(z1)
             L += 1
-    tp = b.build({"mode": "WIRE_RINGS", "warnings": [], "layer_z": layer_z})
+    tp = b.build({"mode": "WIRE_RINGS", "warnings": [density_note] if density_note else [],
+                  "layer_z": layer_z})
     if count["skipped"]:
         tp.meta["warnings"].append(f"{count['skipped']} ring(s) have nothing below them to stand "
                                    f"on (an island starting in mid-air): left out")

@@ -572,6 +572,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
     wire_rings: BoolProperty(name="Rings", default=True, update=SLICE)
     foot_knot: FloatProperty(name="Foot Knot", default=0.0, min=0.0, max=5.0, update=SLICE)
     knot_sync: BoolProperty(name="Sync Knots", default=False, update=SLICE)
+    wire_density_mode: EnumProperty(name="Density", update=SLICE, items=[
+        ("BOTH", "Spacing & Height", "", "MOD_LATTICE", 0),
+        ("SPACING", "Spacing Only", "", "ARROW_LEFTRIGHT", 1)])
+    wire_density_steps: IntProperty(name="Steps", default=2, min=1, max=3, update=SLICE)
+    wire_density_close: BoolProperty(name="Closed at Full Weight", default=True, update=SLICE)
     wire_dense_height: FloatProperty(name="Densest Ring Height", default=0.0, min=0.0, max=50.0,
                                      subtype='DISTANCE', update=SLICE)
     wire_base: IntProperty(name="Solid Base", default=0, min=0, max=20, update=SLICE)

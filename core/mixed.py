@@ -166,7 +166,8 @@ def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None,
 
     # the densest ring height (as rings_path works it out) and, per
     # halving, how close to the shell a strut of that height may stand
-    steps, _ = wireframe.wire_classes(s)
+    from . import wiregrid
+    steps = wiregrid.density_levels(s)
     M = len(steps) - 1
     fits = [wireframe.cone_radius(profile, st) + keep_d for st in steps]
 

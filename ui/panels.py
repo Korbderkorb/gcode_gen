@@ -765,7 +765,9 @@ class GCG_PT_mix(Sub, bpy.types.Panel):
             col.prop(g, "mix_blend")
             sub = col.column(align=True)
             sub.active = g.mix_blend > 0
-            sub.prop(g, "wire_dense_height")
+            sub.prop(g, "wire_density_mode", text="")
+            sub.prop(g, "wire_density_steps")
+            sub.prop(g, "wire_density_close")
         col = lay.column(align=True)
         col.label(text="Painted faces print as solid walls,", icon='INFO')
         col.label(text="the rest as wireframe, getting denser", icon='BLANK1')
@@ -794,11 +796,17 @@ class GCG_PT_wire_density(Sub, bpy.types.Panel):
             lay.prop_search(g, "wire_density_group", src, "vertex_groups")
         else:
             lay.prop(g, "wire_density_group")
-        lay.prop(g, "wire_dense_height")
+        lay.prop(g, "wire_density_mode", expand=True)
         col = lay.column(align=True)
-        col.label(text="Weight 0: the Ring Height, weight 1:", icon='INFO')
-        col.label(text="the densest; rings halve in between,", icon='BLANK1')
-        col.label(text="struts get shorter and closer.", icon='BLANK1')
+        col.prop(g, "wire_density_steps")
+        col.prop(g, "wire_density_close")
+        col = lay.column(align=True)
+        if g.wire_pattern not in ("VERTICAL", "ZIGZAG"):
+            col.label(text="Works with Verticals and Zig-Zag", icon='ERROR')
+        col.label(text="Every step halves the cells" + (" (spacing" if g.wire_density_mode ==
+                  "SPACING" else ","), icon='INFO')
+        col.label(text=("and height): weight 0 = base, 1 = densest" if g.wire_density_mode ==
+                        "BOTH" else "only): weight 0 = base, 1 = densest"), icon='BLANK1')
 
 
 class GCG_PT_support(Sub, bpy.types.Panel):
