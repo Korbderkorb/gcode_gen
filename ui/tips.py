@@ -186,6 +186,13 @@ TIPS = {
         "ring_every": "The struts form a net: every strut stands on an apex of the height "
                       "below. A ring through the apexes holds them together: 1 = at every "
                       "height, 2 = every second, 0 = only the bottom and the top ring",
+        "wire_rings": "Print the rings through the apexes. Off: only the strut net (each "
+                      "peak carries the low point above it); dense parts of a Wire Density "
+                      "or Shell Areas blend still get their rings",
+        "foot_knot": "A short line along the ring where a strut starts (mm): the strand "
+                     "grips the apex below over a longer stretch",
+        "knot_sync": "The foot knot lies exactly on the apex knot below it (same length, "
+                     "same place): the two heights touch along the whole knot",
         "use_wire_density": "Make the wireframe denser where a vertex group is painted: "
                             "shorter struts closer together and partial rings in between",
         "wire_density_group": "The vertex group painted where the wireframe should be denser "
@@ -193,7 +200,9 @@ TIPS = {
                               "in between: a gradient)",
         "wire_dense_height": "The ring height at the densest (weight 1, or right next to a "
                              "shell area), in mm. The ring height halves from Ring Height down "
-                             "to this",
+                             "to this (0 = the Layer Height). Rings closer than about a strand "
+                             "width lie on each other as layer lines and the surface "
+                             "closes: at 0 the densest parts print like a shell",
         "mix_blend": "Rings: how far from the shell areas the wireframe starts getting denser "
                      "(mm), down to the Densest Ring Height at the shell: a gradient from wire "
                      "to solid. 0 = no gradient",

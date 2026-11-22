@@ -703,22 +703,33 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         if rings:
             # the pattern of the struts between two rings
             lay.prop(g, "wire_pattern")
-            key = f"wire pattern {g.wire_pattern} {g.ring_every == 1}"
+            rings_mid = g.wire_rings and g.ring_every == 1
+            key = f"wire pattern {g.wire_pattern} {rings_mid} {g.wire_rings}"
             picture(lay, context, graphs.icon(key, lambda: graphs.wire_pattern(
-                g.wire_pattern, g.ring_every == 1)), 0.45)
+                g.wire_pattern, rings_mid, g.wire_rings)), 0.45)
             col = lay.column(align=True)
             if g.wire_pattern in ("TWISTED", "DIAMOND"):
                 col.prop(g, "strut_twist")
             col.prop(g, "strut_spacing")
-            col.prop(g, "ring_every")
+            col = lay.column(heading="Rings", align=True)
+            col.prop(g, "wire_rings", text="Print Rings")
+            sub = col.column(align=True)
+            sub.active = g.wire_rings
+            sub.prop(g, "ring_every")
         col = lay.column(align=True)
         col.prop(g, "ring_flow")
         col.prop(g, "strut_flow")
         if rings or edges:
             col = lay.column(heading="Struts", align=True)
             col.prop(g, "speed_down")
+            col.prop(g, "dwell_ms")
             col.prop(g, "foot_dwell_ms")
             col.prop(g, "apex_knot")
+            if rings:
+                sub = col.column(align=True)
+                sub.active = not g.knot_sync
+                sub.prop(g, "foot_knot")
+                col.prop(g, "knot_sync")
         if rings:
             col.prop(g, "apex_sag")
             lay.prop(g, "wire_base")

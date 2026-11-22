@@ -166,9 +166,9 @@ def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None,
 
     # the densest ring height (as rings_path works it out) and, per
     # halving, how close to the shell a strut of that height may stand
-    M = int(min(max(np.floor(np.log2(H / max(float(s.get("wire_dense_height", 1.25)), 0.2))
-                             + 1e-9), 0), 5))
-    fits = [wireframe.cone_radius(profile, H / 2 ** m) + keep_d for m in range(M + 1)]
+    steps, _ = wireframe.wire_classes(s)
+    M = len(steps) - 1
+    fits = [wireframe.cone_radius(profile, st) + keep_d for st in steps]
 
     def dens(xy, z):
         d = density.at(xy, z) if density is not None else np.zeros(len(xy))
@@ -204,6 +204,7 @@ def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None,
         ring_cut = max(keep_d - w, 0.5 * w)
         wire = wireframe.rings_path(mesh, s, blocked=blocked, resting=resting,
                                     cut=lambda xy, z: zone.near(xy, z, ring_cut),
+                                    solid=lambda xy, z: zone.near(xy, z, keep_d + w),
                                     density=dens if (density is not None or blend > 0) else None)
         pass_top = list(wire.meta.get("layer_z", []))
 

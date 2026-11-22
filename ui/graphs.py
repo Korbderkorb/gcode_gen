@@ -267,17 +267,17 @@ def glyph(kind, colour=None, ink=(0.06, 0.06, 0.07, 1.0)):
     return img
 
 
-def wire_pattern(pattern, rings=True):
+def wire_pattern(pattern, rings=True, ends=True):
     """Three ring heights seen from the side, the strut net between them:
     every strut stands on an apex of the height below. rings: the middle
-    ring is printed (else only the bottom and the top one)."""
+    ring is printed; ends: the bottom and top ones (no rings at all: off)."""
     img = canvas(grid=False)
     h, wd = img.shape[0], img.shape[1]
     ring = (0.15, 0.80, 0.80, 1.0)
     ys = [h * 0.2, h * 0.5, h * 0.8]          # (rows go up)
     x0, x1 = wd * 0.06, wd * 0.94
     for i, y in enumerate(ys):
-        if i != 1 or rings:
+        if (rings if i == 1 else ends):
             polyline(img, np.array([[x0, y], [x1, y]]), ring, 3.0)
     n = 5 if pattern == "ZIGZAG" else 6
     pitch = (x1 - x0) / n
