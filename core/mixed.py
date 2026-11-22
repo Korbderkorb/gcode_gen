@@ -63,11 +63,13 @@ class Zone:
 
 def _runs(tp, a, b):
     """The printed runs of points a..b-1: (landing index, end index excl.).
-    Hop points (feature TRAVEL) are dropped: the new Builder makes its own."""
+    Hop points are dropped: the new Builder makes its own. The landing is
+    the last travel point before printed ones (a strut chain lands on its
+    first foot with a TRAVEL point: that foot must stay)."""
     out = []
     i = a
     while i < b:
-        if tp.feature[i] == F["TRAVEL"] and tp.travel[i]:
+        if tp.travel[i] and (i + 1 >= b or tp.travel[i + 1]):
             i += 1
             continue
         j = i + 1
@@ -116,17 +118,25 @@ def _append(bld, tp, i, j, state):
     state["zmax"] = max(zmax, float(tp.pos[i:j, 2].max()))
 
 
-def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None):
+def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None,
+          density=None):
     """A mixed print. mesh: the whole model (TriMesh); zone: Zone of the
     shell areas; edges: (verts, edges) for a mesh-edge lattice, else Wire
     Rings. skip_edge: edges inside the shell areas (left out); stands:
-    nodes on the shell areas (edges may start there)."""
+    nodes on the shell areas (edges may start there). density: a
+    wireframe.DensityField (painted wire density) or None.
+
+    Rings: the wire gets denser towards the shell areas over mix_blend mm
+    (shorter struts, partial rings in between: a gradient into the solid),
+    and every ring runs a line width into the shell's walls, so wire and
+    shell are one part."""
     w = float(s["line_width"])
     walls = max(int(s.get("mix_walls", 2)), 1)
     keep_d = walls * w + 0.5 * w
     profile, _ = wireframe.parse_profile(s.get("nozzle_profile") or [])
     H = max(float(s.get("wire_height", 5.0)), 0.3)
     clear = wireframe.cone_radius(profile, H) + keep_d
+    blend = max(float(s.get("mix_blend", 0.0)), 0.0)
 
     # ---- the shell areas: Shell mode walls, kept near the patch
     shell_s = dict(s, mode="SHELL", walls=walls, bottom_layers=0, adhesion="NONE",
@@ -148,8 +158,31 @@ def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None)
         cut.travel = cut.travel | gap
 
     # ---- the wire, clear of the shell areas
-    def blocked(xy, z):
-        return zone.near(xy, z, clear)
+    def blocked(xy, z, dz=None):
+        """No strut within the hot end's reach of the shell that already
+        stands to z (a strut dz tall)."""
+        r = (wireframe.cone_radius(profile, dz) + keep_d) if dz is not None else clear
+        return zone.near(xy, z, r)
+
+    # the densest ring height (as rings_path works it out) and, per
+    # halving, how close to the shell a strut of that height may stand
+    M = int(min(max(np.floor(np.log2(H / max(float(s.get("wire_dense_height", 1.25)), 0.2))
+                             + 1e-9), 0), 5))
+    fits = [wireframe.cone_radius(profile, H / 2 ** m) + keep_d for m in range(M + 1)]
+
+    def dens(xy, z):
+        d = density.at(xy, z) if density is not None else np.zeros(len(xy))
+        if blend > 0 and M > 0:
+            P = zone.section(z)
+            if len(P):
+                _, dist = pg.nearest_by_key(P, np.zeros(len(P), np.int64), xy,
+                                            np.zeros(len(xy), np.int64),
+                                            radius=max(blend + keep_d, fits[0]))
+                d = np.maximum(d, np.clip(1.0 - (dist - keep_d) / blend, 0.0, 1.0))
+                # near the shell: at least dense enough for a strut to fit
+                for m in range(M, 0, -1):
+                    d = np.where(dist < fits[m - 1], np.maximum(d, m / M), d)
+        return d
 
     lh = float(s["layer_height"])
 
@@ -167,8 +200,11 @@ def build(mesh, s, zone, edges=None, skip_edge=None, stands=None, progress=None)
         zmin = float(np.asarray(V)[:, 2].min())
         pass_top = [zmin + (k + 1) * H for k in range(int(wire.layer.max()) + 1 if len(wire.pos) else 0)]
     else:
+        # rings stop a line width INSIDE the shell's walls: they join
+        ring_cut = max(keep_d - w, 0.5 * w)
         wire = wireframe.rings_path(mesh, s, blocked=blocked, resting=resting,
-                                    cut=lambda xy, z: zone.near(xy, z, keep_d))
+                                    cut=lambda xy, z: zone.near(xy, z, ring_cut),
+                                    density=dens if (density is not None or blend > 0) else None)
         pass_top = list(wire.meta.get("layer_z", []))
 
     # ---- one path, in height order

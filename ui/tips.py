@@ -183,9 +183,20 @@ TIPS = {
         "wire_pattern": "How the struts between two rings run (see the picture)",
         "strut_spacing": "The least distance between two struts along a ring, in mm "
                          "(sparser, more open pattern). 0 = as close as the hot end allows",
-        "wire_stagger": "How far the struts move along the ring from one height to the "
-                        "next, as a share of their spacing. 0 = straight columns, 0.5 = "
-                        "each strut between two below (brick-like)",
+        "ring_every": "The struts form a net: every strut stands on an apex of the height "
+                      "below. A ring through the apexes holds them together: 1 = at every "
+                      "height, 2 = every second, 0 = only the bottom and the top ring",
+        "use_wire_density": "Make the wireframe denser where a vertex group is painted: "
+                            "shorter struts closer together and partial rings in between",
+        "wire_density_group": "The vertex group painted where the wireframe should be denser "
+                              "(weight 0 = the normal Ring Height, 1 = the densest; "
+                              "in between: a gradient)",
+        "wire_dense_height": "The ring height at the densest (weight 1, or right next to a "
+                             "shell area), in mm. The ring height halves from Ring Height down "
+                             "to this",
+        "mix_blend": "Rings: how far from the shell areas the wireframe starts getting denser "
+                     "(mm), down to the Densest Ring Height at the shell: a gradient from wire "
+                     "to solid. 0 = no gradient",
         "adaptive": "Thinner layers where the wall leans so far that a normal layer would "
                     "leave openings (a sphere's top and bottom), full height elsewhere",
         "adaptive_mode": "Where Needed: only the leaning parts of a layer get thin "
@@ -201,7 +212,7 @@ TIPS = {
         "adaptive_blend": "Where Needed: how far the thin part-layers reach past the area "
                           "that needs them along the wall, in mm (a smooth transition)",
         "use_mix": "Mix two modes: faces in a vertex group print as solid shell walls, the "
-                   "rest as wireframe",
+                   "rest as wireframe. The rings run into the shell's walls: one part",
         "mix_group": "The vertex group painted on the faces that should print as solid shell "
                      "(weight 0.5 or more counts)",
         "mix_walls": "How many walls the shell areas get",
@@ -559,9 +570,10 @@ ENUMS = {
                            "EDGES": "The model's own edges become strands, printed bottom-up "
                                     "from the bed (any mesh)"},
         "wire_pattern": {"VERTICAL": "Each strut goes straight up, then down at a slant to "
-                                     "the next: N-shaped, the most struts per ring",
-                         "ZIGZAG": "Up and down at the same slant: even V shapes "
-                                   "(half as many struts)",
+                                     "the next: N-shaped, columns of struts",
+                         "ZIGZAG": "Up and down at the same slant: every peak carries the "
+                                   "low point of the next height, a diamond net that holds "
+                                   "without rings",
                          "TWISTED": "All struts lean the same way along the ring: a "
                                     "twisted, helical look (Lean)",
                          "DIAMOND": "The lean changes direction at every height: crossing "

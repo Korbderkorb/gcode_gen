@@ -188,6 +188,7 @@ GLYPH_COLOURS = {
     "SUPPORT": (0.52, 0.64, 0.92, 1.0),
     "MIX": (0.98, 0.56, 0.26, 1.0),
     "ADAPTIVE": (0.98, 0.84, 0.30, 1.0),
+    "DENSITY": (0.55, 0.80, 0.98, 1.0),
 }
 
 
@@ -250,6 +251,13 @@ def glyph(kind, colour=None, ink=(0.06, 0.06, 0.07, 1.0)):
             polyline(img, P(36, y, 36 + (y - 12) * 0.8, y), ink, lw * 0.45)
         polyline(img, P(10, 44, 54, 44), ink, lw * 1.25)
         polyline(img, P(10, 52, 54, 52), ink, lw * 1.25)
+    elif kind == "DENSITY":                      # a net, denser to the right
+        polyline(img, P(10, 12, 54, 12), ink, lw * 0.7)
+        polyline(img, P(10, 52, 54, 52), ink, lw * 0.7)
+        polyline(img, P(10, 12, 18, 52, 26, 12), ink, lw * 0.6)
+        polyline(img, P(34, 32, 54, 32), ink, lw * 0.6)
+        polyline(img, P(26, 12, 30, 32, 34, 12, 38, 32, 42, 12, 46, 32, 50, 12), ink, lw * 0.5)
+        polyline(img, P(30, 32, 34, 52, 38, 32, 42, 52, 46, 32, 50, 52, 54, 32), ink, lw * 0.5)
     elif kind == "MIX":                          # half solid, half wire
         for y in range(14, 50, 5):
             polyline(img, P(10, y, 30, y), ink, lw * 0.6)
@@ -259,34 +267,41 @@ def glyph(kind, colour=None, ink=(0.06, 0.06, 0.07, 1.0)):
     return img
 
 
-def wire_pattern(pattern, stagger=0.5):
-    """Three rings seen from the side, struts between them in the pattern."""
+def wire_pattern(pattern, rings=True):
+    """Three ring heights seen from the side, the strut net between them:
+    every strut stands on an apex of the height below. rings: the middle
+    ring is printed (else only the bottom and the top one)."""
     img = canvas(grid=False)
     h, wd = img.shape[0], img.shape[1]
-    ink = COLOURS.get("WIRE", (0.36, 0.86, 0.52, 1.0)) if isinstance(COLOURS, dict) else WHITE
     ring = (0.15, 0.80, 0.80, 1.0)
     ys = [h * 0.2, h * 0.5, h * 0.8]          # (rows go up)
     x0, x1 = wd * 0.06, wd * 0.94
-    for y in ys:
-        polyline(img, np.array([[x0, y], [x1, y]]), ring, 3.0)
-    pitch = (x1 - x0) / (6 if pattern == "ZIGZAG" else 8)
-    lean = pitch * 0.6
+    for i, y in enumerate(ys):
+        if i != 1 or rings:
+            polyline(img, np.array([[x0, y], [x1, y]]), ring, 3.0)
+    n = 5 if pattern == "ZIGZAG" else 6
+    pitch = (x1 - x0) / n
+    lean = pitch * 0.35
+    feet = x0 + pitch * (np.arange(n + 2) - 0.5)
     for k in range(2):
         yb, yt = ys[k], ys[k + 1]
-        off = ((stagger * k) % 1.0) * pitch
-        tw = {"TWISTED": lean, "DIAMOND": lean * (-1 if k % 2 == 0 else 1),
+        sh = {"TWISTED": lean, "DIAMOND": lean * (-1 if k % 2 == 0 else 1),
               "ZIGZAG": pitch / 2}.get(pattern, 0.0)
+        ap = feet + sh
         pts = []
-        x = x0 + off + max(tw, 0) + 2
-        while x + pitch <= x1 + 1e-6 or not pts:
-            pts += [[x - tw, yb], [x, yt]]
-            x += pitch
-            if x - tw > x1:
-                break
+        for f, a in zip(feet, ap):
+            pts += [[f, yb], [a, yt]]
         P_ = np.array(pts, float)
-        P_[:, 0] = np.clip(P_[:, 0], x0, x1)
-        polyline(img, P_, (0.30, 0.85, 0.55, 1.0), 2.2)
-        dots(img, P_[1::2], (0.95, 0.85, 0.30, 1.0), 2.6)
+        inside = (P_[:, 0] >= x0 - 1) & (P_[:, 0] <= x1 + 1)
+        # whole strands only: cut at the picture's sides
+        first = int(np.argmax(inside))
+        last = len(inside) - int(np.argmax(inside[::-1]))
+        P_ = P_[first:last]
+        if len(P_) >= 2:
+            polyline(img, P_, (0.30, 0.85, 0.55, 1.0), 2.2)
+            up = P_[:, 1] > (yb + yt) / 2
+            dots(img, P_[up], (0.95, 0.85, 0.30, 1.0), 2.6)
+        feet = ap
     return img
 
 

@@ -566,8 +566,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                update=SLICE)
     strut_spacing: FloatProperty(name="Strut Spacing", default=0.0, min=0.0, max=200.0,
                                  subtype='DISTANCE', update=SLICE)
-    wire_stagger: FloatProperty(name="Stagger", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
-                                update=SLICE)
+    ring_every: IntProperty(name="Rings Every", default=1, min=0, max=50, update=SLICE)
+    use_wire_density: BoolProperty(name="Wire Density", default=False, update=SLICE)
+    wire_density_group: StringProperty(name="Vertex Group", default="", update=SLICE)
+    wire_dense_height: FloatProperty(name="Densest Ring Height", default=1.25, min=0.2, max=50.0,
+                                     subtype='DISTANCE', update=SLICE)
     wire_base: IntProperty(name="Solid Base", default=0, min=0, max=20, update=SLICE)
     reorder: BoolProperty(name="Sort Rings by Angle", default=False, update=SLICE)
     wire_mode: EnumProperty(name="Motif", update=SLICE, items=[
@@ -601,6 +604,8 @@ class GCG_Settings(bpy.types.PropertyGroup):
     use_mix: BoolProperty(name="Shell Areas", default=False, update=SLICE)
     mix_group: StringProperty(name="Vertex Group", default="", update=SLICE)
     mix_walls: IntProperty(name="Shell Walls", default=2, min=1, max=10, update=SLICE)
+    mix_blend: FloatProperty(name="Blend", default=10.0, min=0.0, max=200.0, subtype='DISTANCE',
+                             update=SLICE)
     # support (Shell / Solid)
     support: BoolProperty(name="Support", default=False, update=SLICE)
     support_type: EnumProperty(name="Type", update=SLICE, items=[

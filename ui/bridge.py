@@ -87,8 +87,8 @@ def settings(scene):
         "ring_flow": g.ring_flow, "strut_flow": g.strut_flow, "reorder": g.reorder,
         "speed_down": g.speed_down, "foot_dwell_ms": g.foot_dwell_ms, "apex_sag": g.apex_sag,
         "apex_knot": g.apex_knot, "strut_twist": g.strut_twist, "wire_base": g.wire_base,
-        "wire_pattern": g.wire_pattern, "wire_stagger": g.wire_stagger,
-        "strut_spacing": g.strut_spacing,
+        "wire_pattern": g.wire_pattern, "ring_every": g.ring_every,
+        "strut_spacing": g.strut_spacing, "wire_dense_height": g.wire_dense_height,
         # adaptive layer height (Spiral / Shell / Solid; Spiral: whole layers)
         "adaptive": bool(g.adaptive) and g.mode in ("SPIRAL", "SHELL", "SOLID"),
         "adaptive_mode": g.adaptive_mode, "adaptive_min": g.adaptive_min,
@@ -125,6 +125,7 @@ def settings(scene):
         "tree_max": g.tree_max, "tree_spacing": g.tree_spacing,
         # mixed wireframe + shell areas
         "mix_walls": g.mix_walls,
+        "mix_blend": g.mix_blend if g.wire_structure == "RINGS" else 0.0,
     }
     if g.use_z_start:
         s["z_start"] = g.z_start
@@ -414,6 +415,7 @@ class Job:
         self.mesh = None
         self.edges = None       # (verts, edges) for a mesh-edge lattice
         self.zone = None        # shell areas of a mixed print (core.mixed.Zone)
+        self.density = None     # painted wire density (core.wireframe.DensityField)
         self.skip_edge = None
         self.stands = None
         dg = depsgraph()
@@ -452,6 +454,13 @@ class Job:
                     return                      # a bare edge net: no faces needed
                 raise ValueError("The model has no faces to slice.")
             self.mesh = slicer.TriMesh(src.verts, src.tris)
+            if g.mode == "WIRE_RINGS" and g.wire_structure == "RINGS" and g.use_wire_density:
+                name = g.wire_density_group
+                if not name or name not in obj.vertex_groups:
+                    raise ValueError("Wire Density: pick the vertex group painted where the "
+                                     "wireframe should be denser.")
+                dw = src.weights([name])[name]
+                self.density = wireframe.DensityField(src.verts, src.tris, dw)
             if g.mode == "WIRE_RINGS" and g.use_mix:
                 from ..core import mixed
                 name = g.mix_group
@@ -480,7 +489,7 @@ class Job:
             from ..core import mixed
             self.result = mixed.build(self.mesh, self.s, self.zone, edges=self.edges,
                                       skip_edge=self.skip_edge, stands=self.stands,
-                                      progress=progress)
+                                      progress=progress, density=self.density)
         elif self.edges is not None:
             self.result = wireframe.edges_path(self.edges[0], self.edges[1], self.s, progress)
         elif self.mesh is None:
@@ -488,7 +497,9 @@ class Job:
         elif self.mode == "SPIRAL":
             self.result = slicer.build_spiral(self.mesh, self.s, progress)
         elif self.mode == "WIRE_RINGS":
-            self.result = wireframe.rings_path(self.mesh, self.s, progress)
+            self.result = wireframe.rings_path(
+                self.mesh, self.s, progress,
+                density=self.density.at if self.density is not None else None)
         else:
             self.result = slicer.build_layers(self.mesh, self.s, progress)
         return self.result

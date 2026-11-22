@@ -181,30 +181,39 @@ def tube_shader():
 def tube_arrays(P, W, H, idx, col):
     """Vertices, normals, colours and triangle indices of a diamond-section
     bead for each printed segment idx (from P[idx-1] to P[idx]). P is the
-    point position (the TOP of the line, where the nozzle is); W/H are the
-    line width and height per segment, in the same units as P."""
+    point position (the TOP of a layer line, where the nozzle is; the
+    middle of a free-standing strand); W/H are the line width and height
+    per segment, in the same units as P. The section is square to the
+    segment, so a steep strut is as thick as a ring of the same width."""
     m = len(idx)
     a = P[idx - 1]
     b = P[idx]
     d = b - a
-    s = np.column_stack([-d[:, 1], d[:, 0], np.zeros(m)])
-    ln = np.linalg.norm(s, axis=1, keepdims=True)
-    s = np.where(ln > 1e-12, s / np.maximum(ln, 1e-12), np.array([1.0, 0.0, 0.0]))
+    dl = np.linalg.norm(d, axis=1, keepdims=True)
+    dn = np.where(dl > 1e-12, d / np.maximum(dl, 1e-12), np.array([1.0, 0.0, 0.0]))
     up = np.array([0.0, 0.0, 1.0])
+    s = np.cross(dn, up)
+    ln = np.linalg.norm(s, axis=1, keepdims=True)
+    s = np.where(ln > 1e-6, s / np.maximum(ln, 1e-12), np.array([1.0, 0.0, 0.0]))
+    n2 = np.cross(s, dn)
+    n2 /= np.maximum(np.linalg.norm(n2, axis=1, keepdims=True), 1e-12)
+    n2 = np.where((n2[:, 2] < 0)[:, None], -n2, n2)
     hw = (W * 0.5)[:, None]
     hh = (H * 0.5)[:, None]
+    # a flat line hangs below the nozzle; a vertical strand is centred on it
+    drop = hh * n2[:, 2:3]
     verts = np.empty((m, 8, 3), np.float32)
     nrms = np.empty((m, 8, 3), np.float32)
     for e, base in ((0, a), (1, b)):
-        c = base - up * hh
+        c = base - n2 * drop
         o = e * 4
-        verts[:, o + 0] = c + up * hh          # top
+        verts[:, o + 0] = c + n2 * hh          # top
         verts[:, o + 1] = c + s * hw           # side
-        verts[:, o + 2] = c - up * hh          # bottom
+        verts[:, o + 2] = c - n2 * hh          # bottom
         verts[:, o + 3] = c - s * hw           # other side
-        nrms[:, o + 0] = up
+        nrms[:, o + 0] = n2
         nrms[:, o + 1] = s
-        nrms[:, o + 2] = -up
+        nrms[:, o + 2] = -n2
         nrms[:, o + 3] = -s
     cols = np.repeat(col[:, None, :3], 8, axis=1).astype(np.float32)
     # 4 quads around: (k, k+1) at the start ring, same at the end ring

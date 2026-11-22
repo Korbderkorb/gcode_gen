@@ -132,8 +132,11 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
     Returns (points, worst_penetration, first_index, hit_count).
 
     A segment is checked against everything printed before it EXCEPT the
-    segment just before it: that strand is still attached to the nozzle tip
-    (at the shared point the tip's own radius always 'overlaps' it).
+    two printed segments just before it: that strand is still attached to
+    the nozzle tip (at the shared point the tip's own radius always
+    'overlaps' it), and the one before meets it at the apex the nozzle has
+    just come down from (its low end is at the tip's height, below the
+    tolerance).
     tol: material up to this far above the tip is not a collision (the
     nozzle presses onto it: a ring on sag-compensated apexes)."""
     profile = profile or DEFAULT_PROFILE
@@ -142,7 +145,7 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
     worst = None
     n_hits = 0
     P = [tuple(map(float, p)) for p in pos]
-    pending = None
+    pending = []
     for i in range(1, len(P)):
         a, b = P[i - 1], P[i]
         for (pt, pen) in hmap.hits(a, b, tol):
@@ -151,11 +154,17 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
                 pts.append(pt)
             if worst is None or pen > worst[0]:
                 worst = (pen, i)
-        if pending is not None:
-            hmap.add(*pending)
-            pending = None
-        if not seg_travel[i]:
-            pending = (a, b)
+        if seg_travel[i]:
+            # a travel: the strands are left behind
+            for seg in pending:
+                hmap.add(*seg)
+            pending = []
+        else:
+            pending.append((a, b))
+            if len(pending) > 2:
+                hmap.add(*pending.pop(0))
+    for seg in pending:
+        hmap.add(*seg)
     return pts, (worst[0] if worst else 0.0), (worst[1] if worst else -1), n_hits
 
 
@@ -631,31 +640,148 @@ def ring_heights(mesh, s):
     return zs
 
 
-def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
-    """Contour rings every wire_height mm, joined by zig-zag struts.
+class DensityField:
+    """Weights painted on the model (a vertex group, 0..1), read at points
+    of a section: the section of every triangle at that height carries the
+    weights of its corners (interpolated along the edges), the nearest
+    section point gives the weight. Smooth across faces, works on low-poly
+    meshes (a cylinder with vertices only at top and bottom)."""
 
-    Every island and every hole of a section is a ring. Between two ring
-    heights each upper ring gets apexes along it; each apex stands on the
-    nearest point of a ring below (its foot). The zig-zag climbs from a
-    foot to its apex (dwell while the strand freezes) and comes down to the
-    next foot: apexes are spaced so that this downward strand is no steeper
-    than the hot end's flank (down_slope), else the nozzle would hit the
-    strand it just printed. The zig-zag ends going UP, at its last apex, and
-    the upper ring is printed from there, lying on the apexes. A ring with
-    nothing below to stand on is left out (it would hang in the air).
+    def __init__(self, verts, tris, weights):
+        self.v = np.asarray(verts, float)
+        self.t = np.asarray(tris, np.int64).reshape(-1, 3)
+        self.w = np.clip(np.asarray(weights, float), 0.0, 1.0)
+        self._cache = {}
 
-    blocked(xy (n,2), z) -> bool (n,): where the wire must not go (shell
-    areas of a mixed print); rings are cut there, no apex stands there.
-    resting(xy, z) -> bool (n,): where a ring lies on something else (the
-    top of a shell area): such a ring needs no struts.
-    cut(xy, z) -> bool (n,): where a RING must not go (the shell area
-    itself; a ring may touch it, a strut keeps the clearance). Default:
-    blocked.
+    def section(self, z):
+        key = round(float(z), 3)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        V, T, W = self.v, self.t, self.w
+        P = np.zeros((0, 2))
+        Q = np.zeros(0)
+        if len(T):
+            vz = V[:, 2]
+            tz = vz[T]
+            T = T[(tz.min(axis=1) <= z) & (tz.max(axis=1) > z)]
+        if len(T):
+            ends = []
+            for i, k in ((0, 1), (1, 2), (2, 0)):
+                a, c = T[:, i], T[:, k]
+                za, zc = V[a, 2], V[c, 2]
+                hit_e = (np.minimum(za, zc) <= z) & (np.maximum(za, zc) > z)
+                u = np.where(hit_e, (z - za) / np.where(np.abs(zc - za) > 1e-12, zc - za, 1.0), 0.0)
+                p = V[a, :2] + (V[c, :2] - V[a, :2]) * u[:, None]
+                q = W[a] + (W[c] - W[a]) * u
+                ends.append((hit_e, p, q))
+            # the two crossing edges of each triangle: a segment, densified
+            hits = np.column_stack([e[0] for e in ends])
+            two = hits.sum(axis=1) >= 2
+            first = np.argmax(hits, axis=1)
+            last = 2 - np.argmax(hits[:, ::-1], axis=1)
+            Ps = np.stack([e[1] for e in ends], axis=1)
+            Qs = np.column_stack([e[2] for e in ends])
+            r = np.arange(len(T))
+            A, B = Ps[r, first][two], Ps[r, last][two]
+            qa, qb = Qs[r, first][two], Qs[r, last][two]
+            L = np.linalg.norm(B - A, axis=1)
+            n = np.maximum(np.ceil(L / 0.5).astype(np.int64), 1) + 1
+            seg = np.repeat(np.arange(len(A)), n)
+            tt = (np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(n - 1, n)
+            P = A[seg] + (B[seg] - A[seg]) * tt[:, None]
+            Q = qa[seg] + (qb[seg] - qa[seg]) * tt
+        if len(self._cache) > 2000:
+            self._cache.clear()
+        self._cache[key] = (P, Q)
+        return P, Q
+
+    def at(self, xy, z):
+        xy = np.asarray(xy, float).reshape(-1, 2)
+        P, Q = self.section(z)
+        out = np.zeros(len(xy))
+        if len(P) == 0 or len(xy) == 0:
+            return out
+        j, _ = pg.nearest_by_key(P, np.zeros(len(P), np.int64), xy,
+                                 np.zeros(len(xy), np.int64), radius=2.0)
+        miss = j < 0
+        if miss.any():
+            j2, _ = pg.nearest_by_key(P, np.zeros(len(P), np.int64), xy[miss],
+                                      np.zeros(int(miss.sum()), np.int64), radius=25.0)
+            j[miss] = j2
+        ok = j >= 0
+        out[ok] = Q[j[ok]]
+        return out
+
+
+def _project(loop, cum, q):
+    """Arc length t (from the loop's first point) and distance of every
+    point q (m,2) on the closed loop."""
+    q = np.asarray(q, float).reshape(-1, 2)
+    A = loop
+    D = np.roll(loop, -1, axis=0) - A
+    L2 = np.maximum((D ** 2).sum(axis=1), 1e-18)
+    t = np.zeros(len(q))
+    dist = np.full(len(q), np.inf)
+    step = max(1, int(2e6 // max(len(A), 1)))
+    for c0 in range(0, len(q), step):
+        rel = q[c0:c0 + step, None, :] - A[None]
+        u = np.clip((rel * D[None]).sum(axis=2) / L2[None], 0.0, 1.0)
+        d = np.linalg.norm(rel - u[..., None] * D[None], axis=2)
+        i = np.argmin(d, axis=1)
+        r = np.arange(len(i))
+        dist[c0:c0 + step] = d[r, i]
+        t[c0:c0 + step] = cum[i] + u[r, i] * np.sqrt(L2[i])
+    return t, dist
+
+
+def _key_runs(key):
+    """Runs of equal non-zero key along a closed loop: [(indices, closed)]."""
+    n = len(key)
+    if n == 0 or not (key != 0).any():
+        return []
+    if (key == key[0]).all():
+        return [(np.arange(n), True)]
+    change = np.nonzero(key != np.roll(key, 1))[0]
+    i0 = int(change[0])
+    idx = np.roll(np.arange(n), -i0)
+    k = key[idx]
+    out = []
+    a = 0
+    for e in range(1, n + 1):
+        if e == n or k[e] != k[a]:
+            if k[a] != 0:
+                out.append((idx[a:e], False))
+            a = e
+    return out
+
+
+def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None, density=None):
+    """Contour rings every wire_height mm, joined by struts in a pattern.
+
+    Every island and every hole of a section is a ring. The struts are a
+    NET: every strut stands on an apex of the height below (its foot is
+    that apex), so each peak carries the low point of the next height; a
+    ring is printed through the apexes at every 'ring_every' height (0:
+    only the bottom and the top one) and holds them together. Where the
+    ring grows, extra feet are put on the ring below (if there is one),
+    where it shrinks, feet are merged; apexes are spaced so the downward
+    strand is no steeper than the hot end's flank (down_slope).
+
+    density(xy (n,2), z) -> 0..1 (optional): denser where higher. The
+    ring height halves down to wire_dense_height (partial rings between
+    the heights, shorter struts, closer apexes); 1 = the densest.
+
+    blocked(xy, z, dz) -> bool (n,): where no apex/foot may stand (shell
+    areas of a mixed print, clearance for a strut dz tall). resting(xy, z):
+    where a ring lies on something else (needs no struts). cut(xy, z): where
+    a RING must not go (default: blocked).
     """
     from . import slicer  # noqa: F401  (mesh is a slicer.TriMesh)
     H = max(float(s.get("wire_height", 5.0)), 0.3)
     profile, _ = parse_profile(s.get("nozzle_profile") or [])
     slope = down_slope(profile)
+    r_tip = float(profile[0][1])
     cap = int(max(s.get("wire_segments", 48), 3))
     w = float(s.get("strand_width", s["line_width"]))
     dwell = float(s.get("dwell_ms", 600.0))
@@ -664,71 +790,82 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
     knot = max(float(s.get("apex_knot", 0.0)), 0.0)
     twist = float(s.get("strut_twist", 0.0))
     twist_alt = bool(s.get("twist_alternate", False))
-    # the pattern (older settings: a twist, alternating or not)
     pattern = s.get("wire_pattern") or ("DIAMOND" if (twist and twist_alt) else
                                         "TWISTED" if twist else "VERTICAL")
-    stagger = s.get("wire_stagger")         # None: apexes start next to the nozzle
     min_sp = max(float(s.get("strut_spacing", 0.0)), 0.0)
-    reach = max(H * 2.5, 3.0) + abs(twist)   # the furthest a strut may lean
-    zs = ring_heights(mesh, s)
+    every = max(int(s.get("ring_every", 1)), 0)
+    close_gaps = float(s.get("close_gaps", 2.0))
+    M = 0
+    if density is not None:
+        hd = max(float(s.get("wire_dense_height", 1.25)), 0.2)
+        M = int(min(max(np.floor(np.log2(H / hd) + 1e-9), 0), 5))
+    S = 2 ** M
+    hf = H / S
     base_zs = base_heights(mesh, s)
-    levels = []
-    for k, z in enumerate(zs):
-        if progress:
-            progress(0.5 * k / max(len(zs), 1), "Rings")
+    z0 = base_zs[-1] if base_zs else mesh.lo[2] + s["first_layer_height"]
+    n_co = int(np.floor((mesh.hi[2] - z0) / H + 1e-6))
+    J = n_co * S
+    spacing = max(min(0.6, hf / 3), 0.25)
+
+    def rings_at(z):
         zc = min(max(z - 0.05, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
-        loops, _ = mesh.slice_closed(zc, float(s.get("close_gaps", 2.0)))
-        rings = []
+        loops, _ = mesh.slice_closed(zc, close_gaps)
+        out = []
         for o, hs in pg.nest(loops):
             for lp in [o] + list(hs):
-                if abs(pg.signed_area(lp)) < (2 * w) ** 2:
-                    continue
-                rings.append(pg.resample(lp, max(min(1.0, H / 4), 0.3), corner_deg=30.0))
-        levels.append((z, rings))
-    if sum(1 for _, r in levels if r) < 2:
+                if abs(pg.signed_area(lp)) >= (2 * w) ** 2:
+                    out.append(pg.resample(lp, spacing, corner_deg=30.0))
+        return out
+
+    rings0 = rings_at(z0)
+    if n_co < 1 or not rings0:
         raise ValueError("Wire Rings needs at least two ring heights: lower the ring height.")
     b = Builder({"width": w, "height": w, "speed": s["speed_ring"],
                  "travel_speed": s["travel_speed"], "zhop": max(s.get("zhop", 0.0), 0.4),
                  "hop_min": s.get("hop_min", 2.0)})
-    printed = []            # per level: list of ring point arrays actually printed
-    skipped = 0
-    gaps = 0
+    stop = cut if cut is not None else (
+        (lambda xy, z: blocked(xy, z, None)) if blocked is not None else None)
+    count = {"skipped": 0, "gaps": 0, "rings": 0, "arcs": 0}
     top_z = [mesh.lo[2]]
 
-    def print_ring(ring, z, k, start_xy=None):
-        """A ring at z (cut where blocked), starting nearest start_xy."""
+    def print_ring(ring, z, first, start_xy=None, mask=None):
+        """The ring at z where mask (and not cut), starting nearest start_xy.
+        Returns the points printed."""
         r = ring
+        m = np.ones(len(r), bool) if mask is None else np.asarray(mask, bool).copy()
         if start_xy is not None:
-            r = pg.roll_to(r, pg.nearest_on_loop(r, start_xy))
-        stop = cut if cut is not None else blocked
-        keep = np.ones(len(r), bool) if stop is None else ~stop(r, z)
-        if not keep.any():
-            return None
-        first = k == 0
+            i = pg.nearest_on_loop(r, start_xy)
+            r = pg.roll_to(r, i)
+            m = np.roll(m, -i)
+        if stop is not None:
+            m &= ~stop(r, z)
+        if not m.any():
+            return np.zeros((0, 2))
         sp = s["speed_first"] if first else s["speed_ring"]
         width = s["line_width"] if first else w
         hh = s["first_layer_height"] if first else w
         nrm = np.column_stack([pg.right_normals(r), np.zeros(len(r))])
-        if keep.all():
+        if m.all():
             near = (start_xy is not None and b.last is not None
                     and abs(b.last[2] - z) < 1e-6 and np.hypot(*(b.last[:2] - r[0])) < 2.0)
             b.run(np.column_stack([r, np.full(len(r), z)]), F["RING"], speed=sp, width=width,
                   height=hh, normals=nrm, closed=True, flow=s.get("ring_flow", 1.0),
                   connect="print" if near else "travel")
+            count["rings"] += 1
         else:
-            # open arcs between the blocked parts (rolled so an arc does not wrap)
-            i0 = int(np.argmin(keep))
-            r2, k2, n2 = np.roll(r, -i0, axis=0), np.roll(keep, -i0), np.roll(nrm, -i0, axis=0)
+            i0 = int(np.argmin(m))
+            r2, k2, n2 = np.roll(r, -i0, axis=0), np.roll(m, -i0), np.roll(nrm, -i0, axis=0)
             d = np.diff(np.concatenate([[0], k2.astype(np.int8), [0]]))
             for a, e in zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]):
                 if e - a >= 2:
                     b.run(np.column_stack([r2[a:e], np.full(e - a, z)]), F["RING"], speed=sp,
                           width=width, height=hh, normals=n2[a:e], flow=s.get("ring_flow", 1.0))
+                    count["arcs"] += 1
         top_z[0] = max(top_z[0], z)
-        return r[keep]
+        return r[m]
 
-    # the solid base: perimeter + lines on every base layer (the last base
-    # layer's perimeter is ring level 0)
+    # ---- the solid base: perimeter + lines on every base layer (the last
+    # base layer's perimeter is ring level 0)
     off = max(len(base_zs) - 1, 0)
     for bi, zb in enumerate(base_zs):
         b.layer = bi
@@ -736,7 +873,7 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
         hh = s["first_layer_height"] if first else float(s.get("layer_height", 0.2))
         lw = float(s["line_width"])
         zc = min(max(zb - 0.05, mesh.lo[2] + 1e-4), mesh.hi[2] - 1e-4)
-        loops, _ = mesh.slice_closed(zc, float(s.get("close_gaps", 2.0)))
+        loops, _ = mesh.slice_closed(zc, close_gaps)
         loops = [lp for lp in loops if abs(pg.signed_area(lp)) >= (2 * lw) ** 2]
         if bi < len(base_zs) - 1:
             for lp in loops:
@@ -755,111 +892,323 @@ def rings_path(mesh, s, progress=None, blocked=None, resting=None, cut=None):
                   speed=s["speed_first"] if first else s["speed_ring"], width=lw, height=hh)
         top_z[0] = max(top_z[0], zb)
 
-    # level 0 sits on the bed (or tops the base)
-    z0, rings0 = levels[0]
+    # ---- level 0 sits on the bed (or tops the base)
     b.layer = off
-    done0 = []
+    got0 = []
     for ring in rings0:
-        got = print_ring(ring, z0, 0 if len(base_zs) <= 1 else 1,
-                         b.last[:2] if b.last is not None else None)
-        if got is not None:
-            done0.append(got)
-    printed.append(done0)
-    for k in range(1, len(levels)):
-        if progress:
-            progress(0.5 + 0.5 * k / len(levels), "Struts")
-        z1, rings = levels[k]
-        z = levels[k - 1][0]
-        below = printed[-1]
-        b.layer = off + k
-        tw = {"TWISTED": twist, "DIAMOND": abs(twist) * (-1.0 if k % 2 == 0 else 1.0)}.get(pattern, 0.0)
-        done = []
-        B = np.vstack(below) if below else np.zeros((0, 2))
-        for ring in _nearest_first(rings, b.last):
-            if resting is not None:
-                rest = resting(ring, z1)
-                if rest.mean() > 0.5:
-                    # it lies on a shell area's top: no struts needed
-                    got = print_ring(ring, z1, k, b.last[:2] if b.last is not None else None)
-                    if got is not None:
-                        done.append(got)
-                    continue
-            if len(B) == 0:
-                skipped += 1
-                continue
-            # apexes along the ring, spaced for a printable downward strand
-            per = pg.perimeter(ring)
-            # (a lean back and a knot both shorten the downward strand;
-            # a symmetric zig-zag leans each strand by half a pitch)
-            down = slope * (z1 - z + sag) * 1.05
-            need = {"ZIGZAG": 2.0 * (down + knot), "DIAMOND": down + abs(twist) + knot,
-                    "TWISTED": down + max(twist, 0.0) + knot}.get(pattern, down + knot)
-            pitch = max(need, per / cap, 2.0 * w, min_sp)
-            n_ap = max(int(per // pitch), 3)
-            if stagger is None:
-                ap = pg.resample_count(ring, n_ap)
+        p = print_ring(ring, z0, len(base_zs) <= 1, b.last[:2] if b.last is not None else None)
+        if len(p):
+            got0.append(p)
+    nodes = {0: np.zeros((0, 2))}
+    mat = {0: np.vstack(got0) if got0 else np.zeros((0, 2))}
+    layer_z = list(base_zs[:-1]) + [z0]
+    L = off + 1
+
+    def strut_chain(chain, zb, z1):
+        """foot -> apex (-> knot) -> foot -> ... as one extruded run."""
+        pts, pauses = [], []
+        for i, (foot, ap, kp, last_down) in enumerate(chain):
+            if i == 0:
+                b.travel_to(np.array([foot[0], foot[1], zb]),
+                            hop=max(b.d["zhop"], top_z[0] + b.d["zhop"] - zb))
             else:
-                # fixed places: from the ring's +X end, shifted by 'stagger'
-                # of a pitch at every height (0 = columns, 0.5 = brick-like)
-                r0 = pg.roll_to(ring, int(np.argmax(ring[:, 0])))
-                off = (float(stagger) * k) % 1.0
-                ap = _at_arclength(r0, (off + np.arange(n_ap)) * per / n_ap)
-            if pattern == "ZIGZAG":
-                tw = 0.5 * per / n_ap
-            if b.last is not None:
-                ap = pg.roll_to(ap, pg.nearest_on_loop(ap, b.last[:2]))
-            tan = np.roll(ap, -1, axis=0) - np.roll(ap, 1, axis=0)
-            tan /= np.maximum(np.linalg.norm(tan, axis=1), 1e-9)[:, None]
-            ok = np.ones(n_ap, bool) if blocked is None else ~blocked(ap, z1)
-            j, dist = pg.nearest_by_key(B, np.zeros(len(B), np.int64), ap - tan * tw,
-                                        np.zeros(n_ap, np.int64), radius=reach)
-            ok &= j >= 0
-            if blocked is not None and ok.any():
-                ok[ok] &= ~blocked(B[j[ok]], z)
-            if ok.sum() < 3:
-                skipped += 1
-                continue
-            feet = B[np.maximum(j, 0)]
-            # the zig-zag: foot -> apex (dwell) -> next foot -> ... ending UP
-            idx = np.nonzero(ok)[0]
-            pts, pauses = [], []
-            last_i = None
-            for i in idx:
-                if last_i is not None and i != last_i + 1:
-                    gaps += 1
-                    _emit_struts(b, pts, pauses, s, w)
-                    pts, pauses = [], []
-                if not pts:
-                    b.travel_to(np.array([feet[i, 0], feet[i, 1], z]),
-                                hop=max(b.d["zhop"], top_z[0] + b.d["zhop"] - z))
+                pts.append([foot[0], foot[1], zb])
+                pauses.append(foot_dwell)
+            pts.append([ap[0], ap[1], z1 + sag])
+            pauses.append(dwell)
+            if kp is not None:
+                pts.append([kp[0], kp[1], z1 + sag])
+                pauses.append(0.0)
+            if last_down is not None:
+                pts.append([last_down[0], last_down[1], zb])
+                pauses.append(foot_dwell)
+        _emit_struts(b, pts, pauses, s, w)
+        top_z[0] = max(top_z[0], z1 + sag)
+
+    for j in range(1, J + 1):
+        if progress:
+            progress(j / max(J, 1), "Rings and struts")
+        z1 = z0 + j * hf
+        rings = rings_at(z1)
+        todo = []
+        for ring in rings:
+            if M:
+                d = density(ring, z1)
+                st = 2 ** (M - np.clip(np.round(d * M), 0, M).astype(np.int64))
+            else:
+                st = np.ones(len(ring), np.int64)
+            pres = j % st == 0
+            # each point stands on the nearest height below that has
+            # something printed near it (up to a full ring height down)
+            key = np.zeros(len(ring), np.int64)
+            cand = pres.copy()
+            for jb in range(j - 1, max(j - S, 0) - 1, -1):
+                if not cand.any():
+                    break
+                P = np.vstack([nodes.get(jb, np.zeros((0, 2))), mat.get(jb, np.zeros((0, 2)))])
+                if len(P) == 0:
+                    continue
+                dz = (j - jb) * hf
+                rad = max(dz * 2.5, 3.0) + abs(twist) + 2.2 * slope * dz
+                ci = np.nonzero(cand)[0]
+                jj, _ = pg.nearest_by_key(P, np.zeros(len(P), np.int64), ring[ci],
+                                          np.zeros(len(ci), np.int64), radius=rad)
+                hit = ci[jj >= 0]
+                key[hit] = j - jb
+                cand[hit] = False
+            sup = key.copy()
+            if blocked is not None:
+                # no strut where the hot end would hit a shell area: the
+                # runs end there (each side gets its own struts)
+                for kv in np.unique(key[key > 0]):
+                    m_ = key == kv
+                    key[np.nonzero(m_)[0][blocked(ring[m_], z1, kv * hf)]] = 0
+            if pres.any():
+                todo.append((ring, key, pres, sup))
+        if not todo:
+            continue
+        b.layer = L
+        n_blocks = len(b.blocks)
+        ring_level = j == J or (every > 0 and (j // S) % every == 0 and j % S == 0)
+        new_nodes, new_mat = [], []
+        proj = {}
+        loops = [t_[0] for t_ in todo]
+        cums = [np.concatenate([[0.0], np.cumsum(np.linalg.norm(
+            np.diff(np.vstack([r, r[:1]]), axis=0), axis=1))]) for r in loops]
+
+        def claimed(jb, ri):
+            """Apexes of level jb under ring ri (each to its nearest ring)."""
+            if jb not in proj:
+                Nb = nodes.get(jb, np.zeros((0, 2)))
+                tt, dd = [], []
+                for r, c in zip(loops, cums):
+                    t_, d_ = _project(r, c, Nb)
+                    tt.append(t_)
+                    dd.append(d_)
+                if len(Nb):
+                    T_, D_ = np.array(tt), np.array(dd)
+                    own = np.argmin(D_, axis=0)
                 else:
-                    pts.append([feet[i, 0], feet[i, 1], z])
-                    pauses.append(foot_dwell)
-                pts.append([ap[i, 0], ap[i, 1], z1 + sag])
-                pauses.append(dwell)
-                if knot > 0:
-                    # a short flick along the ring: the strand hooks onto it
-                    kp = ap[i] + tan[i] * knot
-                    pts.append([kp[0], kp[1], z1 + sag])
-                    pauses.append(0.0)
-                last_i = i
-            _emit_struts(b, pts, pauses, s, w)
-            top_z[0] = max(top_z[0], z1 + sag)
-            got = print_ring(ring, z1, k, b.last[:2])
-            if got is not None:
-                done.append(got)
-        printed.append(done)
-    tp = b.build({"mode": "WIRE_RINGS", "warnings": [],
-                  "layer_z": list(base_zs[:-1]) + [z for z, _ in levels]})
-    if skipped:
-        tp.meta["warnings"].append(f"{skipped} ring(s) have nothing below them to stand on "
-                                   f"(an island starting in mid-air): left out")
-    if gaps:
-        tp.meta["warnings"].append(f"{gaps} gap(s) in a zig-zag where no ring below was near "
-                                   f"enough: the ring above bridges them")
-    n_r = sum(len(p) for p in printed)
-    _wire_status(tp, s, f"{n_r} rings on {len(levels)} heights, struts {H:.1f} mm tall, "
-                        f"apexes at least {slope * H * 1.05:.1f} mm apart", tol=0.2 + sag)
+                    T_ = D_ = np.zeros((len(loops), 0))
+                    own = np.zeros(0, np.int64)
+                proj[jb] = (Nb, T_, D_, own)
+            Nb, T_, D_, own = proj[jb]
+            m = own == ri
+            return Nb[m], T_[ri][m], D_[ri][m]
+
+        order = list(range(len(todo)))
+        if b.last is not None:
+            cur = b.last[:2]
+            rest = list(order)
+            order = []
+            while rest:
+                i = min(rest, key=lambda q: float(((loops[q] - cur) ** 2).sum(axis=1).min()))
+                rest.remove(i)
+                order.append(i)
+                cur = loops[i][0]
+        for ri in order:
+            ring, key, pres_d, sup = todo[ri]
+            cum = cums[ri]
+            per = cum[-1]
+            pres = key != 0
+            if resting is not None and resting(ring, z1).mean() > 0.5:
+                got = print_ring(ring, z1, False, b.last[:2] if b.last is not None else None, pres_d)
+                if len(got):
+                    new_mat.append(got)
+                continue
+            n_struts = 0
+            # the ring runs on past the struts (into a shell area's walls)
+            want = (sup != 0) & ((sup < S) | ring_level)
+            for idx, closed in _key_runs(key):
+                s_ = int(key[idx[0]])
+                dz = s_ * hf
+                jb = j - s_
+                zb = z0 + jb * hf
+                scale = dz / H
+                # (the tip's own radius too: the closing strand lands next
+                # to the first strut of the height)
+                down = slope * (dz + sag) * 1.05 + r_tip
+                need = {"ZIGZAG": 2.0 * (down + knot), "DIAMOND": down + abs(twist) + knot,
+                        "TWISTED": down + max(twist, 0.0) + knot}.get(pattern, down + knot)
+                pitch = max(need, 2.0 * w, min_sp * scale, per / cap * scale)
+                reach = max(dz * 2.5, 3.0) + abs(twist)
+                if closed:
+                    t0 = cum[int(np.argmax(ring[:, 0]))]
+                    span = per
+                else:
+                    t0 = cum[idx[0]]
+                    span = (cum[idx[-1]] - t0) % per
+                # feet: the apexes of the height below, then fill and thin
+                Nb, tn, dn = claimed(jb, ri)
+                u = (tn - t0) % per
+                keep = (dn <= reach) & (u <= span + 1e-9)
+                if blocked is not None and keep.any():
+                    keep[keep] &= ~blocked(Nb[keep], zb, dz)
+                fu, fx = u[keep], Nb[keep]
+                o = np.argsort(fu)
+                fu, fx = list(fu[o]), list(fx[o])
+                tu, tx = [], []
+                for a, p in zip(fu, fx):          # merge feet too close together
+                    if not tu or a - tu[-1] >= need - 1e-9:
+                        tu.append(a)
+                        tx.append(p)
+                if closed and len(tu) > 1 and tu[0] + per - tu[-1] < need - 1e-9:
+                    tu.pop()
+                    tx.pop()
+                Mb = mat.get(jb, np.zeros((0, 2)))
+
+                def fill(ua, ub, ends):
+                    """New feet between ua and ub on the ring material below."""
+                    G = ub - ua
+                    if ends == "both":
+                        k = int(G // pitch) - 1
+                        us = ua + G * (np.arange(k) + 1) / (k + 1) if k > 0 else np.zeros(0)
+                    elif ends == "none":
+                        k = int(G // pitch) + 1
+                        us = ua + (np.linspace(0, G, k) if k > 1 else np.array([0.5 * G]))
+                    elif ends == "low":          # a foot at ub, open towards ua
+                        k = int(G // pitch)
+                        us = ub - pitch * (np.arange(k) + 1)[::-1]
+                    else:                        # a foot at ua
+                        k = int(G // pitch)
+                        us = ua + pitch * (np.arange(k) + 1)
+                    if len(us) == 0 or len(Mb) == 0:
+                        return []
+                    q = _at_arclength(ring, (t0 + us) % per)
+                    jj, _ = pg.nearest_by_key(Mb, np.zeros(len(Mb), np.int64), q,
+                                              np.zeros(len(q), np.int64), radius=reach)
+                    ok = jj >= 0
+                    if blocked is not None and ok.any():
+                        ok[ok] &= ~blocked(Mb[jj[ok]], zb, dz)
+                    return [(us[i], Mb[jj[i]]) for i in np.nonzero(ok)[0]]
+
+                add = []
+                if not tu:
+                    if closed:
+                        n0 = max(int(per // pitch), 3)
+                        us = per * np.arange(n0) / n0
+                        if len(Mb):
+                            q = _at_arclength(ring, (t0 + us) % per)
+                            jj, _ = pg.nearest_by_key(Mb, np.zeros(len(Mb), np.int64), q,
+                                                      np.zeros(len(q), np.int64), radius=reach)
+                            ok = jj >= 0
+                            if blocked is not None and ok.any():
+                                ok[ok] &= ~blocked(Mb[jj[ok]], zb, dz)
+                            add = [(us[i], Mb[jj[i]]) for i in np.nonzero(ok)[0]]
+                    else:
+                        add = fill(0.0, span, "none")
+                else:
+                    for a, c in zip(tu[:-1], tu[1:]):
+                        add += fill(a, c, "both")
+                    if closed:
+                        add += fill(tu[-1], tu[0] + per, "both")
+                    else:
+                        add += fill(0.0, tu[0], "low")
+                        add += fill(tu[-1], span, "high")
+                feet = sorted([(a % per if closed else a, p) for a, p in zip(tu, tx)] +
+                              [(a % per if closed else a, p) for a, p in add], key=lambda f: f[0])
+                if len(feet) < (3 if closed else 1):
+                    continue
+                fu = np.array([f[0] for f in feet])
+                fx = np.array([f[1] for f in feet])
+                n = len(fu)
+                gap = np.empty(n)
+                gap[:-1] = np.diff(fu)
+                gap[-1] = (fu[0] + per - fu[-1]) if closed else (span - fu[-1])
+                # the apexes
+                if pattern == "ZIGZAG":
+                    sh = 0.5 * gap
+                elif pattern == "TWISTED":
+                    sh = np.full(n, twist)
+                elif pattern == "DIAMOND":
+                    sh = np.full(n, abs(twist) * (-1.0 if (j // s_) % 2 == 0 else 1.0))
+                else:
+                    sh = np.zeros(n)
+                sh = np.minimum(sh, np.maximum(gap - down - knot, 0.0))
+                ua = fu + sh
+                if not closed:
+                    ua = np.clip(ua, 0.0, span)
+                ap = _at_arclength(ring, (t0 + ua) % per)
+                tan = _at_arclength(ring, (t0 + ua + 0.5) % per) - _at_arclength(ring, (t0 + ua - 0.5) % per)
+                tan /= np.maximum(np.linalg.norm(tan, axis=1), 1e-9)[:, None]
+                ok = np.hypot(*(ap - fx).T) <= 1.5 * reach + abs(twist)
+                if blocked is not None:
+                    ok &= ~blocked(ap, z1, dz)
+                if ok.sum() < (3 if closed else 1):
+                    continue
+                # links: apex i down to foot i+1
+                link = np.zeros(n, bool)
+                link[:-1] = ok[:-1] & ok[1:] & (gap[:-1] <= 4 * pitch)
+                if closed:
+                    link[-1] = ok[-1] & ok[0] & (gap[-1] <= 4 * pitch)
+                if closed and link.all():
+                    # the strand back down to the first foot closes the net
+                    # if the first strut leans away from that foot far
+                    # enough for the hot end (a vertical one stands there)
+                    far = np.nonzero(sh >= down - 1e-9)[0]
+                    circuit = len(far) > 0
+                    i0 = int(far[0]) if circuit else 0
+                    chains = [[(i0 + q) % n for q in range(n)]]
+                else:
+                    circuit = False
+                    start = 0
+                    if closed:
+                        start = (int(np.nonzero(~link)[0][0]) + 1) % n
+                    chains, cur = [], []
+                    for i in [(start + q) % n for q in range(n)] if closed else range(n):
+                        if ok[i]:
+                            cur.append(i)
+                            if not link[i]:
+                                chains.append(cur)
+                                cur = []
+                        elif cur:
+                            chains.append(cur)
+                            cur = []
+                    if cur:
+                        chains.append(cur)
+                    count["gaps"] += max(len(chains) - 1, 0)
+                for ch in chains:
+                    seq = []
+                    for q, i in enumerate(ch):
+                        kp = ap[i] + tan[i] * knot if knot > 0 else None
+                        last_down = fx[ch[0]] if (circuit and q == len(ch) - 1) else None
+                        seq.append((fx[i], ap[i], kp, last_down))
+                    strut_chain(seq, zb, z1)
+                    if circuit and want.any():
+                        # up to the first apex (the ring starts there): out
+                        # of the net first (away from the part), up, over
+                        a0, f0 = ap[ch[0]], fx[ch[0]]
+                        nr = pg.right_normals(ring)[pg.nearest_on_loop(ring, f0)]
+                        p1 = f0 + nr * (cone_radius(profile, dz + sag) + w)
+                        hi = max(z1 + sag, top_z[0]) + b.d["zhop"]
+                        b._block([[p1[0], p1[1], zb], [p1[0], p1[1], hi], [a0[0], a0[1], hi],
+                                  [a0[0], a0[1], z1 + sag]], True, True, F["TRAVEL"],
+                                 b.d["travel_speed"], 0, 0)
+                new_nodes.append(ap[ok])
+                n_struts += int(ok.sum())
+            if n_struts == 0:
+                count["skipped"] += 1
+                continue
+            if want.any():
+                got = print_ring(ring, z1, False, b.last[:2] if b.last is not None else None, want)
+                if len(got):
+                    new_mat.append(got)
+        nodes[j] = np.vstack(new_nodes) if new_nodes else np.zeros((0, 2))
+        mat[j] = np.vstack(new_mat) if new_mat else np.zeros((0, 2))
+        if len(b.blocks) > n_blocks:
+            layer_z.append(z1)
+            L += 1
+    tp = b.build({"mode": "WIRE_RINGS", "warnings": [], "layer_z": layer_z})
+    if count["skipped"]:
+        tp.meta["warnings"].append(f"{count['skipped']} ring(s) have nothing below them to stand "
+                                   f"on (an island starting in mid-air): left out")
+    if count["gaps"]:
+        tp.meta["warnings"].append(f"{count['gaps']} gap(s) in the strut net where nothing below "
+                                   f"was near enough: the ring above bridges them")
+    dense = f", densest {hf:.2f} mm" if M else ""
+    _wire_status(tp, s, f"{count['rings']} rings + {count['arcs']} arcs on {n_co + 1} heights{dense}, "
+                        f"struts {H:.1f} mm tall, apexes at least {slope * H * 1.05 + r_tip:.1f} mm apart",
+                 tol=0.2 + sag)
     return tp
 
 

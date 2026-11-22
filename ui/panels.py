@@ -703,14 +703,14 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         if rings:
             # the pattern of the struts between two rings
             lay.prop(g, "wire_pattern")
-            key = f"wire pattern {g.wire_pattern} {g.wire_stagger:.2f}"
+            key = f"wire pattern {g.wire_pattern} {g.ring_every == 1}"
             picture(lay, context, graphs.icon(key, lambda: graphs.wire_pattern(
-                g.wire_pattern, g.wire_stagger)), 0.45)
+                g.wire_pattern, g.ring_every == 1)), 0.45)
             col = lay.column(align=True)
             if g.wire_pattern in ("TWISTED", "DIAMOND"):
                 col.prop(g, "strut_twist")
             col.prop(g, "strut_spacing")
-            col.prop(g, "wire_stagger")
+            col.prop(g, "ring_every")
         col = lay.column(align=True)
         col.prop(g, "ring_flow")
         col.prop(g, "strut_flow")
@@ -749,10 +749,45 @@ class GCG_PT_mix(Sub, bpy.types.Panel):
         else:
             lay.prop(g, "mix_group")
         lay.prop(g, "mix_walls")
+        if g.wire_structure == "RINGS":
+            col = lay.column(align=True)
+            col.prop(g, "mix_blend")
+            sub = col.column(align=True)
+            sub.active = g.mix_blend > 0
+            sub.prop(g, "wire_dense_height")
         col = lay.column(align=True)
         col.label(text="Painted faces print as solid walls,", icon='INFO')
-        col.label(text="the rest as wireframe. Struts keep", icon='BLANK1')
-        col.label(text="clear of the shell, rings join it.", icon='BLANK1')
+        col.label(text="the rest as wireframe, getting denser", icon='BLANK1')
+        col.label(text="towards them; rings run into the walls.", icon='BLANK1')
+
+
+class GCG_PT_wire_density(Sub, bpy.types.Panel):
+    bl_label = "Wire Density"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    glyph = "DENSITY"
+    toggle = "use_wire_density"
+
+    @classmethod
+    def poll(cls, context):
+        g = context.scene.gcg
+        return g.mode == "WIRE_RINGS" and g.wire_structure == "RINGS"
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.active = g.use_wire_density
+        _split(lay)
+        src = g.source
+        if src is not None and src.type == 'MESH':
+            lay.prop_search(g, "wire_density_group", src, "vertex_groups")
+        else:
+            lay.prop(g, "wire_density_group")
+        lay.prop(g, "wire_dense_height")
+        col = lay.column(align=True)
+        col.label(text="Weight 0: the Ring Height, weight 1:", icon='INFO')
+        col.label(text="the densest; rings halve in between,", icon='BLANK1')
+        col.label(text="struts get shorter and closer.", icon='BLANK1')
 
 
 class GCG_PT_support(Sub, bpy.types.Panel):
@@ -1287,7 +1322,7 @@ class GCG_PT_export(Step, bpy.types.Panel):
 
 CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
            GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
-           GCG_PT_wire, GCG_PT_mix,
+           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 
