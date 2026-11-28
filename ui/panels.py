@@ -553,6 +553,12 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             marked(col, 3, g, "clearance")
             marked(col, 4, g, "dwell_ms")
             col.prop(g, "strand_width")
+            pa = col.column(align=True)
+            pa.label(text="Point Attributes", icon='OUTLINER_DATA_POINTCLOUD')
+            pa.prop(g, "attr_flow", text="Flow")
+            pa.prop(g, "attr_speed", text="Speed")
+            pa.prop(g, "attr_pause", text="Pause (ms)")
+            pa.prop(g, "curve_speed_is_factor")
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")

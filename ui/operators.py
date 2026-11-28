@@ -167,12 +167,21 @@ class GCG_OT_slice(bpy.types.Operator):
     bl_idname = "gcg.slice"
     bl_label = "Slice"
 
+    # a large lattice: invoke asks first (confirm dialog), then runs again
+    # with confirmed=True in the background
+    confirmed: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    asked: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
     @classmethod
     def poll(cls, context):
         return _g(context).source is not None and not state.PROGRESS["active"]
 
     def execute(self, context):
-        # the blocking way (scripts, tests, background mode)
+        if self.asked and not bpy.app.background and context.window is not None:
+            # confirmed in the dialog: slice in the background as usual
+            return bpy.ops.gcg.slice('INVOKE_DEFAULT', confirmed=True)
+        # the blocking way (scripts, tests, background mode): a script asked
+        # for it, so a large lattice goes ahead without asking
         _g(context).tool_on = True
         wm = context.window_manager
         wm.progress_begin(0, 100)
@@ -180,7 +189,7 @@ class GCG_OT_slice(bpy.types.Operator):
         def prog(f, _text):
             wm.progress_update(int(f * 100))
         try:
-            bridge.slice_scene(context.scene, prog)
+            bridge.slice_scene(context.scene, prog, allow_large=True)
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -204,7 +213,13 @@ class GCG_OT_slice(bpy.types.Operator):
         P = state.PROGRESS
         _g(context).tool_on = True
         try:
-            self.job = bridge.Job(context.scene)
+            self.job = bridge.Job(context.scene, allow_large=self.confirmed)
+        except bridge.LargeLattice as e:
+            self.asked = True
+            return context.window_manager.invoke_confirm(
+                self, event, title="Large Lattice", message=str(e).replace(
+                    " Press Slice and confirm to go ahead.", " Slice anyway? (Esc cancels it)"),
+                confirm_text="Slice", icon='WARNING')
         except Exception as e:
             state.SLICE_ERROR = str(e)
             self.report({'ERROR'}, str(e))

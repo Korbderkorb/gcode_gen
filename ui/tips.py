@@ -312,11 +312,14 @@ TIPS = {
         "check_collisions": "Check that the hot end does not hit struts already printed, and "
                             "mark the spots where it would",
         # ---- authored path
-        "attr_flow": "Name of the point attribute on your curve/mesh that sets the flow "
-                     "(1.0 = normal)",
-        "attr_speed": "Name of the point attribute that sets the speed",
+        "attr_flow": "Name of the point attribute on your curve, mesh or point cloud that "
+                     "sets the flow (1.0 = normal). Point Lattice: a strut gets the mean of "
+                     "its two points. Empty = not used",
+        "attr_speed": "Name of the point attribute that sets the speed. Point Lattice: a "
+                      "strut gets the mean of its two points",
         "attr_pause": "Name of the point attribute that sets a pause in ms (-1 = wait for "
-                      "confirmation)",
+                      "confirmation). Point Lattice: a dwell where a strut arrives at the "
+                      "point, at least the motif's own Dwell",
         "attr_travel": "Name of the point attribute that marks travel points (1 = do not "
                        "print to here)",
         "curve_speed_is_factor": "On: the speed attribute multiplies the base speed (1.0 = "

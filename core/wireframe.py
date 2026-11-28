@@ -174,7 +174,27 @@ class HeightMap:
         return out
 
 
-def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
+LATTICE_CONFIRM = 20000     # more points than this: slicing asks first (time only)
+# measured, pure Python (2026 desktop): path points per input point, and
+# seconds per path point of the cone check
+_PATH_PER_POINT = {"TRUSS": 1.95, "ZIGZAG": 2.0, "SPIKE": 5.1, "SPIKE_RETRACE": 5.1,
+                   "LATTICE": 5.3}
+
+
+def lattice_seconds(n, mode="TRUSS", check=True):
+    """A rough guess of how long lattice_path takes for n points. Every
+    motif grows linearly except LATTICE (its graph walk searches all points
+    when it gets stuck: quadratic)."""
+    mode = str(mode).upper()
+    t = 6e-5 * n
+    if mode == "LATTICE":
+        t += 3.7e-7 * n * n
+    if check:
+        t += 5.8e-4 * n * _PATH_PER_POINT.get(mode, 2.0)
+    return t
+
+
+def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2, progress=None):
     """Run the cone check along a path. pos (N,3), seg_travel (N,) per segment.
     Returns (points, worst_penetration, first_index, hit_count).
 
@@ -197,6 +217,8 @@ def check_collisions(pos, seg_travel, profile=None, limit=2000, tol=0.2):
     P = [tuple(map(float, p)) for p in pos]
     pending = []
     for i in range(1, len(P)):
+        if progress is not None and i % 500 == 0:
+            progress(i / len(P), "Collision check")
         a, b = P[i - 1], P[i]
         for (pt, pen) in hmap.hits(a, b, tol):
             n_hits += 1
@@ -332,15 +354,70 @@ def _neighbours(pts, max_count, axis, tol):
     return out
 
 
+def point_values(path, ch_travel, idx_of, values, n_in):
+    """Per-point values of the INPUT points carried onto the lattice path.
+
+    values: {"flow"|"speed"|"pause": sequence of n_in floats}, index-aligned
+    with the input points (missing keys or None = not used).
+    Returns (source, flow_fac, speed_fac, pause_ms): source = the input point
+    each path point stands on (-1 for lift and duplicate points). A path
+    point on an input point takes that point's flow and speed MULTIPLIER (1
+    elsewhere); the G-code writer averages both ends of a segment, so a
+    strut gets the mean of its two points. pause (ms) is a dwell at the
+    point, at least the motif's own: on a printed arrival, or on its
+    EPS_DUP duplicate right after it where the motif dwells there (SPIKE).
+    """
+    n = len(path)
+    src = np.array([idx_of.get((round(p[0], 4), round(p[1], 4), round(p[2], 4)), -1)
+                    for p in path], np.int64)
+    on = src >= 0
+    out = {}
+    for key in ("flow", "speed", "pause"):
+        v = None if not values else values.get(key)
+        if v is None:
+            out[key] = None
+            continue
+        v = np.asarray(v, float).reshape(-1)
+        if len(v) != n_in:
+            raise ValueError(f"point attribute '{key}': {len(v)} values for {n_in} points")
+        v = np.where(np.isfinite(v), v, 0.0 if key == "pause" else 1.0)
+        out[key] = np.where(on, v[np.maximum(src, 0)], 0.0 if key == "pause" else 1.0)
+    pause = None
+    if out["pause"] is not None:
+        pause = np.zeros(n)
+        for i in np.nonzero(on & (out["pause"] != 0))[0]:
+            if ch_travel[i]:
+                continue                    # a travel landing: no dwell there
+            t = i
+            if (i + 1 < n and ch_travel[i + 1] and abs(path[i + 1][2] - path[i][2] - EPS_DUP) < 1e-9
+                    and path[i + 1][0] == path[i][0] and path[i + 1][1] == path[i][1]):
+                t = i + 1                   # the motif dwells on the duplicate
+            pause[t] = out["pause"][i]
+    return src, out["flow"], out["speed"], pause
+
+
 def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
                  profile=None, tol=0.5, dwell=800.0, clearance=5.0,
-                 flow=1.0, speed=1.0, check=True):
+                 flow=1.0, speed=1.0, check=True, values=None, progress=None):
     """Port of the 2_4 component. points: iterable of (x,y,z).
 
     Returns a dict with the polyline and its four index-aligned channels
     (flow, speed MULTIPLIERS, pause ms, travel FLAGS under rule (b)), plus the
     lattice edges, collision points and the status text.
+
+    values: optional per-INPUT-point attributes {"flow", "speed", "pause"}
+    (see point_values). result["source"] maps every path point to the input
+    point it stands on (-1: none).
+    progress(fraction, text): optional; may raise to cancel.
     """
+    def report(f, text):
+        if progress is not None:
+            progress(f, text)
+
+    # the share of the time the path itself takes (the rest: the cone check)
+    t_all = lattice_seconds(len(points) if hasattr(points, "__len__") else 0, mode, check)
+    t_path = lattice_seconds(len(points) if hasattr(points, "__len__") else 0, mode, False)
+    share = min(max(t_path / max(t_all, 1e-9), 0.05), 0.95)
     pts_in = [tuple(map(float, p)) for p in points]
     mode = str(mode).upper()
     tol = max(float(tol), 1e-6)
@@ -483,6 +560,8 @@ def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
         remaining = len(edges)
         escape_z = max(p[2] for p in pts_in) + clearance
         while remaining > 0:
+            if remaining % 200 == 0:
+                report(share * (1 - remaining / max(len(edges), 1)), "Lattice path")
             best = None
             for (nb_i, k) in adj.get(cur, ()):
                 if used[k]:
@@ -512,6 +591,7 @@ def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
             cur = nb_i
     else:
         for bi in range(len(bands) - 1):
+            report(share * bi / max(len(bands) - 1, 1), "Lattice path")
             if triangulate and mode == "TRUSS":
                 lo_pts = _serpentine_weave(bands[bi][1], tol, swap=(bi % 2 == 1))
             else:
@@ -594,12 +674,25 @@ def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
         if triangulate and len(bands) >= 1:
             n_chords += chord_pass(bands[-1][1], bands[-1][0] + clearance)
 
+    src, f_fac, s_fac, p_ms = point_values(path, ch_travel, idx_of, values, len(pts_in))
+    if f_fac is not None:
+        ch_flow = [a * b for a, b in zip(ch_flow, f_fac)]
+    if s_fac is not None:
+        ch_speed = [a * b for a, b in zip(ch_speed, s_fac)]
+    if p_ms is not None:
+        # -1 (wait for confirmation) wins; otherwise the longer dwell
+        ch_pause = [b if b < 0 else max(a, b) for a, b in zip(ch_pause, p_ms)]
+    result["source"] = src.tolist()
+
     seg_travel = [False] * len(path)
     for i in range(1, len(path)):
         seg_travel[i] = bool(ch_travel[i - 1]) and bool(ch_travel[i])
     n_hits, worst, first = 0, 0.0, -1
     if check and len(path) > 1:
-        cpts, worst, first, n_hits = check_collisions(path, seg_travel, profile)
+        cpts, worst, first, n_hits = check_collisions(
+            path, seg_travel, profile,
+            progress=None if progress is None else
+            (lambda f, text: progress(share + (1 - share) * f, text)))
         result["collisions"] = cpts
 
     length = sum(_dist(path[i - 1], path[i]) for i in range(1, len(path)))
@@ -627,13 +720,17 @@ def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
     return result
 
 
-def lattice_toolpath(points, s):
-    """lattice_path as a Toolpath (speed multiplier x the strut speed)."""
+def lattice_toolpath(points, s, values=None, progress=None):
+    """lattice_path as a Toolpath (speed multiplier x the strut speed).
+
+    values: per-point attributes of the input points (lattice_path). The
+    path's meta["source_index"] maps every path point to its input point
+    (-1: none), so effects can read the points' attributes later."""
     profile, _ = parse_profile(s.get("nozzle_profile") or [])
     r = lattice_path(points, s.get("wire_mode", "TRUSS"), s.get("neighbors", 6),
                      s.get("triangulate", False), profile, s.get("tol", 0.5),
                      s.get("dwell_ms", 800.0), s.get("clearance", 5.0),
-                     1.0, 1.0, s.get("check", True))
+                     1.0, 1.0, s.get("check", True), values=values, progress=progress)
     if not r["path"]:
         raise ValueError(r["status"] or "no path")
     tp = from_points(r["path"], flow=np.asarray(r["flow"]) * s.get("strut_flow", 1.0),
@@ -652,8 +749,14 @@ def lattice_toolpath(points, s):
     uniq = np.unique(keys)
     band = np.searchsorted(uniq, keys).astype(np.int64)
     tp.layer = np.maximum(np.maximum.accumulate(band) - 1, 0).astype(np.int32)
-    tp.meta = {"mode": "LATTICE", "status": r["status"], "warnings": r["notes"],
-               "collisions": r["collisions"], "lattice_edges": len(r["lattice_edges"])}
+    used = sorted(k for k, v in (values or {}).items() if v is not None)
+    status = r["status"]
+    if used:
+        status += "\nPoint attributes: " + ", ".join(used)
+    tp.meta = {"mode": "LATTICE", "status": status, "warnings": r["notes"],
+               "collisions": r["collisions"], "lattice_edges": len(r["lattice_edges"]),
+               "source_index": np.asarray(r["source"], np.int64),
+               "point_attributes": used}
     return tp
 
 

@@ -201,6 +201,110 @@ def effect_dicts(scene, only_enabled=True):
 # Reading the source
 # --------------------------------------------------------------------------
 
+def attr_array(a, size):
+    """One float per element of a Blender attribute: numbers as they are,
+    colours as luminance, vectors as their length. None for other types."""
+    dt = a.data_type
+    if dt in ("FLOAT", "INT", "INT8", "BOOLEAN"):
+        buf = np.empty(size, np.float64 if dt == "FLOAT" else (np.int32 if dt != "BOOLEAN" else bool))
+        a.data.foreach_get("value", buf)
+        return buf.astype(np.float64)
+    if dt in ("FLOAT_COLOR", "BYTE_COLOR"):
+        buf = np.empty(size * 4, np.float32)
+        a.data.foreach_get("color", buf)
+        c = buf.reshape(-1, 4)
+        return (0.2126 * c[:, 0] + 0.7152 * c[:, 1] + 0.0722 * c[:, 2]).astype(np.float64)
+    if dt in ("FLOAT_VECTOR", "FLOAT2"):
+        m = 3 if dt == "FLOAT_VECTOR" else 2
+        buf = np.empty(size * m, np.float32)
+        a.data.foreach_get("vector", buf)
+        return np.linalg.norm(buf.reshape(-1, m), axis=1).astype(np.float64)
+    return None
+
+
+def pointcloud_attribute(pc, name):
+    """A float per point of a point cloud's attribute, or None."""
+    a = pc.attributes.get(name) if name else None
+    if a is None or a.domain != 'POINT':
+        return None
+    return attr_array(a, len(pc.points))
+
+
+def duration(seconds):
+    """A rough range: the estimate up to twice it ('25-50 s', '2-4 min').
+    The path's length per point depends on the grid and the neighbours."""
+    lo, hi = seconds, 2.0 * seconds
+    if hi < 90:
+        return f"{max(int(round(lo)), 1)}-{max(int(round(hi)), 2)} s"
+    return f"{max(int(round(lo / 60.0)), 1)}-{max(int(round(hi / 60.0)), 2)} min"
+
+
+class LargeLattice(ValueError):
+    """More lattice points than wireframe.LATTICE_CONFIRM: only slower, so
+    the Slice button asks first; live re-slicing never starts it alone."""
+
+    def __init__(self, n, mode, check):
+        self.n = n
+        self.seconds = wireframe.lattice_seconds(n, mode, check)
+        self.mode = mode
+        msg = f"{n:,} points: a large lattice, roughly {duration(self.seconds)} to slice"
+        if str(mode).upper() == "LATTICE":
+            msg += " (the Lattice motif grows with the square of the points; Truss is far faster)"
+        super().__init__(msg + ". Press Slice and confirm to go ahead.")
+
+
+def _check_lattice_size(n, s, allow_large):
+    if n > wireframe.LATTICE_CONFIRM and not allow_large:
+        raise LargeLattice(n, s.get("wire_mode", "TRUSS"), s.get("check", True))
+
+
+def _evaluated_points(obj, dg):
+    """(holder, point cloud) that a Geometry Nodes modifier makes on a mesh
+    object (Distribute Points in Volume, Mesh to Points ...), or (None,
+    None). to_mesh() drops points, so they are read from the evaluated
+    geometry set (Blender 4.3+). The point cloud lives only as long as the
+    holder: keep it in a local variable while reading, never across calls."""
+    ev = obj.evaluated_get(dg)
+    f = getattr(ev, "evaluated_geometry", None)
+    if f is None:
+        return None, None
+    try:
+        gs = f()
+        pc = getattr(gs, "pointcloud", None)
+    except Exception:
+        return None, None
+    if pc is None or len(pc.points) == 0:
+        return None, None
+    return gs, pc
+
+
+def _sample_points(obj):
+    """(holder, point cloud) whose attributes a lattice path reads: the
+    object's own, or the one its Geometry Nodes make. (None, None) for a
+    plain mesh."""
+    dg = depsgraph()
+    if obj.type == 'POINTCLOUD':
+        ev = obj.evaluated_get(dg)
+        return ev, ev.data
+    if obj.type == 'MESH':
+        return _evaluated_points(obj, dg)
+    return None, None
+
+
+def _lattice_values(g, get, s):
+    """The Point Lattice's per-point attributes (names shared with Custom
+    mode); get(name) -> one float per lattice point, or None."""
+    vals = {}
+    for key, name in (("flow", g.attr_flow), ("speed", g.attr_speed), ("pause", g.attr_pause)):
+        v = get(name) if name else None
+        if v is not None:
+            vals[key] = np.asarray(v, float)
+    if "speed" in vals and not g.curve_speed_is_factor:
+        # mm/s -> a multiplier of the strut speed (lattice speeds are factors)
+        vals["speed"] = vals["speed"] / max(float(s.get("speed_strut", 10.0)), 1e-6)
+    return vals or None
+
+
 class SourceMesh:
     """The evaluated source as numpy arrays, in mm (world space x k)."""
 
@@ -277,24 +381,8 @@ class SourceMesh:
         size = {"POINT": self.n_verts, "CORNER": self.n_loops, "FACE": self.n_polys}.get(dom)
         if size is None:
             return None
-        dt = a.data_type
-        if dt in ("FLOAT", "INT", "INT8", "BOOLEAN"):
-            buf = np.empty(size, np.float64 if dt == "FLOAT" else (np.int32 if dt != "BOOLEAN" else bool))
-            a.data.foreach_get("value", buf)
-            vals = buf.astype(np.float64)
-        elif dt in ("FLOAT_COLOR", "BYTE_COLOR"):
-            buf = np.empty(size * 4, np.float32)
-            a.data.foreach_get("color", buf)
-            c = buf.reshape(-1, 4)
-            vals = (0.2126 * c[:, 0] + 0.7152 * c[:, 1] + 0.0722 * c[:, 2]).astype(np.float64)
-        elif dt in ("FLOAT_VECTOR", "FLOAT2"):
-            m = 3 if dt == "FLOAT_VECTOR" else 2
-            buf = np.empty(size * m, np.float32)
-            a.data.foreach_get("vector", buf)
-            vals = np.linalg.norm(buf.reshape(-1, m), axis=1).astype(np.float64)
-        else:
-            return None
-        return dom, vals
+        vals = attr_array(a, size)
+        return None if vals is None else (dom, vals)
 
     def uv(self, name):
         uvl = self._me.uv_layers.get(name) if name else self._me.uv_layers.active
@@ -406,7 +494,9 @@ class Job:
     (pure numpy core, may run in a background thread), finish (main thread,
     writes Blender). run() on its own needs nothing from bpy."""
 
-    def __init__(self, scene):
+    def __init__(self, scene, allow_large=False):
+        """allow_large: slice a lattice above wireframe.LATTICE_CONFIRM
+        points (else LargeLattice is raised: the operator asks first)."""
         g = scene.gcg
         obj = g.source
         if obj is None:
@@ -423,17 +513,25 @@ class Job:
         self.density = None     # painted wire density (core.wireframe.DensityField)
         self.skip_edge = None
         self.stands = None
+        self.lattice_values = None  # per-point attributes of the lattice points
+        self.lattice_index = None   # source point / vertex of each lattice point
         dg = depsgraph()
-        if obj.type == 'POINTCLOUD':
-            pc = obj.evaluated_get(dg).data
+        holder, pc = None, None
+        if obj.type == 'POINTCLOUD' or (g.mode == "WIRE_LATTICE" and obj.type == 'MESH'):
+            holder, pc = _sample_points(obj)    # own points, or Geometry Nodes made
+        if pc is not None:
             n = len(pc.points)
             co = np.empty(n * 3, np.float32)
             pc.points.foreach_get("co", co)
-            M = np.array(obj.matrix_world)
+            M = np.array(obj.evaluated_get(dg).matrix_world)
             pts = (co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]) * self.k
             if g.mode != "WIRE_LATTICE":
                 raise ValueError("A point cloud can only be printed as a Point Lattice.")
+            _check_lattice_size(n, self.s, allow_large)
             self.lattice = pts.tolist()
+            self.lattice_values = _lattice_values(
+                g, lambda name: pointcloud_attribute(pc, name), self.s)
+            self.lattice_index = np.arange(n, dtype=np.int64)
             return
         src = SourceMesh(obj, dg, self.k)
         try:
@@ -443,11 +541,17 @@ class Job:
             use_edges = (g.mode == "WIRE_RINGS" and g.wire_structure == "EDGES"
                          and src.edges is not None and len(src.edges))
             if g.mode == "WIRE_LATTICE" and not use_edges:
-                pts = np.unique(np.round(src.verts, 4), axis=0)
-                if len(pts) > 20000:
-                    raise ValueError(f"{len(pts):,} points is too many for a lattice (max 20,000): "
-                                     f"decimate or use a coarser point grid.")
+                pts, first = np.unique(np.round(src.verts, 4), axis=0, return_index=True)
+                _check_lattice_size(len(pts), self.s, allow_large)
                 self.lattice = pts.tolist()
+                self.lattice_index = first.astype(np.int64)
+
+                def vertex_attr(name):
+                    r = src.attribute(name)
+                    if r is None or r[0] != "POINT":
+                        return None
+                    return r[1][first]
+                self.lattice_values = _lattice_values(g, vertex_attr, self.s)
                 return
             if use_edges:
                 if len(src.edges) > 60000:
@@ -498,7 +602,13 @@ class Job:
         elif self.edges is not None:
             self.result = wireframe.edges_path(self.edges[0], self.edges[1], self.s, progress)
         elif self.mesh is None:
-            self.result = wireframe.lattice_toolpath(self.lattice, self.s)
+            tp = wireframe.lattice_toolpath(self.lattice, self.s, self.lattice_values,
+                                            progress=progress)
+            si = tp.meta.get("source_index")
+            if si is not None and self.lattice_index is not None:
+                # lattice point -> the source's own point / vertex index
+                tp.meta["source_index"] = np.where(si >= 0, self.lattice_index[np.maximum(si, 0)], -1)
+            self.result = tp
         elif self.mode == "SPIRAL":
             self.result = slicer.build_spiral(self.mesh, self.s, progress)
         elif self.mode == "WIRE_RINGS":
@@ -515,15 +625,15 @@ def build_base(scene, progress=None):
     return job.run(progress), None
 
 
-def slice_scene(scene, progress=None, job=None):
+def slice_scene(scene, progress=None, job=None, allow_large=False):
     """Slice (or take a finished background job), sample nothing yet
-    (lazy), apply effects, write the object."""
+    (lazy), apply effects, write the object. allow_large: see Job."""
     g = scene.gcg
     t0 = job.t0 if job is not None else time.time()
     state.SLICE_ERROR = ""
     try:
         if job is None:
-            job = Job(scene)
+            job = Job(scene, allow_large)
             job.run(progress)
         base = job.result
     except Exception as e:
@@ -710,6 +820,12 @@ def ensure_channels(scene, eds):
             ch[f"texture:{e['uid']}"] = np.clip(vals, 0, 1)
     if not (need_vg or need_at or need_n or need_img):
         return
+    si = state.BASE.meta.get("source_index") if state.BASE is not None else None
+    if si is not None and len(si) == len(state.BASE.pos):
+        # a Point Lattice: every path point stands on a source point, so
+        # the source's values are read by index (no faces needed)
+        _sample_by_index(ch, scene, np.asarray(si, np.int64), need_vg, need_at, need_n, need_img)
+        return
     if not g.use_mesh_normals:
         state.MESSAGES = [("WARNING", "Sampling from the mesh is off (Slice > Sample Mesh)")]
         return
@@ -758,6 +874,61 @@ def _sample_into(ch, src, sample, need_vg, need_at, need_n, need_img, scene):
             continue
         uv = _interp_corner(sample, uvs)
         ch[f"image:{e['uid']}"] = np.clip(_bilinear(lum, lum.shape[1], lum.shape[0], uv), 0, 1)
+
+
+def _sample_by_index(ch, scene, si, need_vg, need_at, need_n, need_img):
+    """Channels for a lattice path: each path point takes the value of the
+    source point it stands on (si; -1 = a lift or duplicate point: 0)."""
+    n = len(si)
+    obj = scene.gcg.source
+    msgs = []
+
+    def take(arr):
+        arr = np.asarray(arr, float)
+        ok = (si >= 0) & (si < len(arr))
+        if (si >= len(arr)).any():
+            msgs.append("The source has fewer points than when it was sliced: slice again")
+        out = np.zeros((n,) + arr.shape[1:])
+        out[ok] = arr[si[ok]]
+        return out
+
+    if obj is None:
+        return
+    holder, pc = _sample_points(obj)  # noqa: F841 (keeps pc alive)
+    if pc is not None:
+        for name in need_at:
+            v = pointcloud_attribute(pc, name)
+            ch["at:" + name] = take(v) if v is not None else np.zeros(n)
+        for name in need_vg:
+            ch["vg:" + name] = np.zeros(n)
+        if need_vg:
+            msgs.append("A point cloud has no vertex groups: use 'Attribute' as Where")
+        if need_n:
+            ch["mesh_normal"] = np.zeros((n, 3))
+            msgs.append("A point cloud has no normals: displace along an axis or radially")
+    elif obj.type == 'MESH':
+        src = SourceMesh(obj, depsgraph(), mm_per_unit(scene))
+        try:
+            if need_vg:
+                for name, arr in src.weights(need_vg).items():
+                    ch["vg:" + name] = np.clip(take(arr), 0, 1)
+            for name in need_at:
+                r = src.attribute(name)
+                if r is None or r[0] != "POINT":
+                    ch["at:" + name] = np.zeros(n)
+                    if r is not None:
+                        msgs.append(f"Attribute '{name}': a Point Lattice reads point "
+                                    f"attributes only (this one is per {r[0].lower()})")
+                    continue
+                ch["at:" + name] = take(r[1])
+            if need_n:
+                ch["mesh_normal"] = take(src.vnormals)
+        finally:
+            src.free()
+    if need_img:
+        msgs.append("Image textures need faces with UVs: a Point Lattice cannot use them")
+    if msgs:
+        state.MESSAGES = [("WARNING", m) for m in dict.fromkeys(msgs)]
 
 
 def _effect_by_uid(scene, uid):
@@ -913,6 +1084,13 @@ def write_object(scene, tp):
         _set_attr(me, "gcg_base_speed", "F", b.speed)
         _set_attr(me, "gcg_base_pause", "F", b.pause)
         _set_attr(me, "gcg_base_width", "F", b.width)
+        si = b.meta.get("source_index")
+        if si is not None and len(si) == n:
+            # the source point each lattice point stands on (effects read
+            # the source's attributes through it, also after reopening)
+            _set_attr(me, "gcg_source", "I", si)
+        elif me.attributes.get("gcg_source") is not None:
+            me.attributes.remove(me.attributes["gcg_source"])
         me.update()
         obj.matrix_world.identity()
         obj["gcg_units_mm"] = k
@@ -1051,6 +1229,9 @@ def restore_from_object(scene):
     if nr is not None:
         base.normal = nr
         res.normal = nr.copy()
+    si = _read_attr(me, "gcg_source", "I", n)
+    if si is not None:
+        base.meta["source_index"] = si.astype(np.int64)
     state.BASE, state.RESULT = base, res
     state.CHANNELS, state.SAMPLE = {}, None
     refresh_final(scene)
