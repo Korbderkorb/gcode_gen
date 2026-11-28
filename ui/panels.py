@@ -707,10 +707,15 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             key = f"wire pattern {g.wire_pattern} {rings_mid} {g.wire_rings}"
             picture(lay, context, graphs.icon(key, lambda: graphs.wire_pattern(
                 g.wire_pattern, rings_mid, g.wire_rings)), 0.45)
-            col = lay.column(align=True)
             if g.wire_pattern in ("TWISTED", "DIAMOND"):
-                col.prop(g, "strut_twist")
-            col.prop(g, "strut_spacing")
+                lay.prop(g, "strut_twist")
+            lay.row().prop(g, "strut_layout", expand=True)
+            col = lay.column(align=True)
+            if g.strut_layout == "COUNT":
+                col.prop(g, "strut_count")
+                col.prop(g, "strut_tight")
+            else:
+                col.prop(g, "strut_spacing")
             col = lay.column(heading="Rings", align=True)
             col.prop(g, "wire_rings", text="Print Rings")
             sub = col.column(align=True)

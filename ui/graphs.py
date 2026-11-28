@@ -289,7 +289,9 @@ def wire_pattern(pattern, rings=True, ends=True):
               "ZIGZAG": pitch / 2}.get(pattern, 0.0)
         ap = feet + sh
         pts = []
-        for f, a in zip(feet, ap):
+        # a height leaning back runs its diagonals the other way
+        pairs = list(zip(feet, ap))
+        for f, a in (pairs[::-1] if sh < 0 else pairs):
             pts += [[f, yb], [a, yt]]
         P_ = np.array(pts, float)
         inside = (P_[:, 0] >= x0 - 1) & (P_[:, 0] <= x1 + 1)

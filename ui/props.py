@@ -567,6 +567,13 @@ class GCG_Settings(bpy.types.PropertyGroup):
     strut_spacing: FloatProperty(name="Strut Spacing", default=0.0, min=0.0, max=200.0,
                                  subtype='DISTANCE', update=SLICE)
     ring_every: IntProperty(name="Rings Every", default=1, min=0, max=50, update=SLICE)
+    strut_layout: EnumProperty(name="Struts", update=SLICE, items=[
+        ("SPACING", "By Spacing", "", "ARROW_LEFTRIGHT", 0),
+        ("COUNT", "Fixed Count", "", "LINENUMBERS_ON", 1)])
+    strut_count: IntProperty(name="Struts", default=0, min=0, max=2000, update=SLICE)
+    strut_tight: EnumProperty(name="When Too Tight", update=SLICE, items=[
+        ("MERGE", "Merge Struts", "", 0), ("SHORTER", "Shorter Rings", "", 1),
+        ("KEEP", "Keep", "", 2)])
     use_wire_density: BoolProperty(name="Wire Density", default=False, update=SLICE)
     wire_density_group: StringProperty(name="Vertex Group", default="", update=SLICE)
     wire_rings: BoolProperty(name="Rings", default=True, update=SLICE)

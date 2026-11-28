@@ -183,6 +183,15 @@ TIPS = {
         "wire_pattern": "How the struts between two rings run (see the picture)",
         "strut_spacing": "The least distance between two struts along a ring, in mm "
                          "(sparser, more open pattern). 0 = as close as the hot end allows",
+        "strut_layout": "How many struts go around: from a spacing (more struts where the "
+                        "model is wider, fewer where it narrows) or a fixed number all the "
+                        "way up (the pattern stays the same, the spacing follows the shape)",
+        "strut_count": "Struts around the widest ring; every height has the same number, "
+                       "so each strut runs on from the bottom to the top. Holes and other "
+                       "parts get theirs by their circumference. 0 = as many as fit on the "
+                       "widest ring",
+        "strut_tight": "What happens where the shape narrows so much that the struts would "
+                       "be closer than the hot end can print",
         "ring_every": "The struts form a net: every strut stands on an apex of the height "
                       "below. A ring through the apexes holds them together: 1 = at every "
                       "height, 2 = every second, 0 = only the bottom and the top ring",
@@ -584,6 +593,18 @@ ENUMS = {
                                     "the pattern you pick",
                            "EDGES": "The model's own edges become strands, printed bottom-up "
                                     "from the bed (any mesh)"},
+        "strut_layout": {"SPACING": "Struts from Strut Spacing: their number halves or "
+                                    "doubles as the rings get smaller or larger",
+                         "COUNT": "The same number of struts at every height: each one runs "
+                                  "from the bottom to the top"},
+        "strut_tight": {"MERGE": "Where they get too close, every second strut ends on an "
+                                 "apex (or every third, ...): fewer struts only there, the "
+                                 "rest of the pattern stays",
+                        "SHORTER": "Where they get closer, the rings get shorter too: every "
+                                   "cell keeps its shape, just smaller (down to about two "
+                                   "strand widths, then struts merge)",
+                        "KEEP": "Print the struts as set even where the hot end cannot "
+                                "clear them (see the collisions)"},
         "wire_density_mode": {"BOTH": "Every step halves the strut spacing AND the ring "
                                       "height: the struts keep their angle, every step is "
                                       "as printable as the base pattern",
