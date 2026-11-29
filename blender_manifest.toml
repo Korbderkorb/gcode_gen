@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "gcode_gen"
-version = "0.14.0"
+version = "0.15.0"
 name = "GCODE GEN"
 tagline = "Slice, design and export toolpaths for FDM printers"
 maintainer = "Korbinian Enzinger"
@@ -13,7 +13,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Import-Export", "Mesh", "3D View"]
 
 [permissions]
-files = "Write G-code and 3MF files, read reference print files"
+files = "Write G-code/3MF, read sliced files and slicer profiles"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.blend", "*.blend1", ".*", "tests/"]

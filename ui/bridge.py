@@ -143,7 +143,57 @@ def settings(scene):
         s["start_gcode_override"] = g.start_text.as_string()
     if g.end_text is not None:
         s["end_gcode_override"] = g.end_text.as_string()
+    mats = material_list(g)
+    if mats:
+        # several materials (0.15): the export prepares the path for them; the
+        # one-material values follow the first material (start temperatures)
+        s["materials"] = mats
+        s["material_order"] = g.material_order
+        s["material_merge"] = g.material_merge
+        s["flush_volume"] = g.flush_volume
+        s["support_material"] = g.support_material
+        m0 = mats[0]
+        s.update({"nozzle_temp": m0["nozzle_temp"], "nozzle_temp_first": m0["nozzle_temp_first"],
+                  "bed_temp": max(m["bed_temp"] for m in mats),
+                  "bed_temp_first": max(m["bed_temp_first"] for m in mats),
+                  "filament_type": m0["type"], "filament_colour": m0["colour"],
+                  "filament_density": m0["density"]})
     return s
+
+
+def material_list(g):
+    """The Materials list as plain dicts (core.materials), or None when the
+    print uses one material (Several Materials off or the list empty)."""
+    if not g.use_materials or not len(g.materials):
+        return None
+    out = []
+    for i, m in enumerate(g.materials):
+        out.append({"name": m.name.strip() or f"Material {i}", "type": m.type,
+                    "colour": "#%02X%02X%02X" % tuple(int(round(c * 255)) for c in m.colour),
+                    "nozzle_temp": m.nozzle_temp, "nozzle_temp_first": m.nozzle_temp_first,
+                    "bed_temp": m.bed_temp, "bed_temp_first": m.bed_temp_first,
+                    "density": m.density, "max_volumetric": m.max_volumetric,
+                    "diameter": g.filament_diameter, "flow": m.flow, "tool": m.tool})
+    return out
+
+
+_SETUP = {}
+
+
+def material_setup(g, slug=None):
+    """The printer's tool setup with its templates resolved (slicer profile
+    read once per printer and setup)."""
+    import json
+    from ..core import toolchange
+    slug = slug or g.printer_slug
+    raw = printers.tool_setup(slug)
+    key = (slug, json.dumps(raw, sort_keys=True, default=str))
+    hit = _SETUP.get(key)
+    if hit is None:
+        hit = toolchange.resolve_templates(raw, printers.get(slug)["label"])
+        _SETUP.clear()
+        _SETUP[key] = hit
+    return hit
 
 
 def _origin_offset(g):
@@ -186,7 +236,9 @@ def effect_dicts(scene, only_enabled=True):
             "stitch_lift": e.stitch_lift, "cell_angle": e.cell_angle, "gap_min": e.gap_min,
             "line_min": e.line_min, "support_check": e.support_check,
             "bridge_max": e.bridge_max,
-            "features": {F[f] for f in e.features},
+            "features": ({F[f] for f in e.features} | ({F["BOTTOM"]} if e.type == "MATERIAL"
+                                                       and "SOLID" in e.features else set())),
+            "material": e.material,
         }
         if e.attractor is not None:
             d["attractor"] = tuple(np.array(e.attractor.matrix_world.translation) * k)
@@ -295,7 +347,10 @@ def _lattice_values(g, get, s):
     """The Point Lattice's per-point attributes (names shared with Custom
     mode); get(name) -> one float per lattice point, or None."""
     vals = {}
-    for key, name in (("flow", g.attr_flow), ("speed", g.attr_speed), ("pause", g.attr_pause)):
+    names = [("flow", g.attr_flow), ("speed", g.attr_speed), ("pause", g.attr_pause)]
+    if g.use_materials and len(g.materials):
+        names.append(("material", g.attr_material))
+    for key, name in names:
         v = get(name) if name else None
         if v is not None:
             vals[key] = np.asarray(v, float)
@@ -1084,6 +1139,7 @@ def write_object(scene, tp):
         _set_attr(me, "gcg_base_speed", "F", b.speed)
         _set_attr(me, "gcg_base_pause", "F", b.pause)
         _set_attr(me, "gcg_base_width", "F", b.width)
+        _set_attr(me, "gcg_material", "I", tp.material.astype(np.int32))
         si = b.meta.get("source_index")
         if si is not None and len(si) == n:
             # the source point each lattice point stands on (effects read
@@ -1152,6 +1208,9 @@ def refresh_final(scene):
                 v = _read_attr(me, name, "F", n)
                 if v is not None:
                     setattr(fin, ch, v)
+            mt = _read_attr(me, "gcg_material", "I", n)      # Geometry Nodes may set it
+            if mt is not None:
+                fin.material = mt.astype(np.int16)
             state.FINAL = fin
     update_stats(scene)
     return state.FINAL
@@ -1185,7 +1244,49 @@ def update_stats(scene):
     state.PROBLEMS = gcode.check_volume(state.FINAL, g.bed_x, g.bed_y, g.bed_z,
                                         printers.get(g.printer_slug).get("exclude"),
                                         shape="round" if g.bed_shape == "ROUND" else "rect")
+    state.MATERIAL_STATS = None
+    if s.get("materials"):
+        try:
+            ms = material_stats(scene, s)
+            state.MATERIAL_STATS = ms
+            state.PROBLEMS = list(state.PROBLEMS) + ms["reach"]
+            # the estimate everyone sees includes the changes and the purge
+            est = dict(state.EST)
+            est["material_s"] = ms["time_s"]
+            est["time_s"] = est["time_s"] + ms["time_s"]
+            est["purge_g"] = ms["purge_g"]
+            used_g = sum(u["g"] for u in ms["used"].values())
+            if used_g > 0:
+                est["filament_g"] = used_g + ms["purge_g"]
+            state.EST = est
+        except Exception as e:          # never let the panel die on it
+            import traceback
+            traceback.print_exc()
+            state.MATERIAL_STATS = {"error": str(e)}
     state.bump()
+
+
+def material_stats(scene, s):
+    """What the Materials panel shows: changes, time, purge, use per
+    material, nozzles out of reach, materials that bond poorly."""
+    from ..core import materials, toolchange
+    g = scene.gcg
+    setup, note = material_setup(g)
+    tp, mats = materials.prepare(state.FINAL, s)
+    seg = gcode.segments(tp, s)
+    st = materials.stats(tp, mats, setup, s["flush_volume"], seg, s)
+    st.pop("plan", None)
+    used = [j for j, u in st["used"].items() if u["mm"] > 0]
+    st["reach"] = materials.reach_problems(tp, mats, setup)
+    st["setup_problems"] = materials.setup_problems(mats, setup)
+    st["adhesion"] = toolchange.adhesion_warnings([mats[j]["type"] for j in used])
+    st["source"] = note
+    st["kind"] = setup["kind"]
+    st["count"] = setup["count"]
+    st["names"] = setup["names"]
+    st["ordered"] = bool(tp.meta.get("ordered_by_material"))
+    st["unused"] = [mats[j]["name"] for j in range(len(mats)) if j not in used]
+    return st
 
 
 def restore_from_object(scene):
@@ -1232,6 +1333,9 @@ def restore_from_object(scene):
     si = _read_attr(me, "gcg_source", "I", n)
     if si is not None:
         base.meta["source_index"] = si.astype(np.int64)
+    mt = _read_attr(me, "gcg_material", "I", n)
+    if mt is not None:
+        res.material = mt.astype(np.int16)
     state.BASE, state.RESULT = base, res
     state.CHANNELS, state.SAMPLE = {}, None
     refresh_final(scene)

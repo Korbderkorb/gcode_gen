@@ -63,7 +63,24 @@ class Toolpath:
         self.feature = np.zeros(n, np.int32)
         self.normal = np.zeros((n, 3))
         self.overhang = np.zeros(n)
+        self._material = np.zeros(n, np.int16)
         self.meta = {}
+
+    # material (0.15): index into the print's material list, per point (the
+    # segment ARRIVING at the point prints in it). Not one of CHANNELS (the
+    # slicers never set it): it follows the path's length, 0 where unset.
+    @property
+    def material(self):
+        n = len(self.pos)
+        m = getattr(self, "_material", None)
+        if m is None or len(m) != n:
+            m = np.zeros(n, np.int16)
+            self._material = m
+        return m
+
+    @material.setter
+    def material(self, value):
+        self._material = np.asarray(value).astype(np.int16).reshape(-1)
 
     def __len__(self):
         return len(self.pos)
@@ -72,6 +89,7 @@ class Toolpath:
         t = Toolpath(0)
         for c in self.CHANNELS:
             setattr(t, c, getattr(self, c).copy())
+        t.material = self.material.copy()
         t.meta = dict(self.meta)
         return t
 
@@ -79,6 +97,7 @@ class Toolpath:
         t = Toolpath(0)
         for c in self.CHANNELS:
             setattr(t, c, getattr(self, c)[mask])
+        t.material = self.material[mask]
         t.meta = dict(self.meta)
         return t
 

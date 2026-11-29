@@ -174,6 +174,48 @@ def _slice_info(slug, s, info, name):
     col = s.get("filament_colour", "#FFFFFF")
     used_m = info.get("filament_mm", 0.0) / 1000.0
     used_g = info.get("filament_g", 0.0)
+    mats = s.get("materials") or []
+    mi = info.get("materials")
+    if len(mats) > 1 and mi:
+        # one entry per material: the printer maps them to AMS trays / nozzles
+        rows = []
+        for j, m in enumerate(mats):
+            u = mi["used"].get(j, {"mm": 0.0, "g": 0.0})
+            if u["mm"] <= 0:
+                continue
+            rows.append(f'    <filament id="{j + 1}" tray_info_idx="" type="{_esc(_btype(m["type"]))}" '
+                        f'color="{_esc(m.get("colour", "#FFFFFF"))}" used_m="{u["mm"] / 1000.0:.2f}" '
+                        f'used_g="{u["g"]:.2f}" group_id="{int(m.get("tool", 0))}" '
+                        f'nozzle_diameter="{float(noz):.2f}" volume_type="Standard" '
+                        f'used_for_object="true" used_for_support="false"/>')
+        maps = " ".join(str(int(m.get("tool", 0)) + 1) for m in mats)
+        nozzles = sorted(set(int(m.get("tool", 0)) for m in mats))
+        noz_rows = "\n".join(f'    <nozzle id="{t}" extruder_id="{t + 1}" nozzle_diameter="{noz}" '
+                             f'volume_type="Standard"/>' for t in nozzles)
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <header>
+    <header_item key="X-BBL-Client-Type" value="slicer"/>
+    <header_item key="X-BBL-Client-Version" value="02.07.01.62"/>
+  </header>
+  <plate>
+    <metadata key="index" value="1"/>
+    <metadata key="extruder_type" value="0"/>
+    <metadata key="nozzle_volume_type" value="0"/>
+    <metadata key="printer_model_id" value="{mid}"/>
+    <metadata key="nozzle_diameters" value="{" ".join(str(noz) for _ in nozzles)}"/>
+    <metadata key="timelapse_type" value="0"/>
+    <metadata key="prediction" value="{int(round(info.get('time_s', 0)))}"/>
+    <metadata key="weight" value="{used_g:.2f}"/>
+    <metadata key="outside" value="false"/>
+    <metadata key="support_used" value="false"/>
+    <metadata key="label_object_enabled" value="false"/>
+    <metadata key="filament_maps" value="{maps}"/>
+    <object identify_id="1" name="{_esc(name)}" skipped="false" />
+""" + "\n".join(rows) + "\n" + noz_rows + """
+  </plate>
+</config>
+"""
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <config>
   <header>
@@ -199,12 +241,30 @@ def _slice_info(slug, s, info, name):
 """
 
 
+def _btype(t):
+    t = str(t).upper()
+    return {"PLA-WOOD": "PLA", "WOOD": "PLA", "CLAY": "PLA"}.get(t, t)
+
+
 def _project_settings(slug, s):
     """The keys BambuStudio and the merger read back from a project."""
     p = printers.get(slug)
     bx, by = p["bed"]
     excl = p.get("exclude") or []
-    return json.dumps({
+    mats = s.get("materials") or []
+    multi = {}
+    if len(mats) > 1:
+        multi = {
+            "filament_type": [_btype(m["type"]) for m in mats],
+            "filament_colour": [m.get("colour", "#FFFFFF") for m in mats],
+            "filament_diameter": [str(m.get("diameter", 1.75)) for m in mats],
+            "filament_density": [str(m.get("density", 1.24)) for m in mats],
+            "nozzle_temperature": [str(int(round(m["nozzle_temp"]))) for m in mats],
+            "filament_map": [str(int(m.get("tool", 0)) + 1) for m in mats],
+            "filament_map_mode": "Manual",
+            "filament_settings_id": [f"GCODE GEN {m['name']}" for m in mats],
+        }
+    return json.dumps(dict({
         "printer_model": p["label"],
         "printer_settings_id": f"{p['label']} {s.get('nozzle_diameter', 0.4)} nozzle",
         "printer_variant": str(s.get("nozzle_diameter", 0.4)),
@@ -221,7 +281,7 @@ def _project_settings(slug, s):
         "machine_pause_gcode": printers.pause_gcode(slug) or "M400 U1",
         "from": "GCODE_GEN",
         "version": "02.07.01.62",
-    }, indent=4)
+    }, **multi), indent=4)
 
 
 def write_gcode_3mf(path, gcode_text, slug, s, info, pos, printing, name="toolpath"):
@@ -237,8 +297,12 @@ def write_gcode_3mf(path, gcode_text, slug, s, info, pos, printing, name="toolpa
                           "id": 1, "layer_height": float(s.get("layer_height", 0.2)),
                           "name": name}],
         "bed_type": "textured_plate",
-        "filament_colors": [s.get("filament_colour", "#FFFFFF")],
-        "filament_ids": [0], "first_extruder": 0, "is_seq_print": False,
+        "filament_colors": ([m.get("colour", "#FFFFFF") for m in s["materials"]]
+                            if len(s.get("materials") or []) > 1 else
+                            [s.get("filament_colour", "#FFFFFF")]),
+        "filament_ids": (list(range(len(s["materials"])))
+                         if len(s.get("materials") or []) > 1 else [0]),
+        "first_extruder": int(info.get("first_material", 0)), "is_seq_print": False,
         "nozzle_diameter": float(s.get("nozzle_diameter", 0.4)), "version": 2,
     })
     big = png_bytes(render_thumbnail(pos, printing, 512, "ISO"))

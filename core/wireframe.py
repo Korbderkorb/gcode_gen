@@ -749,6 +749,19 @@ def lattice_toolpath(points, s, values=None, progress=None):
     uniq = np.unique(keys)
     band = np.searchsorted(uniq, keys).astype(np.int64)
     tp.layer = np.maximum(np.maximum.accumulate(band) - 1, 0).astype(np.int32)
+    mv = (values or {}).get("material")
+    if mv is not None:
+        # the material of every path point: its input point's value (rounded),
+        # lift / duplicate points keep the one before (0.15)
+        mv = np.asarray(mv, float).reshape(-1)
+        src = np.asarray(r["source"], np.int64)
+        per = np.where(src >= 0, np.rint(mv[np.maximum(src, 0)]), -1).astype(np.int64)
+        last = int(per[per >= 0][0]) if (per >= 0).any() else 0
+        for i in range(len(per)):
+            if per[i] < 0:
+                per[i] = last
+            last = per[i]
+        tp.material = np.maximum(per, 0)
     used = sorted(k for k, v in (values or {}).items() if v is not None)
     status = r["status"]
     if used:

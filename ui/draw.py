@@ -106,12 +106,36 @@ def legend_range(v, mask):
     return lo, hi
 
 
+def material_palette(scene):
+    """(colours, names) of the Materials list (default colours without it)."""
+    from ..core.materials import DEFAULT_COLOURS
+    g = scene.gcg
+    if g.use_materials and len(g.materials):
+        cols = [tuple(m.colour) for m in g.materials]
+        names = [m.name or f"Material {i}" for i, m in enumerate(g.materials)]
+    else:
+        cols = [tuple(int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5)) for h in DEFAULT_COLOURS]
+        names = [f"Material {i}" for i in range(len(cols))]
+    return np.array(cols, np.float32), names
+
+
+def _materials_key(scene):
+    g = scene.gcg
+    if g.color_by != "MATERIAL":
+        return None
+    return tuple((tuple(round(c, 3) for c in m.colour), m.name) for m in g.materials) \
+        if g.use_materials else ()
+
+
 def segment_colours(scene, idx, pr_all):
     """Colour of each printed segment idx (arriving at point idx)."""
     g = scene.gcg
     tp = state.FINAL
     mode = g.color_by
     pal = np.array([c for _, _, c in FEATURES], np.float32)
+    if mode == "MATERIAL":
+        mp, _ = material_palette(scene)
+        return mp[np.clip(tp.material[idx], 0, len(mp) - 1)], ("MATERIAL", None, None)
     if mode == "FEATURE":
         return pal[np.clip(tp.feature[idx], 0, len(pal) - 1)], ("FEATURE", None, None)
     v = values(scene, mode)
@@ -487,12 +511,14 @@ def _key(scene):
     g = scene.gcg
     return (state.VERSION, g.color_by, g.layer_lo, g.layer_hi, g.layer_only,
             round(g.layer_progress, 4), g.show_travel, g.show_markers, g.show_collisions,
-            g.dim_lower, g.units, g.display, g.effect_index if g.color_by == "MASK" else -1)
+            g.dim_lower, g.units, g.display, g.effect_index if g.color_by == "MASK" else -1,
+            _materials_key(scene))
 
 
 def _tube_key(scene):
     g = scene.gcg
-    return (state.VERSION, g.color_by, g.units, g.effect_index if g.color_by == "MASK" else -1)
+    return (state.VERSION, g.color_by, g.units, g.effect_index if g.color_by == "MASK" else -1,
+            _materials_key(scene))
 
 
 def invalidate():
@@ -936,10 +962,14 @@ def _draw_legend(scene, g, x, ui, font):
         pf = set(np.unique(state.FINAL.feature[state.FINAL.printing()]).tolist())
         present = [(label, col) for i, (code, label, col) in enumerate(FEATURES)
                    if i in pf and code != "TRAVEL"]
+    elif leg and leg[0] == "MATERIAL":
+        cols, names = material_palette(bpy.context.scene)
+        pm = set(np.unique(state.FINAL.material[state.FINAL.printing()]).tolist())
+        present = [(names[i], tuple(cols[i])) for i in sorted(pm) if i < len(names)]
     line_h = 16 * ui
     leg_h = 0
     if leg:
-        leg_h = (len(present) * 15 * ui if leg[0] == "FEATURE" else 30 * ui) + 8 * ui
+        leg_h = (len(present) * 15 * ui if leg[0] in ("FEATURE", "MATERIAL") else 30 * ui) + 8 * ui
     y = 22 * ui + leg_h + line_h * (len(lines) - 1)
     for txt, col in lines:
         blf.color(font, *col)
@@ -951,7 +981,7 @@ def _draw_legend(scene, g, x, ui, font):
     sh = gpu.shader.from_builtin('UNIFORM_COLOR')
     y -= 4 * ui
     mode, a, b = leg
-    if mode == "FEATURE":
+    if mode in ("FEATURE", "MATERIAL"):
         for label, col in present:
             _rect(sh, x, y - 2 * ui, x + 12 * ui, y + 8 * ui, (*col, 1))
             blf.color(font, 0.85, 0.87, 0.92, 1)

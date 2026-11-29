@@ -166,8 +166,21 @@ FILAMENTS = {
     "PVA": (220, 220, 55, 55, 1.23, 0.5, 8.0),
     # not heated: no temperature commands are written; no flow limit
     "CLAY": (0, 0, 0, 0, 1.9, 0.0, 0.0),
+    # 0.15, values of BambuStudio's Generic PHA / PLA Wood profiles
+    "PHA": (220, 220, 55, 55, 1.24, 1.0, 6.0),
+    "PLA-WOOD": (220, 220, 55, 60, 1.21, 1.0, 18.0),
 }
-FILAMENT_LABELS = {"CLAY": "Clay / Paste"}
+FILAMENT_LABELS = {"CLAY": "Clay / Paste", "PLA-WOOD": "Wood-filled PLA"}
+# enum values stay fixed (saved files store the number): new types go last
+_FIL_NUM = {k: i for i, k in enumerate(("PLA", "PETG", "ABS", "ASA", "TPU", "PA", "PVA", "CLAY"))}
+_FIL_NUM.update({"CUSTOM": 8, "PHA": 9, "PLA-WOOD": 10})
+
+
+def filament_items(custom=True):
+    out = [(k, FILAMENT_LABELS.get(k, k), "", _FIL_NUM[k]) for k in FILAMENTS]
+    if custom:
+        out.append(("CUSTOM", "Custom", "", 8))
+    return out
 
 
 def _upd(kind):
@@ -247,6 +260,8 @@ class GCG_Effect(bpy.types.PropertyGroup):
         ("WIDTH", "Line Width", "Line width multiplier (extrusion follows)", "ARROW_LEFTRIGHT", 5),
         ("SMOOTH", "Smooth", "Relax the path where weighted", "MOD_SMOOTH", 6),
         ("OPEN", "Openings", "Leave the wall open where the pattern says", "MOD_WIREFRAME", 7),
+        ("MATERIAL", "Material", "Print in another material where the weight is high "
+                                 "(Slice Settings > Materials)", "MATERIAL", 8),
     ])
     # ---- where ----
     mask: EnumProperty(name="Where", update=EFFECTS, items=[
@@ -342,11 +357,52 @@ class GCG_Effect(bpy.types.PropertyGroup):
     tex_scale: FloatProperty(name="Texture Scale", default=0.05, min=1e-5, update=EFFECTS,
                              description="Texture coordinates per millimetre")
     threshold: FloatProperty(name="Threshold", default=0.5, min=0.0, max=1.0, update=EFFECTS)
+    material: IntProperty(name="Material", default=1, min=0, max=63, update=EFFECTS)
     min_gap: FloatProperty(name="Min Gap", default=5.0, min=0.0, update=EFFECTS,
                            description="Minimum path length between two pauses (mm)")
     confirm: BoolProperty(name="Wait for Confirmation", default=False, update=EFFECTS)
     iterations: IntProperty(name="Iterations", default=4, min=1, max=50, update=EFFECTS)
     show_expanded: BoolProperty(default=True)
+
+
+def _material_type_update(self, context):
+    v = FILAMENTS.get(self.type)
+    if v:
+        (self.nozzle_temp, self.nozzle_temp_first, self.bed_temp, self.bed_temp_first,
+         self.density, _fan, self.max_volumetric) = v
+    live.request("stats")
+
+
+def _material_update(self, context):
+    live.request("stats")
+
+
+class GCG_Material(bpy.types.PropertyGroup):
+    """One material of a multi-material print (Slice Settings > Materials)."""
+    name: StringProperty(name="Name", default="PLA", update=_material_update)
+    type: EnumProperty(name="Type", items=filament_items(False), update=_material_type_update)
+    colour: FloatVectorProperty(name="Colour", subtype='COLOR', size=3, min=0, max=1,
+                                default=(0.91, 0.91, 0.91), update=_material_update)
+    nozzle_temp: IntProperty(name="Nozzle °C", default=215, min=0, max=500, update=_material_update)
+    nozzle_temp_first: IntProperty(name="First Layer", default=220, min=0, max=500,
+                                   update=_material_update)
+    bed_temp: IntProperty(name="Bed °C", default=60, min=0, max=150, update=_material_update)
+    bed_temp_first: IntProperty(name="First Layer", default=65, min=0, max=150,
+                                update=_material_update)
+    density: FloatProperty(name="Density", default=1.24, min=0.5, max=3.0, update=_material_update)
+    max_volumetric: FloatProperty(name="Max Volumetric", default=21.0, min=0.0, max=200.0,
+                                  update=_material_update)
+    flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=_material_update)
+    tool: IntProperty(name="Nozzle", default=0, min=0, max=15, update=_material_update)
+
+
+class GCG_ToolDef(bpy.types.PropertyGroup):
+    """One nozzle / tool of the printer being edited."""
+    name: StringProperty(name="Name", default="T0")
+    offset_x: FloatProperty(name="Offset X", default=0.0)
+    offset_y: FloatProperty(name="Offset Y", default=0.0)
+    reach_from: FloatProperty(name="Reach X from", default=0.0)
+    reach_to: FloatProperty(name="to", default=0.0)
 
 
 class GCG_Heater(bpy.types.PropertyGroup):
@@ -390,8 +446,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("SCENE", "Scene Units", "Follow the scene's unit scale"),
         ("CM", "1 unit = 1 cm", ""), ("M", "1 unit = 1 m", "")])
     # ---------------------------------------------------------------- filament
-    filament: EnumProperty(name="Filament", update=_filament_update, items=[
-        (k, FILAMENT_LABELS.get(k, k), "") for k in FILAMENTS] + [("CUSTOM", "Custom", "")])
+    filament: EnumProperty(name="Filament", update=_filament_update, items=filament_items())
     filament_diameter: FloatProperty(name="Diameter", default=1.75, min=0.5, max=12.0, soft_max=3.5,
                                      update=STATS)
     filament_density: FloatProperty(name="Density", default=1.24, min=0.5, max=3.0, update=STATS,
@@ -653,6 +708,23 @@ class GCG_Settings(bpy.types.PropertyGroup):
     attr_pause: StringProperty(name="Pause Attribute", default="pause", update=SLICE)
     attr_travel: StringProperty(name="Travel Attribute", default="travel", update=SLICE)
     curve_speed_is_factor: BoolProperty(name="Speed Is Multiplier", default=True, update=SLICE)
+    # ---------------------------------------------------------------- materials (0.15)
+    use_materials: BoolProperty(name="Several Materials", default=False, update=EFFECTS)
+    materials: CollectionProperty(type=GCG_Material)
+    material_index: IntProperty(default=0)
+    attr_material: StringProperty(name="Material Attribute", default="material", update=SLICE)
+    material_order: EnumProperty(name="Order", update=STATS, items=[
+        ("LAYER", "Per Layer", "Every layer prints material by material, the loaded one first: "
+                               "the fewest changes (Shell and Solid)", "SORTSIZE", 0),
+        ("PATH", "Along the Path", "Changes where the material changes along the path, the "
+                                   "order stays as sliced (always so for wireframes and "
+                                   "lattices: their order is structural)", "CURVE_PATH", 1)])
+    material_merge: FloatProperty(name="Merge Islands", default=0.0, min=0.0, soft_max=50.0,
+                                  update=STATS)
+    flush_volume: FloatProperty(name="Purge Volume", default=300.0, min=0.0, soft_max=1000.0,
+                                update=STATS)
+    support_material: IntProperty(name="Support Material", default=-1, min=-1, max=63,
+                                  update=STATS)
     # ---------------------------------------------------------------- effects
     effects: CollectionProperty(type=GCG_Effect)
     effect_index: IntProperty(default=0)
@@ -669,6 +741,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("DISPLACE", "Displacement", "", "MOD_DISPLACE", 7),
         ("MASK", "Effect Mask", "Weight of the active effect", "MOD_MASK", 8),
         ("OVERHANG", "Overhang", "How much of each line hangs over the layer below", "MOD_SOLIDIFY", 9),
+        ("MATERIAL", "Material", "Which material each line prints in", "MATERIAL", 10),
     ])
     display: EnumProperty(name="Display", update=PREVIEW, items=[
         ("EXTRUSION", "Extrusions", "Lines as wide and tall as they print (like a slicer)", "MESH_CYLINDER", 0),
@@ -731,6 +804,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
     last_export: StringProperty(default="")
 
 
+def _toolchange():
+    from ..core import toolchange
+    return toolchange
+
+
 class GCG_PrinterEdit(bpy.types.PropertyGroup):
     """The printer being edited in the printer dialog (window manager, not
     saved in the .blend: printers live in their own file)."""
@@ -771,9 +849,28 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     temp_bed: FloatProperty(default=0.0)
     pause_gcode: StringProperty(name="Pause Command", default="",
                                 description="Empty = the firmware's default (M400 U1, M601, PAUSE...)")
+    # nozzles and material changes (0.15, core.toolchange)
+    tools_kind: EnumProperty(name="Nozzles", items=[
+        (k, label, desc, i) for i, (k, label, desc) in enumerate(_toolchange().KINDS)])
+    tools: CollectionProperty(type=GCG_ToolDef)
+    tools_source: StringProperty(default="generic")
+    tools_style: StringProperty(default="tcode")
+    tools_profile: StringProperty(name="Slicer Profile", default="")
+    change_text: PointerProperty(name="Change G-code", type=bpy.types.Text)
+    filament_changer: BoolProperty(name="Filament Changer per Nozzle", default=False)
+    idle: EnumProperty(name="Idle Nozzles", items=[
+        (k, label, desc, i) for i, (k, label, desc) in enumerate(_toolchange().IDLE)])
+    idle_lift: FloatProperty(name="Lifted by", default=0.0, min=0.0, max=50.0)
+    switch_time: FloatProperty(name="Switch Time", default=10.0, min=0.0, max=600.0)
+    change_time: FloatProperty(name="Change Time", default=60.0, min=0.0, max=1200.0)
+    apply_offsets: BoolProperty(name="Apply Offsets", default=False)
+    purge_x: FloatProperty(name="Purge X", default=5.0)
+    purge_y: FloatProperty(name="Purge Y", default=5.0)
+    standby_delta: FloatProperty(name="Standby", default=0.0, min=-300.0, max=0.0)
 
 
-CLASSES = (GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings, GCG_PrinterEdit)
+CLASSES = (GCG_Material, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
+           GCG_PrinterEdit)
 
 
 def register():

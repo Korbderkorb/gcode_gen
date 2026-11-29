@@ -455,6 +455,13 @@ def apply(base, effects, ch, report=None, zhop=None):
                 hit = keep
             ms = -1.0 if e.get("confirm", False) else max(amt, 0.0)
             tp.pause = np.where(hit, ms, tp.pause)
+        elif kind == "MATERIAL":
+            # where the weight (x pattern) reaches the threshold, the path
+            # prints in this material (0.15); later effects win
+            v = pattern(e, cur, ch, signed=False) if e.get("pattern", "CONSTANT") != "CONSTANT" \
+                else np.ones(len(m))
+            hit = (m * v) >= float(e.get("threshold", 0.5)) - 1e-9
+            tp.material = np.where(hit, int(e.get("material", 0)), tp.material)
         elif kind == "OPEN":
             v = pattern(e, cur, ch, signed=False)
             openings(tp, m * v, e, report)

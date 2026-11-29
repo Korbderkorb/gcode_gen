@@ -88,8 +88,12 @@ EXTRAS = {
     "bambu_p2s": {"model_id": "N7"},          # best known
     "bambu_a1_mini": {"model_id": "N1"},
     "bambu_a1": {"model_id": "N2S"},
-    "bambu_h2d": {"model_id": "O1D"},         # best known
+    # H2D: the bed both nozzles share (BambuStudio printable_area 0..350);
+    # each nozzle reaches only part of it (toolchange.BUILTIN areas)
+    "bambu_h2d": {"model_id": "O1D", "bed": (350, 320), "height": 325},
     "bambu_h2s": {"model_id": "O1S"},         # best known
+    "bambu_h2d_pro": {"model_id": "O1E"},
+    "bambu_h2c": {"model_id": "O1C2"},
 }
 
 # Printers missing from the shared registry. Kept here (not in the vendored
@@ -98,6 +102,18 @@ ADDED = {
     "bambu_p2s": {"label": "Bambu Lab P2S", "vendor": "Bambu Lab",
                   "bed": (256, 256), "height": 256, "firmware": "bambu",
                   "aliases": ["Bambu Lab P2S", "P2S"]},
+    # model ids and sizes from BambuStudio's machine profiles (02.05)
+    "bambu_h2d_pro": {"label": "Bambu Lab H2D Pro", "vendor": "Bambu Lab",
+                      "bed": (350, 320), "height": 325, "firmware": "bambu",
+                      "aliases": ["Bambu Lab H2D Pro", "H2D Pro"]},
+    "bambu_h2c": {"label": "Bambu Lab H2C", "vendor": "Bambu Lab",
+                  "bed": (330, 320), "height": 325, "firmware": "bambu",
+                  "aliases": ["Bambu Lab H2C", "H2C"]},
+    "generic_dual": {"label": "Generic dual-nozzle printer", "vendor": "Generic",
+                     "bed": (300, 300), "height": 300, "firmware": "marlin",
+                     "aliases": [],
+                     "tools": {"kind": "dual", "count": 2, "style": "tcode",
+                               "idle": "parked", "names": ["T0", "T1"]}},
     "generic_marlin": {"label": "Generic Marlin printer", "vendor": "Generic",
                        "bed": (220, 220), "height": 250, "firmware": "marlin",
                        "aliases": []},
@@ -179,6 +195,8 @@ def all_printers():
         q["exclude"] = ex.get("exclude", [])
         if "height" in ex:
             q["height"] = ex["height"]
+        if "bed" in ex:
+            q["bed"] = tuple(ex["bed"])
         q["builtin"] = True
         out[slug] = q
     for slug, u in USER.items():
@@ -208,7 +226,9 @@ USER_FIELDS = ("label", "vendor", "bed", "height", "firmware", "model_id", "excl
                "nozzle", "start_gcode", "end_gcode", "pause_gcode", "based_on",
                "start_source", "temps_in_start",
                # 0.7: bed shape and origin, extra heaters, start options
-               "shape", "origin", "heaters", "leveling", "prime", "progress", "imported_from")
+               "shape", "origin", "heaters", "leveling", "prime", "progress", "imported_from",
+               # 0.15: nozzles / tools and how materials change (core.toolchange)
+               "tools")
 
 
 def set_user_file(path):
@@ -301,6 +321,15 @@ def firmware(key):
 
 def is_bambu(slug):
     return get(slug)["firmware"] == "bambu"
+
+
+def tool_setup(slug):
+    """How this printer changes material (core.toolchange.setup_for): a
+    user printer based on a built-in one inherits its setup."""
+    from . import toolchange
+    p = get(slug)
+    base = slug if slug in toolchange.BUILTIN else p.get("based_on")
+    return toolchange.setup_for(p, base if base in toolchange.BUILTIN else slug)
 
 
 def detect_from_lines(lines):

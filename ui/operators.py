@@ -9,7 +9,7 @@ import numpy as np
 from bpy.props import EnumProperty, IntProperty, StringProperty
 
 from ..core import analysis, gcode, printers, threemf
-from . import bridge, draw, live, state
+from . import bridge, draw, live, props, state
 
 
 def _g(context):
@@ -466,6 +466,10 @@ PRESETS = [
     ("PAUSE_GROUP", "Pauses by Vertex Group", "Dwell where painted", "PAUSE"),
     ("ZWAVE", "Wavy Layers (Z)", "Non-planar: layers go up and down", "EMPTY_SINGLE_ARROW"),
     ("SMOOTH", "Smooth", "Relax a jagged path", "MOD_SMOOTH"),
+    ("MATERIAL_GROUP", "Material where Painted", "Print in another material where a vertex "
+                       "group (or, on a point cloud, an attribute) is painted", "MATERIAL"),
+    ("MATERIAL_HEIGHT", "Material by Height", "Print in another material above a height",
+     "SORTSIZE"),
 ]
 
 
@@ -537,11 +541,40 @@ class GCG_OT_effect_add(bpy.types.Operator):
                 e.type, e.pattern, e.amount, e.wave_along, e.count = "ZOFFSET", "WAVE", 0.15, "ANGLE", 6
             elif p == "SMOOTH":
                 e.type, e.amount = "SMOOTH", 0.0
+            elif p in ("MATERIAL_GROUP", "MATERIAL_HEIGHT"):
+                _material_effect(context, e, p)
             g.effect_index = len(g.effects) - 1
         finally:
             live.SUSPEND -= 1
         live.request("effects")
         return {'FINISHED'}
+
+
+def _material_effect(context, e, preset, index=None):
+    """A Material effect on every kind of line, for the active material
+    (the second one when the first is active: the first is the default)."""
+    g = _g(context)
+    e.type, e.threshold = "MATERIAL", 0.5
+    e.features = {it[0] for it in props.FEATURE_ITEMS}
+    if index is None:
+        index = g.material_index if g.material_index > 0 else min(1, max(len(g.materials) - 1, 0))
+    e.material = max(index, 0)
+    name = g.materials[e.material].name if e.material < len(g.materials) else f"{e.material}"
+    if preset == "MATERIAL_HEIGHT":
+        e.mask = "HEIGHT"
+        lo, hi = 0.0, 20.0
+        if state.FINAL is not None and len(state.FINAL.pos):
+            z = state.FINAL.pos[:, 2]
+            lo = hi = float((z.min() + z.max()) / 2)
+        e.z_from, e.z_to = lo, hi + 0.01
+        e.name = f"{name} above {lo:.0f} mm"
+    else:
+        src = g.source
+        if src is not None and src.type == 'POINTCLOUD':
+            e.mask, e.mask_name = "ATTRIBUTE", g.attr_material
+        else:
+            e.mask, e.mask_name = "VGROUP", _first_group(context)
+        e.name = f"{name} where painted"
 
 
 def _new_empty(context, name):
@@ -559,6 +592,168 @@ def _new_empty(context, name):
     em.location = loc
     context.scene.collection.objects.link(em)
     return em
+
+
+# --------------------------------------------------------------------------
+# Materials (0.15)
+# --------------------------------------------------------------------------
+
+def _hex_rgb(h):
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+
+
+class GCG_OT_material_add(bpy.types.Operator):
+    """Add a material. The first one takes the filament of 1 Printer > Filament; a new one
+    goes on the next free nozzle of a printer with several"""
+    bl_idname = "gcg.material_add"
+    bl_label = "Add Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from ..core.materials import DEFAULT_COLOURS
+        g = _g(context)
+        live.SUSPEND += 1
+        try:
+            n = len(g.materials)
+            m = g.materials.add()
+            if n == 0:
+                m.type = g.filament if g.filament in props.FILAMENTS else "PLA"
+                m.colour = tuple(g.filament_colour)
+            else:
+                m.type = "PETG" if n == 1 else "PLA"
+                m.colour = _hex_rgb(DEFAULT_COLOURS[n % len(DEFAULT_COLOURS)])
+            props._material_type_update(m, context)
+            m.name = props.FILAMENT_LABELS.get(m.type, m.type) + (f" {n + 1}" if n > 1 else "")
+            setup = printers.tool_setup(g.printer_slug)
+            used = {x.tool for x in g.materials if x != m}
+            free = [t for t in range(setup["count"]) if t not in used]
+            m.tool = free[0] if free and setup["count"] > 1 else 0
+            g.material_index = n
+            g.use_materials = True
+        finally:
+            live.SUSPEND -= 1
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_material_remove(bpy.types.Operator):
+    """Remove the active material. Material effects that point at a later material move
+    down by one"""
+    bl_idname = "gcg.material_remove"
+    bl_label = "Remove Material"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return len(_g(context).materials) > 0
+
+    def execute(self, context):
+        g = _g(context)
+        i = g.material_index
+        live.SUSPEND += 1
+        try:
+            g.materials.remove(i)
+            for e in g.effects:
+                if e.type == "MATERIAL" and e.material > i:
+                    e.material -= 1
+            if g.support_material > i:
+                g.support_material -= 1
+            elif g.support_material == i:
+                g.support_material = -1
+            g.material_index = max(min(i, len(g.materials) - 1), 0)
+        finally:
+            live.SUSPEND -= 1
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_material_move(bpy.types.Operator):
+    """Move the active material up or down (its number changes: Material effects follow it)"""
+    bl_idname = "gcg.material_move"
+    bl_label = "Move Material"
+    bl_options = {'REGISTER', 'UNDO'}
+    direction: EnumProperty(items=[("UP", "Up", ""), ("DOWN", "Down", "")])
+
+    def execute(self, context):
+        g = _g(context)
+        i = g.material_index
+        j = i - 1 if self.direction == "UP" else i + 1
+        if not (0 <= j < len(g.materials)):
+            return {'CANCELLED'}
+        live.SUSPEND += 1
+        try:
+            g.materials.move(i, j)
+            for e in g.effects:
+                if e.type == "MATERIAL":
+                    if e.material == i:
+                        e.material = j
+                    elif e.material == j:
+                        e.material = i
+            if g.support_material in (i, j):
+                g.support_material = j if g.support_material == i else i
+            g.material_index = j
+        finally:
+            live.SUSPEND -= 1
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_material_effect(bpy.types.Operator):
+    """Add a Material effect for the active material to 5 Modify Path: where it prints"""
+    bl_idname = "gcg.material_effect"
+    bl_label = "Where it Prints"
+    bl_options = {'REGISTER', 'UNDO'}
+    preset: EnumProperty(items=[("MATERIAL_GROUP", "Where Painted", "A vertex group (point "
+                                 "cloud: an attribute) says where"),
+                                ("MATERIAL_HEIGHT", "By Height", "Above a height")])
+
+    def execute(self, context):
+        g = _g(context)
+        live.SUSPEND += 1
+        try:
+            e = g.effects.add()
+            e.uid = uuid.uuid4().hex[:8]
+            _material_effect(context, e, self.preset, g.material_index)
+            g.effect_index = len(g.effects) - 1
+        finally:
+            live.SUSPEND -= 1
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_idle_check(bpy.types.Operator):
+    """Check the nozzles that are not printing against what is printed already (they sit
+    beside the active one: tall struts can be hit). Wireframes and lattices"""
+    bl_idname = "gcg.idle_check"
+    bl_label = "Check Idle Nozzles"
+
+    @classmethod
+    def poll(cls, context):
+        return state.FINAL is not None
+
+    def execute(self, context):
+        from ..core import materials, wireframe
+        g = _g(context)
+        s = bridge.settings(context.scene)
+        if not s.get("materials"):
+            self.report({'WARNING'}, "Several Materials is off")
+            return {'CANCELLED'}
+        setup, _ = bridge.material_setup(g)
+        tp, mats = materials.prepare(state.FINAL, s)
+        profile, _ = wireframe.parse_profile(s.get("nozzle_profile") or [])
+        hits, first, pts = materials.idle_collisions(tp, mats, setup, profile)
+        state.IDLE_CHECK = {"hits": hits, "first": first, "points": pts,
+                            "idle": setup.get("idle"), "count": setup["count"]}
+        draw.invalidate()
+        bridge.redraw()
+        if setup["count"] < 2 or setup.get("idle") == "parked":
+            self.report({'INFO'}, "The idle nozzles are parked (or there is one): nothing to hit")
+        elif hits:
+            self.report({'WARNING'}, f"{hits} spot(s) where an idle nozzle hits the print "
+                                     f"(first at point {first})")
+        else:
+            self.report({'INFO'}, "No idle nozzle hits the print")
+        return {'FINISHED'}
 
 
 class GCG_OT_effect_remove(bpy.types.Operator):
@@ -884,7 +1079,161 @@ def _fill_edit(wm, slug, as_new):
             setattr(e, which + "_text", tb)
         else:
             setattr(e, which + "_text", None)
+    _fill_tools(e, slug, as_new)
     e["pending"] = False
+
+
+def _fill_tools(e, slug, as_new):
+    """The editor's nozzle fields from the printer's tool setup."""
+    import json
+    st = printers.tool_setup(slug)
+    e.tools_kind = st["kind"]
+    e.tools_source = st.get("source") or "generic"
+    e.tools_style = st.get("style") or "tcode"
+    e.tools_profile = st.get("profile") or ""
+    e.filament_changer = bool(st.get("filament_changer"))
+    e.idle = st.get("idle", "parked")
+    e.idle_lift = float(st.get("idle_lift", 0.0))
+    e.switch_time = float(st.get("switch_time", 10.0))
+    e.change_time = float(st.get("change_time", 60.0))
+    e.apply_offsets = bool(st.get("apply_offsets"))
+    px, py = (st.get("purge_xy") or [5.0, 5.0])[:2]
+    e.purge_x, e.purge_y = float(px), float(py)
+    e.standby_delta = float(st.get("standby_delta", 0.0))
+    e.tools.clear()
+    for i in range(st["count"]):
+        d = e.tools.add()
+        d.name = st["names"][i]
+        d.offset_x, d.offset_y = st["offsets"][i]
+        a = st["areas"][i]
+        d.reach_from, d.reach_to = (a if a else (0.0, 0.0))
+    name = f"GCG Change - {e.label}"
+    own = st.get("change_gcode") if st.get("source") in ("sliced", "user") else None
+    if own:
+        tb = bpy.data.texts.get(name) or bpy.data.texts.new(name)
+        tb.clear()
+        tb.write(own)
+        e.change_text = tb
+    else:
+        e.change_text = None
+    e["tools_config"] = json.dumps(st.get("config") or {}) if st.get("source") == "sliced" else ""
+    sliced = st.get("source") == "sliced"
+    e["tools_start"] = (st.get("start_gcode") or "") if sliced else ""
+    e["tools_end"] = (st.get("end_gcode") or "") if sliced else ""
+
+
+def _tools_fields(e):
+    """The editor's nozzle fields as the printer's 'tools' field."""
+    import json
+    kind = e.tools_kind
+    n = 1 if kind in ("single", "filament") else max(len(e.tools), 2)
+    names, offs, areas = [], [], []
+    for i in range(n):
+        d = e.tools[i] if i < len(e.tools) else None
+        names.append(d.name if d else f"T{i}")
+        offs.append([d.offset_x, d.offset_y] if d else [0.0, 0.0])
+        areas.append([d.reach_from, d.reach_to] if d and d.reach_to > d.reach_from else None)
+    src = e.tools_source
+    out = {"kind": kind, "count": n, "style": e.tools_style, "source": src,
+           "profile": e.tools_profile.strip() or None, "names": names, "offsets": offs,
+           "areas": areas, "idle": e.idle, "idle_lift": e.idle_lift,
+           "switch_time": e.switch_time, "change_time": e.change_time,
+           "apply_offsets": e.apply_offsets, "filament_changer": e.filament_changer,
+           "purge_xy": [e.purge_x, e.purge_y], "standby_delta": e.standby_delta}
+    if e.change_text is not None and e.change_text.as_string().strip():
+        out["change_gcode"] = e.change_text.as_string()
+        if src not in ("sliced",):
+            out["source"] = "user"
+    else:
+        out["change_gcode"] = None
+    if out["source"] == "sliced":
+        try:
+            out["config"] = json.loads(e.get("tools_config") or "{}")
+        except ValueError:
+            out["config"] = {}
+        out["start_gcode"] = e.get("tools_start") or None
+        out["end_gcode"] = e.get("tools_end") or None
+    return out
+
+
+class GCG_OT_printer_tool_add(bpy.types.Operator):
+    """Add a nozzle / tool to the printer"""
+    bl_idname = "gcg.printer_tool_add"
+    bl_label = "Add Nozzle"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        e = context.window_manager.gcg_printer
+        d = e.tools.add()
+        d.name = f"T{len(e.tools) - 1}"
+        if e.tools_kind in ("single", "filament"):
+            e.tools_kind = "dual" if len(e.tools) == 2 else "changer"
+        elif len(e.tools) > 2:
+            e.tools_kind = "changer"
+        e["pending"] = True
+        bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+        return {'FINISHED'}
+
+
+class GCG_OT_printer_tool_remove(bpy.types.Operator):
+    """Remove this nozzle / tool"""
+    bl_idname = "gcg.printer_tool_remove"
+    bl_label = "Remove Nozzle"
+    bl_options = {'INTERNAL'}
+    index: IntProperty(default=0)
+
+    def execute(self, context):
+        e = context.window_manager.gcg_printer
+        if 0 <= self.index < len(e.tools) and len(e.tools) > 1:
+            e.tools.remove(self.index)
+        if len(e.tools) == 2 and e.tools_kind == "changer":
+            e.tools_kind = "dual"
+        e["pending"] = True
+        bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+        return {'FINISHED'}
+
+
+class GCG_OT_printer_tools_source(bpy.types.Operator):
+    """Where the material change G-code comes from"""
+    bl_idname = "gcg.printer_tools_source"
+    bl_label = "Change G-code Source"
+    bl_options = {'INTERNAL'}
+    source: EnumProperty(items=[
+        ("SLICER", "From the Slicer on this Computer", "Bambu Studio's or PrusaSlicer's own "
+                                                       "template for this printer"),
+        ("GENERIC", "Generic", "A plain T-command change (any Marlin / Klipper / RRF "
+                               "multi-tool printer; not tested on yours)")])
+
+    def execute(self, context):
+        from ..core import toolchange
+        e = context.window_manager.gcg_printer
+        if self.source == "GENERIC":
+            e.tools_source, e.tools_style = "generic", "tcode"
+            e.change_text = None
+        else:
+            slug = _g(context).printer_slug if not e.is_new else (e.get("based_on_slug") or "")
+            b = toolchange.BUILTIN.get(e.slug or slug) or toolchange.BUILTIN.get(slug) or {}
+            prof = e.tools_profile.strip() or b.get("profile") or ""
+            style = b.get("style") or ("bambu" if e.firmware == "bambu" else "prusa")
+            if not prof:
+                self.report({'ERROR'}, "Type the slicer's machine profile name (e.g. 'Bambu Lab "
+                                       "H2D 0.4 nozzle') or take it from a sliced file")
+                bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+                return {'CANCELLED'}
+            e.tools_profile = prof
+            e.tools_style = style
+            e.tools_source = "bambu_studio" if style == "bambu" else "prusa_slicer"
+            e.change_text = None
+            st, note = toolchange.resolve_templates(
+                {**toolchange.DEFAULTS, "kind": e.tools_kind, "count": max(len(e.tools), 1),
+                 "source": e.tools_source, "profile": prof, "style": style})
+            if not st.get("change_gcode"):
+                self.report({'ERROR'}, note)
+            else:
+                self.report({'INFO'}, f"Change G-code: {note}")
+        e["pending"] = True
+        bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
+        return {'FINISHED'}
 
 
 def _heater_defs(e):
@@ -1035,6 +1384,7 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
             row = lay.row(align=True)
             row.prop(e, "ex_y0")
             row.prop(e, "ex_y1")
+        _draw_tools(lay, e)
         box = lay.box()
         box.label(text="Start / end G-code", icon='TEXT')
         verified = e.start_text is not None and e.end_text is not None
@@ -1066,6 +1416,7 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
         wm = context.window_manager
         e = wm.gcg_printer
         from . import props
+        bridge._SETUP.clear()
         slug = e.slug if (e.slug and not e.is_new) else printers.new_slug(e.label)
         fields = {
             "label": e.label.strip() or "My Printer", "vendor": e.vendor.strip() or "My Printers",
@@ -1088,6 +1439,7 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
             "progress": e.progress,
             "heaters": _heater_defs(e),
             "imported_from": e.get("imported_from") or None,
+            "tools": _tools_fields(e),
         }
         if e.is_new:
             fields["based_on"] = _g(context).printer_slug
@@ -1103,6 +1455,79 @@ class GCG_OT_printer_dialog(bpy.types.Operator):
         draw.invalidate()
         self.report({'INFO'}, f"Saved printer '{fields['label']}'")
         return {'FINISHED'}
+
+
+def _draw_tools(lay, e):
+    """The printer editor's box: nozzles and how materials change."""
+    from ..core import toolchange
+    box = lay.box()
+    box.label(text="Nozzles & material changes", icon='MATERIAL')
+    box.row().prop(e, "tools_kind", expand=True)
+    kind = e.tools_kind
+    if kind in ("dual", "changer"):
+        r = box.row()
+        r.label(text="Nozzle")
+        r.label(text="Offset X / Y (mm)")
+        r.label(text="Reaches X from / to")
+        for i, d in enumerate(e.tools):
+            r = box.row(align=True)
+            r.prop(d, "name", text="")
+            r.prop(d, "offset_x", text="")
+            r.prop(d, "offset_y", text="")
+            r.prop(d, "reach_from", text="")
+            r.prop(d, "reach_to", text="")
+            r.operator("gcg.printer_tool_remove", text="", icon='X').index = i
+        r = box.row(align=True)
+        r.operator("gcg.printer_tool_add", icon='ADD')
+        r.prop(e, "apply_offsets")
+        box.prop(e, "filament_changer")
+        r = box.row(align=True)
+        r.prop(e, "idle", text="Idle")
+        if e.idle == "lifted":
+            r.prop(e, "idle_lift")
+        box.label(text="Reach both 0 = the whole bed. The firmware usually applies the offsets.",
+                  icon='INFO')
+    if kind != "single":
+        r = box.row(align=True)
+        if kind != "filament" or e.filament_changer:
+            r.prop(e, "change_time")
+        if kind in ("dual", "changer"):
+            r.prop(e, "switch_time")
+        # where the change G-code comes from
+        src = e.tools_source
+        if e.change_text is not None and e.change_text.as_string().strip():
+            how = ("taken from a sliced file" if src == "sliced" else "your own template")
+            box.label(text=f"Change G-code: {how}", icon='CHECKMARK')
+        elif src in ("bambu_studio", "prusa_slicer"):
+            app = "Bambu Studio" if src == "bambu_studio" else "PrusaSlicer"
+            found = (toolchange.bambu_profiles_dir() if src == "bambu_studio"
+                     else toolchange.prusa_ini())
+            r = box.row()
+            r.alert = not found
+            r.label(text=(f"Change G-code: {app}'s profile" if found else
+                          f"{app} not found on this computer: take the G-code from a "
+                          f"sliced file"), icon='CHECKMARK' if found else 'ERROR')
+            box.prop(e, "tools_profile")
+            if found:
+                box.label(text=f"Several materials: start and end from {app}'s profile too",
+                          icon='INFO')
+        else:
+            box.label(text="Change G-code: generic T-command (not tested on this printer)",
+                      icon='INFO')
+            if kind == "filament":
+                r = box.row(align=True)
+                r.prop(e, "purge_x")
+                r.prop(e, "purge_y")
+            else:
+                box.prop(e, "standby_delta")
+        r = box.row(align=True)
+        r.operator("gcg.printer_tools_source", text="From the Slicer", icon='IMPORT').source = "SLICER"
+        r.operator("gcg.printer_tools_source", text="Generic", icon='LOOP_BACK').source = "GENERIC"
+        r = box.row(align=True)
+        r.prop(e, "change_text", text="Own")
+        r.operator("gcg.printer_open_text", text="", icon='WINDOW').which = "CHANGE"
+        box.label(text="'Take from a Sliced File' below also takes the change G-code of a "
+                       "multi-material file", icon='INFO')
 
 
 class GCG_OT_printer_take_gcode(bpy.types.Operator):
@@ -1138,10 +1563,65 @@ class GCG_OT_printer_take_gcode(bpy.types.Operator):
         e.temp_bed = float(got["bed"] or 0.0)
         if got.get("bambu"):
             e.firmware = "bambu"
+        msg = f"Start: {len(got['start'])} lines, end: {len(got['end'])} lines"
+        try:
+            tc = _take_tools(e, self.filepath, lines)
+            if tc:
+                msg += "; " + tc
+        except Exception as ex:          # the start/end are still taken
+            msg += f"; material change not read: {ex}"
         e["pending"] = True
-        self.report({'INFO'}, f"Start: {len(got['start'])} lines, end: {len(got['end'])} lines")
+        self.report({'INFO'}, msg)
         bpy.ops.gcg.printer_dialog('INVOKE_DEFAULT')
         return {'FINISHED'}
+
+
+def _take_tools(e, path, lines):
+    """Nozzles, templates and their variables from a sliced file into the
+    printer editor. Returns what was found (text) or ''."""
+    import json
+    from ..core import toolchange
+    proj = None
+    if path.lower().endswith(".3mf"):
+        try:
+            with zipfile.ZipFile(path) as z:
+                if "Metadata/project_settings.config" in z.namelist():
+                    proj = json.loads(z.read("Metadata/project_settings.config"))
+        except Exception:
+            proj = None
+    got = toolchange.extract_from_file(lines, proj)
+    if not got.get("change_gcode"):
+        return ""
+    e.tools_source = "sliced"
+    e.tools_style = got.get("style") or e.tools_style
+    kind = got.get("kind")
+    if kind:
+        e.tools_kind = kind
+    n = int(got.get("count") or (1 if kind in ("single", "filament", None) else 2))
+    if kind in ("dual", "changer"):
+        while len(e.tools) < n:
+            d = e.tools.add()
+            d.name = f"T{len(e.tools) - 1}"
+        while len(e.tools) > n:
+            e.tools.remove(len(e.tools) - 1)
+        for i, a in enumerate(got.get("areas") or []):
+            if a and i < len(e.tools):
+                e.tools[i].reach_from, e.tools[i].reach_to = a
+        e.filament_changer = e.tools_style == "bambu"
+    for k in ("switch_time", "change_time", "idle_lift"):
+        if k in got:
+            setattr(e, k, float(got[k]))
+    if got.get("idle"):
+        e.idle = got["idle"]
+    name = f"GCG Change - {e.label or 'printer'}"
+    tb = bpy.data.texts.get(name) or bpy.data.texts.new(name)
+    tb.clear()
+    tb.write(got["change_gcode"])
+    e.change_text = tb
+    e["tools_config"] = json.dumps(got.get("config") or {}, default=str)
+    e["tools_start"] = got.get("start_gcode") or ""
+    e["tools_end"] = got.get("end_gcode") or ""
+    return f"material change: {', '.join(got['found'])}"
 
 
 class GCG_OT_printer_open_text(bpy.types.Operator):
@@ -1149,10 +1629,26 @@ class GCG_OT_printer_open_text(bpy.types.Operator):
     the Edit Printer button (your edits are kept)"""
     bl_idname = "gcg.printer_open_text"
     bl_label = "Edit G-code in a Window"
-    which: EnumProperty(items=[("START", "Start", ""), ("END", "End", "")])
+    which: EnumProperty(items=[("START", "Start", ""), ("END", "End", ""), ("CHANGE", "Change", "")])
 
     def execute(self, context):
         e = context.window_manager.gcg_printer
+        if self.which == "CHANGE":
+            from ..core import toolchange
+            tb = e.change_text
+            if tb is None:
+                tb = bpy.data.texts.get(f"GCG Change - {e.label or 'printer'}") or \
+                    bpy.data.texts.new(f"GCG Change - {e.label or 'printer'}")
+                if not tb.as_string().strip():
+                    st, _ = toolchange.resolve_templates(
+                        printers.tool_setup(_g(context).printer_slug))
+                    tb.write(st.get("change_gcode") or toolchange.GENERIC_TOOLCHANGE)
+                e.change_text = tb
+                if e.tools_source not in ("sliced",):
+                    e.tools_source = "user"
+            e["pending"] = True
+            open_text_window(context, tb)
+            return {'FINISHED'}
         attr = "start_text" if self.which == "START" else "end_text"
         tb = getattr(e, attr)
         if tb is None:
@@ -1490,8 +1986,19 @@ class GCG_OT_export(bpy.types.Operator):
             return {'CANCELLED'}
         s = bridge.settings(sc)
         slug = g.printer_slug
+        mats = s.get("materials") or []
+        multi = len(mats) > 1
+        if multi and g.export_mode != "GEOMETRY":
+            ms = state.MATERIAL_STATS or {}
+            for prob in ms.get("setup_problems") or []:
+                self.report({'ERROR'}, prob)
+                return {'CANCELLED'}
         try:
-            if g.export_mode == "GEOMETRY":
+            if multi and g.export_mode == "REFERENCE":
+                path, msg = self._multi_reference(context, fin, s, slug)
+                if path is None:
+                    return {'CANCELLED'}
+            elif g.export_mode == "GEOMETRY":
                 path = output_path(context, ".gcode")
                 with open(path, "w", newline="\n") as f:
                     f.write(gcode.write_geometry(fin, s))
@@ -1514,7 +2021,11 @@ class GCG_OT_export(bpy.types.Operator):
                 for w in report.get("warnings", [])[:4]:
                     self.report({'WARNING'}, w)
             else:
+                if multi:
+                    s["material_setup"] = bridge.material_setup(g)[0]
                 text, info = gcode.emit_standalone(fin, s, slug)
+                if multi:
+                    self._multi_report(context, info)
                 if printers.is_bambu(slug) and g.gcode_3mf:
                     path = output_path(context, ".gcode.3mf")
                     threemf.write_gcode_3mf(path, text, slug, s, info, fin.pos, fin.printing(),
@@ -1531,9 +2042,82 @@ class GCG_OT_export(bpy.types.Operator):
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
+        if multi and g.export_mode == "GEOMETRY":
+            self.report({'WARNING'}, "The geometry file carries no materials: use Standalone or "
+                                     "Reference File for a multi-material print")
         g.last_export = path
         self.report({'INFO'}, msg)
         return {'FINISHED'}
+
+    def _multi_report(self, context, info):
+        mi = info.get("materials") or {}
+        for w in info.get("warnings", [])[:4]:
+            self.report({'WARNING'}, w)
+        g = _g(context)
+        if g.mode in ("WIRE_RINGS", "WIRE_LATTICE", "CURVE"):
+            from ..core import materials, wireframe
+            setup = bridge.material_setup(g)[0]
+            if setup["count"] > 1 and setup.get("idle") != "parked":
+                s = bridge.settings(context.scene)
+                prof, _ = wireframe.parse_profile(s.get("nozzle_profile") or [])
+                hits, first, pts = materials.idle_collisions(info["toolpath"], s["materials"],
+                                                             setup, prof)
+                state.IDLE_CHECK = {"hits": hits, "first": first, "points": pts,
+                                    "idle": setup.get("idle"), "count": setup["count"]}
+                if hits:
+                    self.report({'WARNING'}, f"{hits} spot(s) where an idle nozzle hits the print "
+                                             "(see Materials)")
+        self.report({'INFO'}, f"{mi.get('changes', 0)} material change(s), "
+                              f"+{gcode.format_duration(mi.get('time_s', 0))}, "
+                              f"{mi.get('purge_g', 0):.1f} g purged")
+
+    def _multi_reference(self, context, fin, s, slug):
+        """Reference File with several materials: the reference's own start,
+        end and material change (its templates and settings) on the whole
+        path, written by GCODE GEN (the merger takes one material)."""
+        import json
+        from ..core import toolchange
+        g = _g(context)
+        ref = bpy.path.abspath(g.reference_path)
+        if not ref or not os.path.exists(ref):
+            self.report({'ERROR'}, "Pick a reference file first")
+            return None, None
+        lines = _read_reference_lines(ref)
+        proj = None
+        if ref.lower().endswith(".3mf"):
+            with zipfile.ZipFile(ref) as z:
+                if "Metadata/project_settings.config" in z.namelist():
+                    proj = json.loads(z.read("Metadata/project_settings.config"))
+        got = toolchange.extract_from_file(lines, proj)
+        setup = dict(bridge.material_setup(g)[0])
+        if got.get("change_gcode"):
+            setup.update({k: v for k, v in got.items() if k not in ("found",) and v is not None})
+            setup["source"] = "sliced"
+            setup = toolchange.setup_for({"tools": setup}, None)
+        else:
+            self.report({'WARNING'}, "The reference holds no material change: the printer's own "
+                                     "is used")
+        s["material_setup"] = setup
+        # the reference's start / end when it has no templates for them
+        if not setup.get("start_gcode"):
+            se = printers.extract_start_end(lines)
+            s["start_gcode_override"] = "\n".join(se["start"])
+            s["end_gcode_override"] = "\n".join(se["end"])
+        text, info = gcode.emit_standalone(fin, s, slug)
+        self._multi_report(context, info)
+        if ref.lower().endswith(".3mf") and printers.is_bambu(slug):
+            path = output_path(context, ".gcode.3mf")
+            threemf.write_gcode_3mf(path, text, slug, s, info, info["toolpath"].pos,
+                                    info["toolpath"].printing(),
+                                    g.source.name if g.source else "toolpath")
+        else:
+            path = output_path(context, ".gcode")
+            with open(path, "w", newline="\n") as f:
+                f.write(text)
+        state.LAST_EXPORT = {"path": path, "info": info}
+        return path, (f"{len(s['materials'])} materials with {os.path.basename(ref)}'s own "
+                      f"changes: {path} ({gcode.format_duration(info['time_s'])}, "
+                      f"{info['filament_g']:.1f} g)")
 
 
 class GCG_OT_export_mesh_3mf(bpy.types.Operator):
@@ -1696,7 +2280,11 @@ CLASSES = (GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_
            GCG_OT_copy_weights, GCG_OT_select_toolpath, GCG_OT_hide_toolpath,
            GCG_OT_load_reference, GCG_OT_edit_gcode, GCG_OT_export, GCG_OT_export_mesh_3mf,
            GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_view_bed, GCG_OT_texture_new,
-           GCG_OT_texture_show)
+           GCG_OT_texture_show,
+           # 0.15: several materials, nozzles of the printer
+           GCG_OT_material_add, GCG_OT_material_remove, GCG_OT_material_move,
+           GCG_OT_material_effect, GCG_OT_idle_check, GCG_OT_printer_tool_add,
+           GCG_OT_printer_tool_remove, GCG_OT_printer_tools_source)
 
 
 def register():

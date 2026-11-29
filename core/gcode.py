@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 
 def line_area(w, h):
@@ -408,11 +408,112 @@ def merge_reference(tp, s, reference, out_path, overrides=None):
 # 3. Standalone G-code
 # --------------------------------------------------------------------------
 
+def first_layer_bbox(tp, ox=0.0, oy=0.0):
+    """((x0, y0), (x1, y1)) of the lowest printed layer, machine coordinates."""
+    pr = tp.printing()
+    if not pr.any():
+        return ((0.0, 0.0), (0.0, 0.0))
+    lay = tp.layer[pr]
+    P = tp.pos[pr][lay == lay.min()]
+    lo, hi = P.min(axis=0), P.max(axis=0)
+    return ((float(lo[0] - ox), float(lo[1] - oy)), (float(hi[0] - ox), float(hi[1] - oy)))
+
+
+class MultiMaterial:
+    """The material changes of one export (s['materials'], two or more):
+    where they go, their G-code from the printer's templates, the start and
+    end for several materials."""
+
+    def __init__(self, tp, s, slug, mats, nl):
+        from . import materials, toolchange
+        p = printers.get(slug)
+        raw = s.get("material_setup") or printers.tool_setup(slug)
+        self.setup, self.source_note = toolchange.resolve_templates(raw, p["label"])
+        self.mats = mats
+        self.plan = materials.plan(tp)
+        self.at = {k: (a, b) for k, a, b in self.plan}
+        self.first = materials.first_material(tp)
+        ox, oy = machine_offset(s)
+        # the first material every nozzle prints (Bambu starts heat them)
+        pr = tp.printing()
+        first_by_tool = {}
+        seen = []
+        if pr.any():
+            mp = tp.material[pr]
+            _, first_idx = np.unique(mp, return_index=True)
+            seen = [int(mp[k]) for k in sorted(first_idx)]
+        for j in seen:
+            first_by_tool.setdefault(int(mats[j].get("tool", 0)), j)
+        sx = dict(s, first_material=self.first, layer_count=nl,
+                  first_layer_bbox=first_layer_bbox(tp, ox, oy), first_by_tool=first_by_tool,
+                  max_print_z=float(tp.pos[pr, 2].max()) if pr.any() else 0.0)
+        self.base = toolchange.base_variables(self.setup, mats, sx,
+                                              self.setup.get("model") or p["label"])
+        self.loaded = {int(mats[self.first].get("tool", 0)): self.first}
+        self.count = 0
+        self.missing = set()
+        self.flush = float(s.get("flush_volume", 300.0))
+        self.retract = float(s.get("retract_length", 0.8))
+        self.toolchange = toolchange
+        self.started_from_template = False
+
+    def start(self, fallback, bambu, sliced):
+        """Start lines: the printer's multi-material start template where
+        it has one (Bambu Studio / PrusaSlicer profile or sliced file),
+        else its own start with the first material selected."""
+        st = self.setup
+        if st.get("start_gcode") and st.get("source") in ("bambu_studio", "prusa_slicer", "sliced"):
+            lines, miss = self.toolchange.render_start_end(st, self.base, "start")
+            self.missing |= {f"start: {m}" for m in miss}
+            self.started_from_template = True
+            return lines
+        out = list(fallback)
+        f = self.first
+        if bambu and sliced:
+            # a start sliced with another AMS slot: load the first material
+            import re
+            out = [re.sub(r"^(\s*M62[01]\s+S)\d+(A)", rf"\g<1>{f}\2", l) for l in out]
+            out = [re.sub(r"^(\s*)T\d+(\s*(;.*)?)$", rf"\g<1>T{f}\2", l)
+                   if not re.match(r"^\s*T(255|1000|65535|65279)\b", l) else l for l in out]
+        elif st["kind"] != "single" and not bambu:
+            ti = self.toolchange.template_index(st, self.mats, f)
+            out.append(f"T{ti} ; first material: {self.mats[f]['name']}")
+            t = int(round(self.mats[f]["nozzle_temp_first"]))
+            if t > 0:
+                out.append(f"M109 S{t}")
+        return out
+
+    def change(self, prev, nxt, ctx):
+        tool = int(self.mats[nxt].get("tool", 0))
+        ctx = dict(ctx, count=self.count,
+                   purge_mm3=self.toolchange.purge_volume(self.setup, self.mats, self.loaded,
+                                                          prev, nxt, self.flush))
+        lines, miss = self.toolchange.render_change(self.setup, self.base, self.mats, prev, nxt, ctx)
+        self.missing |= {f"change: {m}" for m in miss}
+        self.count += 1
+        self.loaded[tool] = nxt
+        return lines
+
+    def end(self, fallback, max_z):
+        st = self.setup
+        if st.get("end_gcode") and st.get("source") in ("bambu_studio", "prusa_slicer", "sliced"):
+            lines, miss = self.toolchange.render_start_end(
+                st, self.base, "end", {"max_layer_z": max_z, "layer_z": max_z})
+            self.missing |= {f"end: {m}" for m in miss}
+            return lines
+        return fallback
+
+
 def emit_standalone(tp, s, slug):
-    """Complete G-code for printer 'slug'. Returns (text, info)."""
+    """Complete G-code for printer 'slug'. Returns (text, info). With two or
+    more s['materials'] the path is prepared for them (core.materials) and
+    every change gets the printer's change G-code."""
+    from . import materials as mm
     p = printers.get(slug)
     fw = p["firmware"]
     bambu = fw == "bambu"
+    tp, mats = mm.prepare(tp, s)
+    multi = mats is not None and len(mats) > 1
     seg = segments(tp, s)
     est = estimate(tp, s, seg)
     n = len(tp.pos)
@@ -421,6 +522,12 @@ def emit_standalone(tp, s, slug):
     ox, oy = machine_offset(s)
     max_z = float(tp.pos[:, 2].max()) if n else 0.0
     nl = int(tp.layer.max()) + 1 if n else 0
+    M = MultiMaterial(tp, s, slug, mats, nl) if multi else None
+    mstats = None
+    if M is not None:
+        mstats = mm.stats(tp, mats, M.setup, M.flush, seg, s)
+        est["time_s"] += mstats["time_s"]
+        est["filament_g"] = sum(u["g"] for u in mstats["used"].values()) + mstats["purge_g"]
     if bambu:
         w("; HEADER_BLOCK_START")
         w(f"; GCODE_GEN {VERSION} (Blender)")
@@ -441,10 +548,18 @@ def emit_standalone(tp, s, slug):
         w(f"; printable_height = {s.get('printable_height', p['height'])}")
         w(f"; nozzle_diameter = {s.get('nozzle_diameter', 0.4)}")
         w(f"; layer_height = {s['layer_height']}")
-        w(f"; filament_type = {s.get('filament_type', 'PLA')}")
-        w(f"; filament_diameter = {s['filament_diameter']}")
-        w(f"; filament_density = {s.get('filament_density', 1.24)}")
-        w(f"; nozzle_temperature = {s['nozzle_temp']}")
+        if M is not None:
+            w("; filament_type = " + ";".join(str(m["type"]) for m in mats))
+            w("; filament_colour = " + ";".join(str(m.get("colour", "#FFFFFF")) for m in mats))
+            w("; filament_diameter = " + ",".join(str(m.get("diameter", 1.75)) for m in mats))
+            w("; filament_density = " + ",".join(str(m.get("density", 1.24)) for m in mats))
+            w("; nozzle_temperature = " + ",".join(str(int(round(m["nozzle_temp"]))) for m in mats))
+            w("; filament_map = " + ",".join(str(int(m.get("tool", 0)) + 1) for m in mats))
+        else:
+            w(f"; filament_type = {s.get('filament_type', 'PLA')}")
+            w(f"; filament_diameter = {s['filament_diameter']}")
+            w(f"; filament_density = {s.get('filament_density', 1.24)}")
+            w(f"; nozzle_temperature = {s['nozzle_temp']}")
         w(f"; bed_temperature = {s['bed_temp']}")
         w(f"; retraction_length = {s['retract_length']}")
         w(f"; retraction_speed = {s['retract_speed']}")
@@ -473,7 +588,12 @@ def emit_standalone(tp, s, slug):
     if use_m73:
         w(f"M73 P0 R{int(est['time_s'] // 60)}")
     start = s.get("start_gcode_override")
-    w(start if start else "\n".join(printers.start_gcode(slug, s)))
+    if M is not None:
+        base_start = start.splitlines() if start else printers.start_gcode(slug, s)
+        sliced = p.get("start_source") == "sliced" and not start
+        w("\n".join(M.start(base_start, bambu, sliced)))
+    else:
+        w(start if start else "\n".join(printers.start_gcode(slug, s)))
     w("M83 ; relative extrusion for the toolpath")
     w("G92 E0")
     # ---- origin ("0-Point") ----
@@ -542,10 +662,40 @@ def emit_standalone(tp, s, slug):
         w(f"G0 X{x0:.3f} Y{y0:.3f} F{s['travel_speed'] * 60:.0f}")
         w(f"G1 Z{z0:.3f} F1200")
         if (s.get("purge", True) and not start and not p.get("start_gcode")
+                and not (M is not None and M.started_from_template)
                 and printers.prime_style(slug, s) != "none"):
             # the built-in start sequence ends 0.5 mm retracted after the purge
             w(f"G1 E0.5 F{ds * 60:.0f} ; prime back the purge retraction")
+    active = M.first if M is not None else 0
+    max_done = 0.0          # the highest point printed so far (safe travels)
     for i in range(n):
+        if M is not None and i in M.at:
+            prev, nxt = M.at[i]
+            x, y, z = pos[i - 1]
+            w(f"; ---- material change: {mats[prev]['name']} -> {mats[nxt]['name']} ----")
+            if rl > 0:
+                w(f"G1 E-{rl:.5f} F{rs * 60:.0f}")
+            nxt_print = i
+            while nxt_print < n - 1 and travel[nxt_print]:
+                nxt_print += 1
+            for ln in M.change(prev, nxt, {
+                    "layer_num": int(tp.layer[i]), "layer_z": float(tp.pos[i - 1, 2]),
+                    "max_layer_z": float(max(max_done, tp.pos[i - 1, 2])),
+                    "first_layer": int(tp.layer[i]) == int(tp.layer.min()),
+                    "pos": (x, y, z), "next_pos": tuple(pos[max(nxt_print - 1, 0)])}):
+                w(ln)
+            safe = max(max_done, z) + max(float(s.get("zhop", 0.4)), 1.0)
+            w(f"G0 Z{safe:.3f} F1200 ; [CHANGE] back above the print")
+            w(f"G0 X{x:.3f} Y{y:.3f} F{s['travel_speed'] * 60:.0f}")
+            w(f"G1 Z{z:.3f} F1200")
+            if rl > 0:
+                w(f"G1 E{rl:.5f} F{ds * 60:.0f}")
+            if cur_layer >= 1:
+                t_ = int(round(mats[nxt]["nozzle_temp"]))
+                if t_ > 0:
+                    w(f"M104 S{t_} ; {mats[nxt]['name']}")
+            active = nxt
+            last_feat = None
         L_i = tp.layer[i]
         if L_i != cur_layer:
             cur_layer = int(L_i)
@@ -563,7 +713,12 @@ def emit_standalone(tp, s, slug):
             if use_m73 and cur_layer > 0:
                 w(f"M73 P{min(int(100 * elapsed / total_t), 99)} R{int(max(total_t - elapsed, 0) // 60)}")
             if cur_layer == 1:
-                if temp != temp_first and (temp > 0 or temp_first > 0):
+                if M is not None:
+                    t_ = int(round(mats[active]["nozzle_temp"]))
+                    t0_ = int(round(mats[active]["nozzle_temp_first"]))
+                    if t_ != t0_ and t_ > 0:
+                        w(f"M104 S{t_} ; {mats[active]['name']}")
+                elif temp != temp_first and (temp > 0 or temp_first > 0):
                     w(f"M104 S{temp}")
                 if bed != bed_first and (bed > 0 or bed_first > 0):
                     w(f"M140 S{bed}")
@@ -590,6 +745,8 @@ def emit_standalone(tp, s, slug):
             elif L[i] > 0:
                 w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} F{V[i] * 60:.0f}")
         elapsed += seg["t"][i]
+        if not travel[i] and z > max_done:
+            max_done = z
         pz = tp.pause[i]
         if pz == -1:
             if not pause_cmd:
@@ -616,7 +773,10 @@ def emit_standalone(tp, s, slug):
     if use_m73:
         w("M73 P100 R0")
     end = s.get("end_gcode_override")
-    w(end if end else "\n".join(printers.end_gcode(slug, s, max_z)))
+    if M is not None and not end:
+        w("\n".join(M.end(printers.end_gcode(slug, s, max_z), max_z)))
+    else:
+        w(end if end else "\n".join(printers.end_gcode(slug, s, max_z)))
     if bambu:
         w("; EXECUTABLE_BLOCK_END")
     text = "\n".join(out) + "\n"
@@ -628,6 +788,16 @@ def emit_standalone(tp, s, slug):
     info["warnings"] = warnings
     info["layers"] = nl
     info["max_z"] = max_z
+    if M is not None:
+        info["materials"] = mstats
+        info["material_names"] = [m["name"] for m in mats]
+        info["material_source"] = M.source_note
+        info["first_material"] = M.first
+        info["missing_variables"] = sorted(M.missing)
+        if M.missing:
+            warnings.append("The printer's templates used values GCODE GEN does not know "
+                            f"(0 was used): {', '.join(sorted(M.missing)[:8])}")
+    info["toolpath"] = tp
     return text, info
 
 

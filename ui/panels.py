@@ -107,6 +107,18 @@ def swatch(code):
     return graphs.icon(f"swatch {code}", make)
 
 
+def mat_swatch(rgb):
+    """Icon: a square of a material's colour."""
+    col = tuple(round(float(c), 3) for c in rgb[:3])
+
+    def make():
+        img = np.zeros((32, 32, 4), np.float32)
+        img[3:29, 3:29, :3] = col
+        img[3:29, 3:29, 3] = 1.0
+        return img
+    return graphs.icon(f"matsw {col}", make)
+
+
 def marked(layout, n, data, prop, **kw):
     """A setting with its marker number in front."""
     row = layout.row(align=True)
@@ -576,6 +588,163 @@ class GCG_PT_settings(Step, bpy.types.Panel):
         lay.prop(g, "use_mesh_normals")
 
 
+class GCG_UL_materials(bpy.types.UIList):
+    """The materials of a multi-material print."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_prop, index=0):
+        st = state.MATERIAL_STATS or {}
+        names = st.get("names") or []
+        row = layout.row(align=True)
+        row.label(text=f"{index}", icon_value=mat_swatch(item.colour))
+        row.prop(item, "name", text="", emboss=False)
+        sub = row.row()
+        sub.alignment = 'RIGHT'
+        info = props.FILAMENT_LABELS.get(item.type, item.type)
+        if len(names) > 1:
+            info += " · " + (names[item.tool] if item.tool < len(names) else f"T{item.tool}?")
+        sub.label(text=info)
+
+
+class GCG_PT_materials(Sub, bpy.types.Panel):
+    """Several materials in one print: the list, where each prints (Material effects, or a
+    point attribute on a lattice), in which order, and what the changes cost"""
+    bl_label = "Materials"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    glyph = "FILAMENT"
+    toggle = "use_materials"
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        lay.active = g.use_materials
+        p = printers.get(g.printer_slug)
+        setup = printers.tool_setup(g.printer_slug)
+        # what this printer can do
+        kind = {"single": "one nozzle, no filament changer",
+                "filament": "one nozzle with a filament changer (AMS / MMU)",
+                "dual": f"{setup['count']} nozzles ({', '.join(setup['names'])})"
+                        + (", a filament changer on each" if setup.get("filament_changer") else ""),
+                "changer": f"tool changer, {setup['count']} tools"}[setup["kind"]]
+        col = lay.column(align=True)
+        for k, line in enumerate(_wrap_text(f"{p['label']}: {kind}", 36)):
+            r = col.row()
+            r.alert = setup["kind"] == "single"
+            r.label(text=line, icon=('ERROR' if setup["kind"] == "single" else 'TOOL_SETTINGS')
+                    if k == 0 else 'BLANK1')
+        if setup["kind"] == "single":
+            col.label(text="Set up its nozzles: Printer > Edit (cog)", icon='BLANK1')
+        row = lay.row()
+        row.template_list("GCG_UL_materials", "", g, "materials", g, "material_index", rows=3)
+        c = row.column(align=True)
+        c.operator("gcg.material_add", text="", icon='ADD')
+        c.operator("gcg.material_remove", text="", icon='REMOVE')
+        c.separator()
+        c.operator("gcg.material_move", text="", icon='TRIA_UP').direction = "UP"
+        c.operator("gcg.material_move", text="", icon='TRIA_DOWN').direction = "DOWN"
+        if not len(g.materials):
+            lay.label(text="Add materials: the first is the default,", icon='INFO')
+            lay.label(text="the others print where effects say so.", icon='BLANK1')
+            return
+        i = min(g.material_index, len(g.materials) - 1)
+        m = g.materials[i]
+        box = lay.box()
+        _split(box)
+        box.prop(m, "type")
+        box.prop(m, "colour")
+        if setup["count"] > 1:
+            r = box.row(align=True)
+            r.prop(m, "tool")
+            r.label(text=setup["names"][m.tool] if m.tool < setup["count"] else "no such nozzle",
+                    icon='NONE' if m.tool < setup["count"] else 'ERROR')
+        c = box.column(align=True)
+        c.prop(m, "nozzle_temp")
+        c.prop(m, "nozzle_temp_first")
+        c = box.column(align=True)
+        c.prop(m, "bed_temp")
+        c.prop(m, "bed_temp_first")
+        c = box.column(align=True)
+        c.prop(m, "flow")
+        c.prop(m, "max_volumetric")
+        c.prop(m, "density")
+        # where each material prints
+        box = lay.box()
+        box.label(text="Where it prints", icon='MOD_MASK')
+        n_eff = sum(1 for e in g.effects if e.type == "MATERIAL" and e.enabled)
+        if i == 0:
+            box.label(text=f"'{m.name}' is the default: everywhere")
+            box.label(text="no effect gives another material.")
+        r = box.row(align=True)
+        r.operator("gcg.material_effect", text="Where Painted", icon='GROUP_VERTEX').preset = "MATERIAL_GROUP"
+        r.operator("gcg.material_effect", text="By Height", icon='SORTSIZE').preset = "MATERIAL_HEIGHT"
+        box.label(text=f"{n_eff} Material effect(s) in 5 Modify Path", icon='MODIFIER')
+        if g.mode == "WIRE_LATTICE":
+            _split(box)
+            box.prop(g, "attr_material")
+        r = box.row(align=True)
+        r.prop(g, "support_material", text="Support")
+        sm = g.support_material
+        if 0 <= sm < len(g.materials):
+            r.label(text=g.materials[sm].name, icon_value=mat_swatch(g.materials[sm].colour))
+        else:
+            r.label(text="as the model" if sm < 0 else "no such material")
+        # order and purge
+        _split(lay)
+        layered = g.mode in ("SHELL", "SOLID")
+        r = lay.row()
+        r.active = layered
+        r.prop(g, "material_order")
+        if not layered:
+            lay.label(text="Wireframes, lattices, spirals: along the path", icon='INFO')
+        lay.prop(g, "material_merge")
+        if setup["kind"] == "filament" or setup.get("filament_changer"):
+            lay.prop(g, "flush_volume")
+        # what it costs
+        st = state.MATERIAL_STATS
+        if not g.use_materials:
+            return
+        if st is None:
+            lay.label(text="Slice to see the changes", icon='INFO')
+            return
+        if st.get("error"):
+            item(lay, 'ERROR', st["error"], alert=True)
+            return
+        box = lay.box()
+        box.label(text=f"{st['changes']} material change(s)", icon='MATERIAL')
+        if st["switches"]:
+            box.label(text=f"{st['switches']} nozzle switch(es)", icon='BLANK1')
+        if st["filament_changes"]:
+            box.label(text=f"{st['filament_changes']} filament load(s)", icon='BLANK1')
+        box.label(text=f"+{gcode.format_duration(st['time_s'])}, "
+                       f"{st['purge_g']:.1f} g purged", icon='TIME')
+        for j, u in sorted(st["used"].items()):
+            if j < len(g.materials) and u["mm"] > 0:
+                box.label(text=f"{g.materials[j].name}: {u['g']:.1f} g ({u['mm'] / 1000:.2f} m)",
+                          icon_value=mat_swatch(g.materials[j].colour))
+        for k, line in enumerate(_wrap_text(f"Changes: {st['source']}", 40)):
+            box.label(text=line, icon='TEXT' if k == 0 else 'BLANK1')
+        for w in (st.get("setup_problems") or []) + (st.get("reach") or []):
+            for k, line in enumerate(_wrap_text(w, 46)):
+                item(lay, 'ERROR' if k == 0 else 'BLANK1', line, alert=True)
+        for w in st.get("adhesion") or []:
+            for k, line in enumerate(_wrap_text(w, 46)):
+                item(lay, 'INFO' if k == 0 else 'BLANK1', line)
+        if st.get("unused"):
+            item(lay, 'INFO', "Not used: " + ", ".join(st["unused"]))
+        if setup["count"] > 1 and g.mode in ("WIRE_RINGS", "WIRE_LATTICE", "CURVE"):
+            r = lay.row(align=True)
+            r.operator("gcg.idle_check", icon='MOD_PHYSICS')
+            ic = state.IDLE_CHECK
+            if ic is not None:
+                if ic["hits"]:
+                    r = lay.row()
+                    r.alert = True
+                    r.label(text=f"{ic['hits']} spot(s): an idle nozzle hits the print",
+                            icon='ERROR')
+                else:
+                    lay.label(text="Idle nozzles clear the print", icon='CHECKMARK')
+
+
 class GCG_PT_adhesion(Sub, bpy.types.Panel):
     bl_label = "Skirt & Brim"
     glyph = "ADHESION"
@@ -985,6 +1154,7 @@ class GCG_PT_slice(Step, bpy.types.Panel):
         row(swatch("TRAVEL"), "Retracts", e.get("retract_s", 0.0),
             f"  ({e.get('retractions', 0):,})")
         row(swatch("STRUT"), "Dwell", e.get("dwell_s", 0.0))
+        row(None, "Material changes", e.get("material_s", 0.0))
         ex = e.get("extra") or {}
         notes = []
         if ex.get("overhang", 0) > 0.5:
@@ -1075,7 +1245,7 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             op = row.operator("gcg.paint_group", text="", icon='BRUSH_DATA')
             op.index = g.effect_index
         elif e.mask == "ATTRIBUTE":
-            if src is not None and src.type == 'MESH':
+            if src is not None and src.type in ('MESH', 'POINTCLOUD'):
                 col.prop_search(e, "mask_name", src.data, "attributes", text="Attribute")
             else:
                 col.prop(e, "mask_name", text="Attribute")
@@ -1104,8 +1274,21 @@ class GCG_PT_modify(Step, bpy.types.Panel):
         # -- what
         col = box.column(align=True)
         t = e.type
-        if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE", "OPEN"):
+        if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE", "OPEN", "MATERIAL"):
             col.prop(e, "pattern")
+        if t == "MATERIAL":
+            r = col.row(align=True)
+            mats = g.materials
+            if e.material < len(mats) and g.use_materials:
+                r.prop(e, "material", text="Material")
+                r.label(text=mats[e.material].name, icon_value=mat_swatch(mats[e.material].colour))
+            else:
+                r.alert = True
+                r.prop(e, "material", text="Material")
+                r.label(text="not in Materials", icon='ERROR')
+            col.prop(e, "threshold", text="Where Weight Above")
+            if not g.use_materials:
+                box.label(text="Turn on Slice Settings > Materials", icon='INFO')
         p = e.pattern
         amount_name = {"DISPLACE": "Distance (mm)", "ZOFFSET": "Height (mm)", "FLOW": "Flow at 1",
                        "SPEED": "Speed at 1", "WIDTH": "Width at 1", "PAUSE": "Dwell (ms)"}.get(t)
@@ -1334,6 +1517,19 @@ class GCG_PT_export(Step, bpy.types.Panel):
         col = lay.column(align=True)
         col.prop(g, "output_dir")
         col.prop(g, "file_name", text="Name")
+        st = state.MATERIAL_STATS
+        if g.use_materials and len(g.materials) > 1:
+            b = lay.box()
+            if g.export_mode == "GEOMETRY":
+                item(b, 'ERROR', "The geometry file has no materials", alert=True)
+            else:
+                n = st.get("changes", 0) if st and not st.get("error") else 0
+                b.label(text=f"{len(g.materials)} materials, {n} change(s)", icon='MATERIAL')
+                if g.export_mode == "REFERENCE":
+                    b.label(text="Changes, start and end from the reference", icon='BLANK1')
+                elif st and st.get("source"):
+                    for k, line in enumerate(_wrap_text("Changes: " + st["source"], 46)):
+                        b.label(text=line, icon='BLANK1')
         for prob in (state.PROBLEMS or [])[:3]:
             item(lay, 'ERROR', prob, alert=True)
         if state.PROBLEMS:
@@ -1350,9 +1546,9 @@ class GCG_PT_export(Step, bpy.types.Panel):
             lay.label(text=g.last_export, icon='FILE')
 
 
-CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
+CLASSES = (GCG_UL_effects, GCG_UL_materials, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
            GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
-           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density,
+           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density, GCG_PT_materials,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 

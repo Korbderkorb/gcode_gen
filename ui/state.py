@@ -35,6 +35,10 @@ LAST_EXPORT = {}
 # Slice button. frac 0..1, text, cancel asks the worker to stop.
 PROGRESS = {"active": False, "frac": 0.0, "text": "", "cancel": False, "started": 0.0}
 ANALYSIS_MESH = None    # (verts in Blender units, tris, per-face overhang) for the overlay
+# several materials (0.15): what the Materials panel shows (bridge.material_stats)
+# and the last idle-nozzle collision check (count, first point, points)
+MATERIAL_STATS = None
+IDLE_CHECK = None
 
 
 def bump():
@@ -44,6 +48,7 @@ def bump():
 
 def clear():
     global BASE, CHANNELS, SAMPLE, RESULT, FINAL, SEG, EST, SLICE_INFO, SOURCE_SIG
+    global MATERIAL_STATS, IDLE_CHECK
     BASE = None
     CHANNELS = {}
     SAMPLE = None
@@ -53,4 +58,6 @@ def clear():
     EST = None
     SLICE_INFO = {}
     SOURCE_SIG = None
+    MATERIAL_STATS = None
+    IDLE_CHECK = None
     bump()

@@ -11,7 +11,49 @@ ENUMS: class name -> {property: {item: description}}
 """
 
 TIPS = {
+    "GCG_Material": {
+        "name": "Your name for this material (shown in the list, the preview legend and the "
+                "printer's filament list)",
+        "type": "The kind of plastic: sets temperatures, density and flow limit (you can change "
+                "them after) and the warnings about materials that bond poorly",
+        "colour": "The colour shown in the preview (Colour by Material) and sent to the printer "
+                  "for its AMS / filament mapping",
+        "nozzle_temp": "Nozzle temperature for this material after the first layer, °C",
+        "nozzle_temp_first": "Nozzle temperature for this material on the first layer, °C",
+        "bed_temp": "Bed temperature this material wants, °C. The bed holds one temperature: "
+                    "the start uses the highest of the materials on the first layer",
+        "bed_temp_first": "Bed temperature for the first layer, °C",
+        "density": "g/cm³: for the weight of each material and of the purge",
+        "max_volumetric": "The most this material can melt per second, mm³/s: the speed of the "
+                          "purge and of BambuStudio's flush (PHA is slow: about 6)",
+        "flow": "Extrusion multiplier for this material only (1.0 = as sliced)",
+        "tool": "Which nozzle prints this material (0 = the first: Left on an H2D, T0 on a "
+                "tool changer). On a single nozzle with an AMS every material uses nozzle 0",
+    },
+    "GCG_ToolDef": {
+        "name": "The nozzle's name (Left, Right, T2...)",
+        "offset_x": "Where this nozzle sits relative to the first one, X in mm (the firmware "
+                    "usually corrects it: only used for the idle-nozzle check unless Apply "
+                    "Offsets is on)",
+        "offset_y": "Where this nozzle sits relative to the first one, Y in mm",
+        "reach_from": "The smallest X this nozzle reaches, mm (both 0 = the whole bed)",
+        "reach_to": "The largest X this nozzle reaches, mm (H2D: left 0-325, right 25-350)",
+    },
     "GCG_Settings": {
+        "use_materials": "Print with several materials: a list of materials, a Material effect "
+                         "(or a point attribute on a lattice) says where each one goes, and the "
+                         "export writes the printer's own material changes",
+        "attr_material": "Point Lattice: the point attribute that holds each point's material "
+                         "number (0 = the first material; rounded). A strut prints in the "
+                         "material of the point it is printed towards",
+        "material_order": "In which order the materials print within a layer",
+        "material_merge": "Bits of a material shorter than this (mm of printed line) take the "
+                          "material around them: fewer changes. 0 = off",
+        "flush_volume": "Plastic purged at every change of filament in a nozzle, mm³ (Bambu "
+                        "Lab: at least 100). Switching to another nozzle that already holds the "
+                        "material purges nothing",
+        "support_material": "The material support prints in (-1 = the material of the model "
+                            "around it, from the effects; e.g. PVA for soluble support)",
         # ---- 1 printer
         "printer": "The printer you print on. It sets the build volume, the nozzle, the firmware "
                    "flavour and the start/end G-code",
@@ -377,6 +419,8 @@ TIPS = {
                          "purge corner. Only if you know the printer can reach there",
     },
     "GCG_Effect": {
+        "material": "The material (number in Slice Settings > Materials, 0 = the first) the path "
+                    "prints in where this effect's weight reaches the Threshold",
         "type": "What this effect changes on the path",
         "mask": "Where the effect works: everywhere, or only where a painted group, an "
                 "attribute, an object's distance, a height range or some layers say so",
@@ -466,6 +510,31 @@ TIPS = {
                     "empty = do not wait",
     },
     "GCG_PrinterEdit": {
+        "tools_kind": "How this printer holds several materials",
+        "tools": "The printer's nozzles / tools",
+        "tools_source": "Where the material change G-code comes from",
+        "tools_style": "Which slicer's template language and numbering the change G-code uses",
+        "tools_profile": "The machine profile of Bambu Studio / PrusaSlicer the change, start "
+                         "and end templates are read from (e.g. 'Bambu Lab H2D 0.4 nozzle')",
+        "change_text": "The material change G-code: a template in the slicers' language "
+                       "({if}, [next_extruder], {max_layer_z + 2}...). Empty = from the slicer "
+                       "profile or a generic T-command",
+        "filament_changer": "Every nozzle has a filament changer (AMS on an H2D): materials can "
+                            "share a nozzle, a change in the same nozzle purges",
+        "idle": "What the nozzles that are not printing do: for the collision check of "
+                "wireframes and lattices",
+        "idle_lift": "How far the idle nozzle sits above the printing one, mm (H2D: 5, from "
+                     "BambuStudio's extruder_height_gap; measure yours)",
+        "switch_time": "Seconds to switch to another nozzle (H2D 5.6 s): for the time estimate",
+        "change_time": "Seconds to unload and load a filament in a nozzle (AMS about 60 s), "
+                       "without the purge: for the time estimate",
+        "apply_offsets": "Take the nozzle offsets off the coordinates in the G-code. Off: the "
+                         "firmware does it (Bambu Lab, Prusa XL and most multi-tool machines)",
+        "purge_x": "Generic filament changer: X of the spot the purge goes to (a bin, a bed "
+                   "corner), mm",
+        "purge_y": "Generic filament changer: Y of the purge spot, mm",
+        "standby_delta": "Generic tool change: the old nozzle cools by this much while it waits "
+                         "(e.g. -40 °C); 0 = stays hot",
         "shape": "Rectangular plate, or a round one (a delta): X and Y are then the circle's "
                  "diameter",
         "origin": "Where the printer's X0 Y0 is: the front-left corner (most printers), the "
@@ -501,6 +570,9 @@ TIPS = {
 }
 
 ENUMS = {
+    "GCG_Material": {
+        "type": {},          # filled below from GCG_Settings.filament
+    },
     "GCG_PrinterEdit": {
         "shape": {"RECT": "A rectangular plate", "ROUND": "A round plate (delta printers)"},
         "origin": {"CORNER": "X0 Y0 at the front-left corner (most printers)",
@@ -543,6 +615,10 @@ ENUMS = {
                      "PVA": "Dissolves in water: for supports",
                      "CLAY": "Clay, paste, concrete: nothing is heated (no temperature "
                              "commands), no flow limit. Usually with Min Layer Time on",
+                     "PHA": "Biodegradable (soil, water). Melts slowly: max about 6 mm³/s. "
+                            "~220 °C, bed 55 °C",
+                     "PLA-WOOD": "PLA with wood fibres: rougher, takes up water. Use a 0.6 mm "
+                                 "nozzle or larger if it clogs. ~220 °C",
                      "CUSTOM": "Your own values below"},
         "mode": {"SPIRAL": "Vase mode: one seamless spiral up the outer wall, one line thick. "
                            "Fast, no seam, open top",
@@ -644,7 +720,9 @@ ENUMS = {
                      "DISPLACE": "How far the effects moved each point, mm",
                      "MASK": "Where the selected effect works (its weight 0-1)",
                      "OVERHANG": "How much of each line hangs in the air, % (the model's own "
-                                 "and the texture's)"},
+                                 "and the texture's)",
+                     "MATERIAL": "Which material each line prints in (Slice Settings > "
+                                 "Materials)"},
         "display": {"EXTRUSION": "Lines as wide and tall as they print, like a slicer preview",
                     "LINES": "Thin lines: fastest for very big paths"},
         "export_mode": {"STANDALONE": "Complete G-code made by GCODE GEN: heat, home, purge, "
@@ -716,6 +794,14 @@ ENUMS = {
                      "INFILL": "Sparse infill", "SOLID": "Solid top / bottom layers"},
     },
 }
+
+
+# a material's type: the same words as the single filament
+ENUMS["GCG_Material"]["type"] = {k: v for k, v in ENUMS["GCG_Settings"]["filament"].items()
+                                 if k != "CUSTOM"}
+# the Material effect
+ENUMS["GCG_Effect"]["type"]["MATERIAL"] = ("Print in another material where the weight reaches "
+                                           "the Threshold (Slice Settings > Materials)")
 
 
 def _with_tips(items, tips):
