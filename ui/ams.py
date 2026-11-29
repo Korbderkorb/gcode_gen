@@ -532,6 +532,8 @@ def fed_by(g, i):
             if units:
                 parts.append("AMS " + " + ".join(units))
     spool = [s for s in g.ams_slots if is_spool(s.key) and slot_nozzle(g, s.key) == i]
+    if g.use_ams:                       # with an AMS a spool is ticked on or not there (0.20.1)
+        spool = [s for s in spool if s.loaded]
     if spool:
         word = "external spool" if parts else "External spool"
         parts.append(word + ("" if spool[0].loaded else " (empty)"))

@@ -69,10 +69,9 @@ def _split(layout):
     layout.use_property_decorate = False
 
 
-# Every picture is shown through template_icon_view (0.19): without its box
-# it sits on the panel like a drawing, and hovering it shows the picture's
-# legend (the one item's description); a click shows it large. Each place a
-# picture appears has its own (window manager) enum property.
+# Every picture is a plain template_icon (0.20.1; 0.19 used template_icon_view,
+# whose click opened a picker). The caption under it opens the legend
+# (gcg.pic_detail). _PIC keeps each picture's icon and legend.
 PIC_NAMES = ("bed", "mode", "wire", "pattern", "where_l", "where_r")
 _PIC = {}
 
@@ -105,8 +104,10 @@ def show_pics(layout, context, names_scales):
     row.alignment = 'CENTER'
     row.emboss = 'NONE'
     for name, sc in names_scales:
-        row.template_icon_view(context.window_manager, "gcg_pic_" + name, show_labels=False,
-                               scale=max(sc, 2.0), scale_popup=max(sc * 1.6, 8.0))
+        # a plain picture (0.20.1): clicking it no longer opens a picker
+        items = _PIC.get(name)
+        if items:
+            row.template_icon(icon_value=items[0][3], scale=max(sc, 2.0))
 
 
 def picture(layout, context, name, key, draw, title, legend, fraction=1.0, design=256):
@@ -512,7 +513,7 @@ def slot_tiles(layout, g, slots, main_key, columns=4):
         is_main = s.loaded and s.key == main_key
         head.label(text=ams.display(g, s.key))
         sw = c.row(align=True)
-        sw.scale_y = 2.2
+        sw.scale_y = 1.1
         if s.loaded:
             sw.prop(s, "colour", text="")
         else:
@@ -522,6 +523,20 @@ def slot_tiles(layout, g, slots, main_key, columns=4):
                    icon='SOLO_ON' if is_main else 'NONE').slot = s.key
     for _ in range((-len(slots)) % columns):
         grid.column()
+
+
+def spool_tiles(layout, g, spools, main_key):
+    """External spools (0.20.1): with an AMS each is a checkmark and its tile
+    shows only when ticked; without one the spool is the filament, always shown."""
+    from . import ams
+    if not g.use_ams:
+        slot_tiles(layout, g, spools, main_key)
+        return
+    for s in spools:
+        layout.prop(s, "loaded", text="External spool" + ("" if s.key.startswith("EXT")
+                                                          else f" ({s.key})"))
+        if s.loaded:
+            slot_tiles(layout, g, [s], main_key)
 
 
 class GCG_PT_filament(Sub, bpy.types.Panel):
@@ -563,7 +578,7 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
                     slot_tiles(lay, g, slots, mk)
                 lay.separator(factor=0.5)
             spools = [s for s in g.ams_slots if ams.is_spool(s.key)]
-            slot_tiles(lay, g, spools, mk)
+            spool_tiles(lay, g, spools, mk)
         if m is None:
             item(lay, 'ERROR', "Load a filament: click a slot", alert=True)
         elif g.use_materials and len(g.materials) > 1:
@@ -608,7 +623,7 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
                     slot_tiles(box, g, slots, mk)
         spools = [s for s in g.ams_slots if ams.is_spool(s.key) and ams.slot_nozzle(g, s.key) == i]
         if spools:
-            slot_tiles(box, g, spools, mk)
+            spool_tiles(box, g, spools, mk)
 
 
 # ------------------------------------------------------------------ 1 Printer
