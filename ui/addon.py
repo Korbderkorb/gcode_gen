@@ -4,7 +4,7 @@ __init__ so the core can be imported without Blender)."""
 import bpy
 from bpy.app.handlers import persistent
 
-from . import bridge, draw, graphs, hud, live, operators, panels, props, state
+from . import bridge, draw, graphs, hud, live, operators, panels, props, side, state
 
 
 def _is(idb, obj):
@@ -33,6 +33,8 @@ def _on_depsgraph(scene, depsgraph):
                     bridge.drop_channels("vg:")
                     live.request("effects")
                 elif u.is_updated_geometry or u.is_updated_transform:
+                    # 0.21: the model check follows the model (moved, scaled, edited)
+                    live.request("analyze")
                     if state.BASE is not None or g.auto_slice:
                         live.request("slice")
             elif _is(idb, tp) and (u.is_updated_geometry or u.is_updated_transform):
@@ -96,6 +98,13 @@ def _migrate(scene):
         live.SUSPEND += 1
         try:
             g.tool_on = True
+        finally:
+            live.SUSPEND -= 1
+    # 0.21: Zigzag / Spike / Spike Retrace were removed: Truss instead
+    if g.get("wire_mode") in (1, 2, 3):
+        live.SUSPEND += 1
+        try:
+            g["wire_mode"] = 0
         finally:
             live.SUSPEND -= 1
     old = g.get("infill_density")
@@ -195,6 +204,7 @@ def register():
     graphs.register()
     draw.register()
     hud.register()
+    side.register()
     for lst, fn in HANDLERS:
         getattr(bpy.app.handlers, lst).append(globals()[fn])
     bpy.app.timers.register(_restore, first_interval=0.5)
@@ -211,6 +221,7 @@ def unregister():
             lst.remove(fn)
     if bpy.app.timers.is_registered(_restore):
         bpy.app.timers.unregister(_restore)
+    side.unregister()
     hud.unregister()
     draw.unregister()
     graphs.unregister()

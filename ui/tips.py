@@ -411,7 +411,46 @@ TIPS = {
                      "ring is the only contact",
         "reorder": "Start every ring at the same angle, so the struts line up from ring to "
                    "ring",
-        "wire_mode": "The pattern the lattice is printed in",
+        "wire_mode": "How the lattice is printed: which lines, in which order, band by band "
+                     "from the bottom",
+        "lat_classic": "Print the lattice exactly as the original 2_4 component does (no "
+                       "support rules, no overhang classes): for comparison",
+        "lat_min_angle": "A strut steeper than this (degrees from horizontal) stands on its "
+                         "own; a flatter one is treated like a horizontal line: it needs both "
+                         "ends held (a bridge) or counts as a cantilever",
+        "lat_max_bridge": "Longest horizontal line between two held points, in mm. Longer "
+                          "spans are unsupported",
+        "lat_max_cant": "Longest line that only one held end carries (its other end in the "
+                        "air), in mm. 0 = no cantilevers",
+        "lat_chain": "How many cantilevers in a row may build on each other. A point reached "
+                     "only by a cantilever is partly held: small overhangs print, a whole "
+                     "unsupported area can not creep out sideways. 0 = no cantilevers",
+        "lat_unsupported": "What happens to a line nothing holds",
+        "lat_support_angle": "Support struts: how far from vertical they may lean, degrees",
+        "lat_from_bed": "When no held point below is in reach, a column straight up from "
+                        "the bed supports the point",
+        "lat_pillar_angle": "Pillars: struts steeper than this (degrees from horizontal) are "
+                            "the pillars, printed first",
+        "bridge_speed": "Speed of the horizontal lines between two held points (bridges), "
+                        "in mm/s",
+        "bridge_flow": "Extrusion multiplier for bridges (1.0 = normal)",
+        "bridge_sag": "Aim the middle of a bridge this much higher per 10 mm of span, in mm: "
+                      "it sags while it cools",
+        "cant_speed": "Speed of the lines only one end carries (cantilevers), in mm/s. Slow, "
+                      "so the strand sets while it is printed",
+        "cant_flow": "Extrusion multiplier for cantilevers (1.0 = normal)",
+        "cant_sag": "Aim the free end of a cantilever this much higher per 10 mm of length, "
+                    "in mm: it droops while it cools",
+        "cant_dwell": "Pause at the free end of a cantilever, in ms, so it sets before the "
+                      "nozzle moves on",
+        "fan_bridge": "Part fan on bridges (1 = full), from the fan layer on; the filament's "
+                      "fan elsewhere",
+        "fan_cant": "Part fan on cantilevers and lines printed without support (1 = full)",
+        "lat_preview_seed": "Which piece of the point cloud the drawing shows",
+        "calib_spacing": "Distance between the points of the test piece, in mm (use your "
+                         "lattice's spacing)",
+        "calib_steps": "How many bridges and cantilevers, each one point longer than the "
+                       "last",
         "neighbors": "How many nearby points each point connects to. More = denser lattice, "
                      "more collisions to check",
         "triangulate": "Connect the points into triangles (a stiffer lattice)",
@@ -788,12 +827,19 @@ ENUMS = {
                                     "full height everywhere else",
                           "WHOLE": "Each whole layer as thick as its most leaning spot "
                                    "allows (simplest, slower on mixed shapes)"},
-        "wire_mode": {"TRUSS":"Triangles between the bands, like a bridge truss: the most "
-                               "reliable to print (recommended)",
-                      "ZIGZAG": "Square waves with bridges in the air",
-                      "SPIKE": "Single strands standing up like bristles",
-                      "SPIKE_RETRACE": "Shows a collision on purpose. Do not print",
-                      "LATTICE": "Walks the whole point graph. Experimental"},
+        "wire_mode": {"TRUSS": "V-struts up to the band above and down to the next point, "
+                               "horizontal lines where nothing above is in reach (the 2_4 "
+                               "motif)",
+                      "LATTICE": "Every line between neighbours, the lowest one first",
+                      "FLOORS": "Per band: the horizontal net first, then the struts up to "
+                                "the next band. The most predictable order on regular grids",
+                      "PILLARS": "Per band: the vertical struts first, then the diagonal "
+                                 "braces; the horizontal lines bridge between the pillar "
+                                 "tops. For large overhanging areas"},
+        "lat_unsupported": {"SUPPORT": "Add a support strut from a held point below (or a "
+                                       "column from the bed); skip the line if neither fits",
+                            "SKIP": "Leave the line out (red in the preview)",
+                            "ANYWAY": "Print it in the air (with a warning)"},
         "color_by": {"FEATURE": "What each line is: outer wall, inner wall, infill, skirt, ...",
                      "SPEED": "Real print speed after every slowdown, mm/s",
                      "FLOW": "Extrusion multiplier (1.0 = normal)",

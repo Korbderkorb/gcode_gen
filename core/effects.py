@@ -45,7 +45,8 @@ import numpy as np
 from . import polygons as pg
 from .toolpath import F
 
-WALL_FEATURES = {F["OUTER"], F["INNER"], F["SPIRAL"], F["RING"], F["STRUT"], F["CUSTOM"]}
+WALL_FEATURES = {F["OUTER"], F["INNER"], F["SPIRAL"], F["RING"], F["STRUT"], F["CUSTOM"],
+                 F["BRIDGE"], F["CANTILEVER"], F["BRACE"]}
 SKIN = (F["OUTER"], F["SPIRAL"])
 FOLLOW_WALL = (F["INNER"],)
 FOLLOW_FILL = (F["INFILL"], F["SOLID"], F["BOTTOM"])

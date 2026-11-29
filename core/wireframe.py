@@ -721,13 +721,26 @@ def lattice_path(points, mode="TRUSS", neighbors=6, triangulate=False,
 
 
 def lattice_toolpath(points, s, values=None, progress=None):
+    """The Point Lattice as a Toolpath: core.lattice (0.21: the support
+    graph, four modes, overhang classes), or with lat_classic the 2_4 port
+    exactly as before (for comparison)."""
+    if not s.get("lat_classic"):
+        from . import lattice
+        return lattice.build(points, s, values, progress)
+    return classic_toolpath(points, s, values, progress)
+
+
+def classic_toolpath(points, s, values=None, progress=None):
     """lattice_path as a Toolpath (speed multiplier x the strut speed).
 
     values: per-point attributes of the input points (lattice_path). The
     path's meta["source_index"] maps every path point to its input point
     (-1: none), so effects can read the points' attributes later."""
     profile, _ = parse_profile(s.get("nozzle_profile") or [])
-    r = lattice_path(points, s.get("wire_mode", "TRUSS"), s.get("neighbors", 6),
+    mode = s.get("wire_mode", "TRUSS")
+    if mode in ("FLOORS", "PILLARS"):
+        mode = "TRUSS"
+    r = lattice_path(points, mode, s.get("neighbors", 6),
                      s.get("triangulate", False), profile, s.get("tol", 0.5),
                      s.get("dwell_ms", 800.0), s.get("clearance", 5.0),
                      1.0, 1.0, s.get("check", True), values=values, progress=progress)

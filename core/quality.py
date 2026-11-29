@@ -172,9 +172,13 @@ def presets(firmware, model, nozzle):
     return generic_presets(nozzle)
 
 
-def standard(presets_):
-    """The Standard preset of a list (else the middle one)."""
-    for n, st in presets_:
-        if "Standard" in n:
-            return n, st
+def standard(presets_, d=None):
+    """The Standard preset of a list (else the middle one). Several
+    'Standard' presets (H2D 0.4: 0.16 / 0.20 / 0.24 mm): the one whose layer
+    is nearest half the nozzle (Bambu Studio's default), else the first."""
+    std = [(n, st) for n, st in presets_ if "Standard" in n]
+    if std:
+        if d and len(std) > 1:
+            return min(std, key=lambda t: abs(float(t[1].get("layer_height", 0)) - 0.5 * d))
+        return std[0]
     return presets_[len(presets_) // 2] if presets_ else (None, None)

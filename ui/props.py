@@ -87,6 +87,16 @@ def apply_printer(g, slug):
         ams.load(g)
     except Exception as e:  # never block picking a printer
         print("GCODE_GEN: AMS", e)
+    # 0.21: the printer's Standard preset for its nozzle (as Bambu Studio
+    # does), not an empty 'Quality...'
+    try:
+        from ..core import quality
+        n, st = quality.standard(quality.presets(p.get("firmware"), _model(g), g.nozzle_diameter),
+                                 g.nozzle_diameter)
+        if st is not None:
+            apply_quality(g, "Q:" + n, st)
+    except Exception as e:
+        print("GCODE_GEN: quality preset", e)
     live.request("preview")
 
 
@@ -259,7 +269,7 @@ def _set_nozzle(self, value):
     d = value / 1000.0
     set_nozzle_size(self, d, None)
     p = printers.get(self.printer_slug)
-    n, st = quality.standard(quality.presets(p.get("firmware"), _model(self), d))
+    n, st = quality.standard(quality.presets(p.get("firmware"), _model(self), d), d)
     if st is not None:
         apply_quality(self, "Q:" + n, st)
 
@@ -593,6 +603,8 @@ def _attr_update(self, context):
 
 def _mode_update(self, context):
     live.request("slice")
+    # a mesh's Geometry Nodes points count only in Point Lattice mode
+    live.request("analyze")
 
 
 class GCG_Material(bpy.types.PropertyGroup):
@@ -968,12 +980,50 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                      subtype='DISTANCE', update=SLICE)
     wire_base: IntProperty(name="Solid Base", default=0, min=0, max=20, update=SLICE)
     reorder: BoolProperty(name="Sort Rings by Angle", default=False, update=SLICE)
-    wire_mode: EnumProperty(name="Motif", update=SLICE, items=[
-        ("TRUSS", "Truss", "Warren truss between bands (recommended)"),
-        ("ZIGZAG", "Zigzag", "Square wave, mid-air bridges"),
-        ("SPIKE", "Spike", "Free-standing bristles"),
-        ("SPIKE_RETRACE", "Spike Retrace", "Demonstrates a collision (do not print)"),
-        ("LATTICE", "Lattice", "Experimental full graph walk")])
+    # 0.21: Zigzag / Spike / Spike Retrace (1, 2, 3) are gone; addon._migrate
+    # turns them into Truss. The numbers stay so old files read right.
+    wire_mode: EnumProperty(name="Mode", update=SLICE, items=[
+        ("TRUSS", "Truss", "V-struts up to the band above and down again, horizontal lines "
+                           "where no point above is in reach", "MOD_LATTICE", 0),
+        ("LATTICE", "Lattice", "Every line between neighbours, the lowest first", "MESH_GRID", 4),
+        ("FLOORS", "Floors", "Per band: the horizontal net first, then the struts up to the "
+                             "next band", "ALIGN_JUSTIFY", 5),
+        ("PILLARS", "Pillars", "Per band: vertical struts first, then the diagonal braces; "
+                               "horizontal lines bridge between the pillar tops", "SNAP_EDGE", 6)])
+    lat_classic: BoolProperty(name="2_4 Order", default=False, update=SLICE)
+    lat_min_angle: FloatProperty(name="Min Strut Angle", default=30.0, min=0.0, max=89.0,
+                                 update=SLICE)
+    lat_max_bridge: FloatProperty(name="Max Bridge", default=15.0, min=0.0, max=500.0,
+                                  subtype='DISTANCE', update=SLICE)
+    lat_max_cant: FloatProperty(name="Max Cantilever", default=5.0, min=0.0, max=200.0,
+                                subtype='DISTANCE', update=SLICE)
+    lat_chain: IntProperty(name="Max Overhang Chain", default=2, min=0, max=20, update=SLICE)
+    lat_unsupported: EnumProperty(name="Unsupported", update=SLICE, items=[
+        ("SUPPORT", "Support Struts", "", "MOD_SIMPLEDEFORM", 0),
+        ("SKIP", "Skip", "", "X", 1),
+        ("ANYWAY", "Print Anyway", "", "ERROR", 2)])
+    lat_support_angle: FloatProperty(name="Support Angle", default=30.0, min=0.0, max=80.0,
+                                     update=SLICE)
+    lat_from_bed: BoolProperty(name="Columns from the Bed", default=True, update=SLICE)
+    lat_pillar_angle: FloatProperty(name="Pillar Angle", default=75.0, min=30.0, max=90.0,
+                                    update=SLICE)
+    bridge_speed: FloatProperty(name="Bridge Speed", default=6.0, min=0.5, update=SLICE)
+    bridge_flow: FloatProperty(name="Bridge Flow", default=1.0, min=0.0, update=SLICE)
+    bridge_sag: FloatProperty(name="Bridge Sag Compensation", default=0.0, min=0.0, max=10.0,
+                              subtype='DISTANCE', update=SLICE)
+    cant_speed: FloatProperty(name="Cantilever Speed", default=4.0, min=0.5, update=SLICE)
+    cant_flow: FloatProperty(name="Cantilever Flow", default=1.0, min=0.0, update=SLICE)
+    cant_sag: FloatProperty(name="Cantilever Sag Compensation", default=0.5, min=0.0, max=10.0,
+                            subtype='DISTANCE', update=SLICE)
+    cant_dwell: FloatProperty(name="End Dwell", default=800.0, min=0.0, update=SLICE)
+    fan_bridge: FloatProperty(name="Bridge Fan", default=1.0, min=0.0, max=1.0,
+                              subtype='FACTOR', update=STATS)
+    fan_cant: FloatProperty(name="Cantilever Fan", default=1.0, min=0.0, max=1.0,
+                            subtype='FACTOR', update=STATS)
+    lat_preview_seed: IntProperty(name="Preview Piece", default=0, min=0)
+    calib_spacing: FloatProperty(name="Spacing", default=5.0, min=1.0, max=50.0,
+                                 subtype='DISTANCE')
+    calib_steps: IntProperty(name="Steps", default=4, min=1, max=8)
     neighbors: IntProperty(name="Neighbours", default=6, min=1, max=26, update=SLICE)
     triangulate: BoolProperty(name="Triangulate", default=True, update=SLICE)
     tol: FloatProperty(name="Grouping Tolerance", default=0.5, min=0.001, update=SLICE)

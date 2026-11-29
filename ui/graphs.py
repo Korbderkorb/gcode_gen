@@ -1216,64 +1216,198 @@ def mode_diagram(mode, p):
     return img
 
 
+LAT_COLOURS = {   # line class -> colour (core.lattice classes), as the viewport's features
+    0: (0.30, 0.85, 0.55, 1.0),     # strut
+    1: (0.20, 0.62, 0.42, 1.0),     # down strut
+    2: (0.30, 0.60, 0.98, 1.0),     # bridge
+    3: (0.98, 0.62, 0.18, 1.0),     # cantilever
+    4: (0.72, 0.45, 0.95, 1.0),     # support strut
+    5: (0.15, 0.80, 0.80, 1.0),     # bed line
+    6: (0.98, 0.62, 0.18, 1.0),     # printed anyway
+}
+SKIP_RED = (0.95, 0.25, 0.20, 1.0)
+
+
+def demo_lattice():
+    """A small regular lattice with an overhang (no model picked)."""
+    pts = [(x * 8.0, y * 8.0, z * 8.0) for z in (0, 1, 2) for x in (0, 1, 2) for y in (0, 1)
+           if not (x == 2 and z < 2)]
+    pts.append((24.0, 0.0, 16.0))
+    pts.append((24.0, 8.0, 16.0))
+    return np.array(pts, float), None
+
+
+def lattice_piece(P, seed, tol, spacing=None, target=12):
+    """A small piece of the point cloud P (mm) for the drawing: a box around
+    a point picked by seed, three bands tall. Returns (points, standing):
+    standing marks the piece's points held from below in the whole cloud
+    (on the bed, or a point of the whole cloud right under them)."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    if len(P) < 4:
+        return demo_lattice()
+    tol = max(float(tol), 1e-6)
+    bk = np.round(P[:, 2] / tol).astype(np.int64)
+    ub, band = np.unique(bk, return_inverse=True)
+    band = band.reshape(-1)
+    zb = np.array([P[band == b, 2].mean() for b in range(len(ub))])
+    dz = float(np.median(np.diff(zb))) if len(zb) > 1 else 10.0
+    if not spacing or spacing <= 0:
+        q = P[band == band[np.argmin(P[:, 2])]][:400]
+        if len(q) > 1:
+            d = np.linalg.norm(q[:, None, :2] - q[None, :, :2], axis=2)
+            d[d < 1e-9] = np.inf
+            spacing = float(np.median(d.min(axis=1)))
+        else:
+            spacing = dz
+    rng = np.random.default_rng(int(seed) * 7919 + 17)
+    top_ok = band <= max(len(ub) - 3, 0)
+    cand = np.nonzero(top_ok)[0] if top_ok.any() else np.arange(len(P))
+    if int(seed) == 0:
+        # the first piece: from the bottom, near the middle
+        low = cand[band[cand] == band[cand].min()]
+        mid = P[low, :2].mean(axis=0)
+        c = int(low[np.argmin(np.linalg.norm(P[low, :2] - mid, axis=1))])
+    else:
+        c = int(rng.choice(cand))
+    z0 = zb[band[c]]
+    # the picked point's column and its nearest columns (2 x 2 on a grid),
+    # three bands tall: about 12 points, on any cloud
+    win = (P[:, 2] >= z0 - 0.5 * tol) & (P[:, 2] <= z0 + 2.0 * dz + 0.5 * tol)
+    cols = np.unique(np.round(P[win, :2] / max(0.25 * spacing, 1e-6)).astype(np.int64), axis=0)
+    cxy = cols * max(0.25 * spacing, 1e-6)
+    d = np.linalg.norm(cxy - P[c, :2], axis=1)
+    centre = P[:, :2].mean(axis=0)
+    # nearest first; among equals the side towards the cloud's middle
+    tie = np.linalg.norm(cxy - centre, axis=1) * 1e-3
+    n_cols = max(int(round(target / 3)), 2)
+    pick = cxy[np.argsort(d + tie)[:n_cols]]
+    sel = np.zeros(len(P), bool)
+    for q in pick:
+        sel |= win & (np.linalg.norm(P[:, :2] - q, axis=1) <= 0.3 * spacing)
+    if sel.sum() < 0.6 * target:
+        # no columns (a random cloud): the nearest points in the window
+        idx = np.nonzero(win)[0]
+        dd = np.linalg.norm(P[idx] - P[c], axis=1)
+        sel = np.zeros(len(P), bool)
+        sel[idx[np.argsort(dd)[:target]]] = True
+    piece = P[sel]
+    # held from below in the whole cloud?
+    zbed = float(P[:, 2].min())
+    held = piece[:, 2] <= zbed + tol
+    lowest = piece[:, 2] <= piece[:, 2].min() + 0.5 * tol
+    for i in np.nonzero(lowest & ~held)[0]:
+        p = piece[i]
+        cb = P[(P[:, 2] < p[2] - 0.5 * tol) & (P[:, 2] >= p[2] - 1.5 * dz)]
+        if len(cb) and np.hypot(cb[:, 0] - p[0], cb[:, 1] - p[1]).min() <= 0.6 * spacing:
+            held[i] = True
+    return piece, held
+
+
 def lattice_sketch_path(p):
-    """The motif run for real (core.wireframe.lattice_path) on a small
-    jittered 3 x 3 x 3 grid of points 10 mm apart, with the panel's motif,
-    neighbours, triangulate, clearance and dwell: what the slicer does, small."""
-    from ..core import wireframe as wf
-    rng = np.random.default_rng(3)
-    pts = np.array([[x * 10.0, y * 10.0, z * 10.0] for z in (0, 1, 2)
-                    for x in (-1, 0, 1) for y in (-1, 0, 1)], float)
-    pts[:, :2] += rng.normal(0, 1.2, (len(pts), 2))
+    """The Point Lattice run for real (core.lattice, or the 2_4 port with
+    2_4 Order) on the piece of the point cloud in p['lat_points'] (else a
+    small demo lattice) with the panel's settings. Returns (points,
+    toolpath, line class per point, error)."""
+    from ..core import lattice as lt, wireframe as wf
+    pts = p.get("lat_points")
+    standing = p.get("lat_standing")
+    if pts is None or len(pts) < 2:
+        pts, standing = demo_lattice()
+    pts = np.asarray(pts, float).reshape(-1, 3)
     raw = str(p.get("nozzle_profile") or "").replace(";", ",").split(",")
-    prof, _ = wf.parse_profile([v for v in raw if v.strip()])
-    mode = p.get("wire_mode", "TRUSS")
-    r = wf.lattice_path([tuple(q) for q in pts], mode, int(np.clip(p.get("neighbors", 6), 1, 26)),
-                        bool(p.get("triangulate", True)), prof, 0.5,
-                        float(p.get("dwell_ms", 800.0)), float(np.clip(p.get("clearance", 5.0), 0, 15)),
-                        1.0, 1.0, mode == "SPIKE_RETRACE")
-    return pts, r
+    s = dict(p)
+    s.update({"line_width": p.get("line_width", 0.6), "travel_speed": 150.0, "check": True,
+              "nozzle_profile": [v for v in raw if v.strip()]})
+    s.pop("lat_points", None)
+    s.pop("lat_standing", None)
+    try:
+        if p.get("lat_classic"):
+            tp = wf.classic_toolpath([tuple(q) for q in pts], s)
+            cls = np.where(tp.travel, -1, 0)
+        else:
+            _, first = np.unique(np.round(pts, 4), axis=0, return_index=True)
+            first = np.sort(first)
+            st = None if standing is None else np.asarray(standing, bool)[first]
+            tp = lt.build(pts[first], s, standing=st)
+            cls = np.asarray(tp.meta["lattice_class"], int)
+    except Exception as ex:
+        return pts, None, None, str(ex)
+    return pts, tp, cls, None
 
 
 def _lattice_sketch(img, p):
-    pts, r = lattice_sketch_path(p)
-    path = np.asarray(r["path"], float).reshape(-1, 3)
-    trav = np.asarray(r["travel"], bool)
-    zmax = max(float(path[:, 2].max()) if len(path) else 20.0, 22.0)
-    P = Iso((-15, -15, -1), (15, 15, zmax + 1), margin=30)
-    printed = [i for i in range(1, len(path)) if not (trav[i - 1] and trav[i])]
-    moves = [i for i in range(1, len(path)) if trav[i - 1] and trav[i]]
-    for i in moves:                                      # travels: thin, dashed
-        polyline(img, P(path[i - 1:i + 1]), FAINT, 0.8, dash=2.5, alpha=0.7)
-    n = max(len(printed), 1)
-    for k, i in enumerate(printed):                      # struts: dark -> bright in print order
-        f = k / max(n - 1, 1)
-        col = (0.18 + 0.25 * f, 0.45 + 0.45 * f, 0.32 + 0.25 * f, 1.0)
-        polyline(img, P(path[i - 1:i + 1]), col, 1.8)
-    dots(img, P(pts), WHITE, 1.6)
-    pause = np.asarray(r["pause"], float)
-    dw = path[pause > 0] if len(pause) == len(path) else np.zeros((0, 3))
-    if len(dw):
-        dots(img, P(dw), WARN, 2.2)
-    hits = np.asarray(r.get("collisions") or [], float).reshape(-1, 3)
-    if len(hits):
-        dots(img, P(hits), (0.95, 0.25, 0.2, 1.0), 2.6)
+    pts, tp, cls, err = lattice_sketch_path(p)
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    if tp is not None and len(tp.pos):
+        pr = ~tp.travel
+        if pr.any():
+            lo = np.minimum(lo, tp.pos[pr].min(axis=0))
+            hi = np.maximum(hi, tp.pos[pr].max(axis=0))
+    pad = 0.08 * max(float((hi - lo).max()), 1.0)
+    P = Iso(lo - pad, hi + pad, margin=34)
+    if tp is None:
+        dots(img, P(pts), WHITE, 1.6)
+        text(img, (err or "nothing to print")[:40], design(img)[0] // 2, design(img)[1] - 12,
+             colour=WARN, size=6.0, align="center")
+        return img
+    path = tp.pos
+    trav = tp.travel
     marks = []
-    if printed:
-        a = path[printed[len(printed) // 2] - 1:printed[len(printed) // 2] + 1].mean(axis=0)
-        marks.append((1, P([a])[0], None, "motif"))
-    marks.append((2, P(pts[13:14])[0], None, "neighbours"))
-    if moves:
-        top = max(moves, key=lambda i: path[i, 2])
-        marks.append((3, P(path[top:top + 1])[0], None, "clearance"))
+    first_of = {}
+    for i in range(1, len(path)):
+        seg = path[i - 1:i + 1]
+        if trav[i]:
+            # travels: only the low part (the lift to the clearance height
+            # would push the drawing out of scale)
+            if trav[i - 1] and max(seg[:, 2]) > hi[2] + pad:
+                continue
+            polyline(img, P(seg), FAINT, 0.8, dash=2.5, alpha=0.6)
+            continue
+        c = int(cls[i]) if cls[i] >= 0 else 0
+        polyline(img, P(seg), LAT_COLOURS.get(c, GOOD), 2.0 if c != 1 else 1.6)
+        first_of.setdefault(c, i)
+    sk = np.asarray(tp.meta.get("lattice_skipped", np.zeros((0, 6))), float).reshape(-1, 6)
+    for row in sk:
+        polyline(img, P(row.reshape(2, 3)), SKIP_RED, 1.4, dash=2.0)
+    dots(img, P(pts), WHITE, 1.5)
+    dw = path[(tp.pause > 0) & ~trav]
     if len(dw):
-        marks.append((4, P(dw[-1:])[0], None, "dwell"))
+        dots(img, P(dw), MARK, 1.2)
+    hits = np.asarray(tp.meta.get("collisions") or [], float).reshape(-1, 3)
+    if len(hits):
+        # a few small red rings: where the hot end would touch (the count
+        # is in the title); the lines stay readable
+        step = max(len(hits) // 12, 1)
+        for q in P(hits[::step][:12]):
+            t = np.linspace(0, 2 * np.pi, 13)
+            polyline(img, np.column_stack([q[0] + 2.2 * np.cos(t), q[1] + 2.2 * np.sin(t)]),
+                     (0.95, 0.25, 0.2, 1.0), 0.9)
+    # the numbered markers: the settings that shape what they point at
+    up = [i for i in range(1, len(path)) if not trav[i] and cls[i] == 0 and tp.pause[i] > 0]
+    if up:
+        k = up[len(up) // 2]
+        marks.append((1, P(path[k:k + 1])[0], None, "apex dwell"))
+    for c, n in ((2, 2), (3, 3), (4, 4)):
+        if c in first_of:
+            i = first_of[c]
+            marks.append((n, P([path[i - 1:i + 1].mean(axis=0)])[0], None, ""))
+    if len(sk) and 3 not in first_of:
+        marks.append((3, P([sk[0].reshape(2, 3).mean(axis=0)])[0], None, ""))
     _place_markers(img, marks)
-    label = {"TRUSS": "Truss", "ZIGZAG": "Zigzag", "SPIKE": "Spike",
-             "SPIKE_RETRACE": "Spike Retrace: collides", "LATTICE": "Lattice"}.get(
-        p.get("wire_mode", "TRUSS"), "")
-    text(img, f"{label} · {len(printed)} struts", design(img)[0] // 2, design(img)[1] - 12,
-         colour=WARN if len(hits) else INK, size=7.0, align="center")
+    counts = {c: int((cls[1:] == c).sum()) for c in range(7)}
+    mode = {"TRUSS": "Truss", "LATTICE": "Lattice", "FLOORS": "Floors",
+            "PILLARS": "Pillars"}.get(str(p.get("wire_mode", "TRUSS")), "Truss")
+    if p.get("lat_classic"):
+        mode += " (2_4)"
+    bits = [mode, f"{len(pts)} points"]
+    if counts.get(3, 0) + counts.get(6, 0):
+        bits.append(f"{counts.get(3, 0) + counts.get(6, 0)} overhang")
+    if len(sk):
+        bits.append(f"{len(sk)} left out")
+    if len(hits):
+        bits.append(f"{len(hits)} collision{'s' if len(hits) != 1 else ''}")
+    text(img, "  ·  ".join(bits), design(img)[0] // 2, design(img)[1] - 12,
+         colour=WARN if (len(hits) or len(sk)) else INK, size=6.5, align="center")
     return img
 
 

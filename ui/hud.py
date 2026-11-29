@@ -40,32 +40,50 @@ class GCG_OT_hud_slice(bpy.types.Operator):
         return bpy.ops.gcg.slice('INVOKE_DEFAULT')
 
 
-class GCG_OT_hud_view(bpy.types.Operator):
-    """Preview settings: what the viewport shows"""
-    bl_idname = "gcg.hud_view"
-    bl_label = "Preview Settings"
-    bl_options = {'INTERNAL'}
+def _later(fn, window=None, area=None, region=None):
+    """Run fn (an operator call) once the click is over, in that view."""
+    def run():
+        try:
+            if window is not None and area is not None:
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    fn()
+            else:
+                fn()
+        except Exception as ex:
+            print("GCODE_GEN: viewport control", ex)
+        return None
+    bpy.app.timers.register(run, first_interval=0.01)
 
-    # The gizmo runs this on the mouse PRESS. A panel opened while the button
-    # is held closes again on the release (Blender treats it like a drag
-    # menu), so it opens only once the button is up (0.20.2): one click
-    # opens it, it stays (keep_open), a click outside closes it.
-    def invoke(self, context, event):
-        if event.value != 'PRESS':
-            return self.execute(context)
-        context.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
 
-    def modal(self, context, event):
-        if event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'ESC'} and event.value == 'RELEASE':
-            return self.execute(context)
-        if event.type == 'ESC':
-            return {'CANCELLED'}
-        return {'RUNNING_MODAL'}
+CLICK = {"xy": None}
 
-    def execute(self, context):
-        bpy.ops.wm.call_panel('INVOKE_DEFAULT', name="GCG_PT_view_quick", keep_open=True)
-        return {'FINISHED'}
+
+def open_view_panel(window=None, area=None, region=None):
+    """The preview settings panel, opened once the mouse button is up (a
+    panel opened on the press closes again on the release). It stays open
+    (keep_open) until a click outside it. The button sits at the bottom of
+    the view: the panel opens ABOVE it (the cursor is moved up for the call
+    and back at once; a popover opens where the mouse is)."""
+    def later():
+        xy = CLICK.get("xy")
+        ui = bpy.context.preferences.system.ui_scale or 1.0
+        try:
+            if xy is not None and window is not None:
+                window.cursor_warp(int(xy[0]), int(xy[1] + 250 * ui))
+            if window is not None and area is not None:
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    bpy.ops.wm.call_panel('INVOKE_DEFAULT', name="GCG_PT_view_quick",
+                                          keep_open=True)
+            else:
+                bpy.ops.wm.call_panel('INVOKE_DEFAULT', name="GCG_PT_view_quick",
+                                      keep_open=True)
+        except Exception as ex:
+            print("GCODE_GEN: preview settings", ex)
+        finally:
+            if xy is not None and window is not None:
+                window.cursor_warp(int(xy[0]), int(xy[1]))
+        return None
+    bpy.app.timers.register(later, first_interval=0.01)
 
 
 def _inside(rect, loc):
@@ -101,7 +119,7 @@ class GCG_GT_hud(bpy.types.Gizmo):
         g = context.scene.gcg
         if not (g.tool_on and g.show_hud):
             return -1
-        if self.part == "bar":
+        if self.part in ("bar", "play", "move", "mult"):
             tp = state.FINAL
             if tp is None or not len(tp.pos) or not g.show_overlay:
                 return -1
@@ -113,12 +131,33 @@ class GCG_GT_hud(bpy.types.Gizmo):
         return 0 if hit else -1
 
     def invoke(self, context, event):
+        g = context.scene.gcg
+        if self.part in ("switch", "play", "mult"):
+            CLICK["xy"] = (event.mouse_x, event.mouse_y)
+            # 0.21: the click is the gizmo's own (press .. release); the
+            # action runs in exit(), when the button is up
+            self.start = -1 if event.shift else 1
+            return {'RUNNING_MODAL'}
+        if self.part == "move":
+            self.start = g.layer_progress
+            self._move(context, event)
+            return {'RUNNING_MODAL'}
         if self.part != "bar":
             return {'PASS_THROUGH'}
-        g = context.scene.gcg
         self.start = g.layer_hi
         self._to(context, event)
         return {'RUNNING_MODAL'}
+
+    def _move(self, context, event):
+        from .operators import GCG_OT_play
+        if GCG_OT_play.running:
+            GCG_OT_play.running = False
+            GCG_OT_play.run_id += 1
+        p = draw.move_at(event.mouse_region_x, draw.hud_layout(context.region))
+        g = context.scene.gcg
+        if abs(p - g.layer_progress) > 1e-6:
+            g.layer_progress = min(p, 1.0)
+        context.region.tag_redraw()
 
     def _to(self, context, event):
         li = layer_at(context.scene, event.mouse_region_y, draw.hud_layout(context.region))
@@ -129,11 +168,26 @@ class GCG_GT_hud(bpy.types.Gizmo):
     def modal(self, context, event, tweak):
         if self.part == "bar":
             self._to(context, event)
+        elif self.part == "move":
+            self._move(context, event)
         return {'RUNNING_MODAL'}
 
     def exit(self, context, cancel):
         if cancel and self.part == "bar":
             context.scene.gcg.layer_hi = self.start
+        if cancel and self.part == "move":
+            context.scene.gcg.layer_progress = self.start
+        if not cancel and self.part == "switch":
+            open_view_panel(context.window, context.area, context.region)
+        if not cancel and self.part == "play":
+            _later(lambda: bpy.ops.gcg.play('INVOKE_DEFAULT', layer_only=True),
+                   context.window, context.area, context.region)
+        if not cancel and self.part == "mult":
+            g = context.scene.gcg
+            sp = draw.PLAY_SPEEDS
+            cur = min(range(len(sp)), key=lambda i: abs(sp[i] - g.play_speed))
+            g.play_speed = float(sp[max(0, min(len(sp) - 1, cur + int(self.start)))])
+            context.region.tag_redraw()
 
 
 class GCG_GGT_hud(bpy.types.GizmoGroup):
@@ -149,17 +203,16 @@ class GCG_GGT_hud(bpy.types.GizmoGroup):
         return g is not None and g.tool_on and g.show_hud
 
     def setup(self, context):
-        for part in ("slice", "switch", "bar"):
+        for part in ("slice", "switch", "bar", "play", "move", "mult"):
             gz = self.gizmos.new(GCG_GT_hud.bl_idname)
             gz.part = part
             gz.use_draw_hover = False
             if part == "slice":
                 gz.target_set_operator("gcg.hud_slice")
-            elif part == "switch":
-                gz.target_set_operator("gcg.hud_view")
 
 
-CLASSES = (GCG_OT_hud_slice, GCG_OT_hud_view, GCG_GT_hud, GCG_GGT_hud)
+
+CLASSES = (GCG_OT_hud_slice, GCG_GT_hud, GCG_GGT_hud)
 
 
 def register():
@@ -170,4 +223,4 @@ def register():
 def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
-    draw.HOVER.update(slice=False, switch=False, bar=False)
+    draw.HOVER.update(slice=False, switch=False, bar=False, play=False, move=False, mult=False)

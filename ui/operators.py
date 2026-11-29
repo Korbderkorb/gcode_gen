@@ -353,6 +353,14 @@ class GCG_OT_play(bpy.types.Operator):
     bl_label = "Play"
     running = False
     run_id = 0          # a stopped run's modal must not keep going after a restart
+    layer_only: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.layer_only:
+            return ("Play this layer: the nozzle runs through it at the speed beside the bar "
+                    "(click again to stop)")
+        return "Play the print: the nozzle runs through the layers (press again, or Esc, to stop)"
 
     def invoke(self, context, event):
         cls = GCG_OT_play
@@ -365,7 +373,7 @@ class GCG_OT_play(bpy.types.Operator):
         g = _g(context)
         if g.layer_progress >= 0.999:
             n = _layers()
-            if min(g.layer_hi, n - 1) >= n - 1:
+            if min(g.layer_hi, n - 1) >= n - 1 and not getattr(self, "layer_only", False):
                 g.layer_hi = 0
             g.layer_progress = 0.0
         cls.running = True
@@ -401,8 +409,8 @@ class GCG_OT_play(bpy.types.Operator):
         t_layer = max(float(lt[cur]) if len(lt) > cur else 1.0, 0.05)
         p = g.layer_progress + dt / t_layer
         while p >= 1.0:
-            if cur >= n - 1:
-                g.layer_hi = n - 1
+            if cur >= n - 1 or getattr(self, "layer_only", False):
+                g.layer_hi = cur
                 g.layer_progress = 1.0
                 cls.running = False
                 cls.run_id += 1
@@ -892,7 +900,8 @@ class GCG_OT_ams_slot(bpy.types.Operator):
                 f"Click for its settings")
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=320)
+        from . import side
+        return side.open_side(GCG_OT_ams_slot, context, event, "s", slot=self.slot)
 
     def draw(self, context):
         from . import ams
@@ -958,7 +967,8 @@ class GCG_OT_printer_settings(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=340)
+        from . import side
+        return side.open_side(GCG_OT_printer_settings, context, event, "m")
 
     def draw(self, context):
         from ..core import printers as pr
@@ -1035,7 +1045,8 @@ class GCG_OT_nozzle_settings(bpy.types.Operator):
                 f"{ams.fed_by(g, i)}. Click for its settings")
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=300)
+        from . import side
+        return side.open_side(GCG_OT_nozzle_settings, context, event, "s", index=self.index)
 
     def draw(self, context):
         from . import ams
@@ -1120,6 +1131,63 @@ class GCG_OT_quality_reset(bpy.types.Operator):
         return {'CANCELLED'}
 
 
+class GCG_OT_lattice_piece_next(bpy.types.Operator):
+    """Show another piece of the point cloud in the drawing"""
+    bl_idname = "gcg.lattice_piece_next"
+    bl_label = "Another Piece"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        g = _g(context)
+        g.lat_preview_seed = g.lat_preview_seed + 1
+        for area in context.screen.areas if context.screen else ():
+            area.tag_redraw()
+        return {'FINISHED'}
+
+
+class GCG_OT_lattice_calibration(bpy.types.Operator):
+    """Make a test piece: bridges over 1, 2, 3 ... free points between towers and
+    cantilevers 1, 2, 3 ... points long. It becomes the model, printed with
+    Unsupported: Print Anyway, so you see how far your filament reaches"""
+    bl_idname = "gcg.lattice_calibration"
+    bl_label = "Create Test Piece"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from ..core import lattice as lt
+        g = _g(context)
+        k = bridge.mm_per_unit(context.scene)
+        P = lt.calibration_points(g.calib_spacing, g.calib_steps)
+        lo, hi = P.min(axis=0), P.max(axis=0)
+        P = P - [(lo[0] + hi[0]) / 2 - g.bed_x / 2, (lo[1] + hi[1]) / 2 - g.bed_y / 2, lo[2]]
+        name = "GCG Calibration"
+        old = bpy.data.objects.get(name)
+        if old is not None and old.type == 'POINTCLOUD':
+            if g.source == old:
+                g.source = None
+            bpy.data.objects.remove(old)
+        pc = bpy.data.pointclouds.new(name)
+        pc.resize(len(P))
+        pc.points.foreach_set("co", (P / k).astype(np.float32).ravel())
+        ob = bpy.data.objects.new(name, pc)
+        context.scene.collection.objects.link(ob)
+        live.SUSPEND += 1
+        try:
+            g.mode = "WIRE_LATTICE"
+            g.lat_classic = False
+            g.lat_unsupported = "ANYWAY"
+            g.lat_chain = max(g.lat_chain, g.calib_steps + 1)
+            g.lat_max_cant = max(g.lat_max_cant, g.calib_spacing * (g.calib_steps + 1))
+            g.lat_max_bridge = max(g.lat_max_bridge, g.calib_spacing * (g.calib_steps + 2))
+            g.tol = min(g.tol, g.calib_spacing / 4)
+        finally:
+            live.SUSPEND -= 1
+        g.source = ob
+        self.report({'INFO'}, "Test piece made: Unsupported set to Print Anyway, Max Bridge / "
+                              "Cantilever / Overhang Chain raised so every span prints")
+        return {'FINISHED'}
+
+
 class GCG_OT_pic_detail(bpy.types.Operator):
     """The drawing large, with its legend"""
     bl_idname = "gcg.pic_detail"
@@ -1128,7 +1196,8 @@ class GCG_OT_pic_detail(bpy.types.Operator):
     name: StringProperty(options={'HIDDEN'})
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=420)
+        from . import side
+        return side.open_side(GCG_OT_pic_detail, context, event, "l", name=self.name)
 
     def draw(self, context):
         from . import panels
@@ -1145,7 +1214,8 @@ class GCG_OT_analysis_detail(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=360)
+        from . import side
+        return side.open_side(GCG_OT_analysis_detail, context, event, "m")
 
     def draw(self, context):
         from . import panels
@@ -2744,6 +2814,7 @@ class GCG_OT_texture_show(bpy.types.Operator):
 
 CLASSES = (GCG_OT_pick_slot, GCG_OT_slot_main, GCG_OT_printer_settings, GCG_OT_nozzle_settings, GCG_OT_ams_unit_nozzle,
            GCG_OT_slot_nozzle, GCG_OT_pic_detail, GCG_OT_quality_reset, GCG_OT_analysis_detail,
+           GCG_OT_lattice_piece_next, GCG_OT_lattice_calibration,
            GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
            GCG_OT_point_attribute_pick, GCG_OT_material_next, GCG_OT_ams_slot, GCG_OT_ams_info, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,

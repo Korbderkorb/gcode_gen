@@ -126,11 +126,12 @@ def detail(name, title, key, draw, rows, notes=(), design=256):
 
 
 def caption(layout, name, text, icon='INFO', alert=False):
-    """The line under a drawing: click for the drawing large with its legend."""
+    """The line under a drawing: a button (0.21: it looks like one) that
+    opens the drawing large with its legend beside the sidebar."""
     r = layout.row()
     r.alignment = 'CENTER'
     r.alert = alert
-    r.operator("gcg.pic_detail", text=text, icon=icon, emboss=False).name = name
+    r.operator("gcg.pic_detail", text=text + "  ›", icon=icon).name = name
 
 
 def swatch_icon(kind, colour):
@@ -166,9 +167,16 @@ def mode_rows(mode):
     """The legend of the slicing-mode drawing."""
     G = graphs
     if mode == "WIRE_LATTICE":
-        rows = [("grad", G.GOOD, "Printed strut (dark to bright: print order)"),
+        C = G.LAT_COLOURS
+        rows = [("thick", C[0], "Strut (up from a held point)"),
+                ("line", C[1], "Down strut (onto a held point)"),
+                ("thick", C[2], "Bridge (both ends held)"),
+                ("thick", C[3], "Cantilever (one end held) / unsupported"),
+                ("thick", C[4], "Support strut (added)"),
+                ("thick", C[5], "Bed line"),
+                ("dash", G.SKIP_RED, "Left out: nothing holds it"),
                 ("dash", G.FAINT, "Travel"), ("dots", G.WHITE, "Lattice point"),
-                ("dot", G.WARN, "Dwell"), ("dot", (0.95, 0.25, 0.2, 1.0),
+                ("dot", G.MARK, "Dwell"), ("dot", (0.95, 0.25, 0.2, 1.0),
                                           "Collision: the nozzle would hit a strut")]
     elif mode == "WIRE_RINGS":
         rows = [("thick", G.COLOURS["SETTINGS"], "Ring (printed flat)"),
@@ -386,11 +394,24 @@ class GCG_PT_view_quick(bpy.types.Panel):
         r.prop(g, "show_overlay", text="Path", toggle=True, icon='OUTLINER_DATA_CURVE')
         r.prop(g, "show_travel", text="Travel", toggle=True, icon='TRACKING')
         r = col.row(align=True)
+        r.prop(g, "show_markers", text="Markers", toggle=True, icon='PMARKER_ACT')
+        r.prop(g, "show_collisions", text="Collisions", toggle=True, icon='ERROR')
+        r = col.row(align=True)
         r.prop(g, "layer_only", text="Only Layer", toggle=True, icon='SNAP_FACE')
         r.prop(g, "dim_lower", text="Dim Below", toggle=True, icon='MOD_MASK')
         r = col.row(align=True)
         r.prop(g, "show_bed", text="Volume", toggle=True, icon='MESH_GRID')
         r.prop(g, "show_legend", text="Legend", toggle=True, icon='INFO')
+        r = col.row(align=True)
+        r.prop(g, "on_top", toggle=True)
+        r.prop(g, "show_overhang_mesh", text="Overhangs", toggle=True, icon='MOD_SOLIDIFY')
+        col = lay.column(align=True)
+        sub = col.row(align=True)
+        sub.enabled = not g.layer_only
+        sub.prop(g, "layer_lo", text="Show From Layer")
+        if g.display == "LINES":
+            col.prop(g, "line_px")
+        col.prop(g, "play_speed", text="Play Speed")
 
 
 # ------------------------------------------------------------------ 1 Printer
@@ -490,8 +511,8 @@ class GCG_PT_printer(Step, bpy.types.Panel):
                 bits = [f"{a['count']:,} points", f"spacing {a['spacing']:.1f} mm",
                         f"{a['bottom']} on the bed"]
                 warn = a.get("too_close") or a.get("duplicates")
-                r.operator("gcg.analysis_detail", text=" · ".join(bits),
-                           icon='ERROR' if warn else 'POINTCLOUD_DATA', emboss=False)
+                r.operator("gcg.analysis_detail", text=" · ".join(bits) + "  ›",
+                           icon='ERROR' if warn else 'POINTCLOUD_DATA')
             elif a and not a.get("empty"):
                 bad = (not a["watertight"]) or a["inside_out"]
                 bits = ["Closed" if not bad else "Not closed"]
@@ -501,9 +522,8 @@ class GCG_PT_printer(Step, bpy.types.Panel):
                 else:
                     bits.append(f"{a['est_layers']} layers")
                 r.alert = bad
-                r.operator("gcg.analysis_detail", text=" · ".join(bits),
-                           icon='ERROR' if bad or a.get("needs_support") else 'CHECKMARK',
-                           emboss=False)
+                r.operator("gcg.analysis_detail", text=" · ".join(bits) + "  ›",
+                           icon='ERROR' if bad or a.get("needs_support") else 'CHECKMARK')
             else:
                 r.operator("gcg.analyze", text="Analyze Model", icon='VIEWZOOM')
         st = printers.gcode_status(g.printer_slug)
@@ -611,7 +631,7 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
         hr.label(text=ams.nozzle_name(g, i), icon='TOOL_SETTINGS')
         if n is not None:
             hr.label(text=f"{n.diameter:g} mm · {n.volume}")
-        hr.operator("gcg.nozzle_settings", text="", icon='PREFERENCES', emboss=False).index = i
+        hr.operator("gcg.nozzle_settings", text="", icon="PREFERENCES").index = i
         r = box.row()
         r.scale_y = 0.8
         r.label(text="Fed by: " + ams.fed_by(g, i))
@@ -763,9 +783,10 @@ MODE_LEGEND = {
              "the numbered settings below",
     "WIRE_RINGS": "Rings printed flat, joined by struts printed in the air. The numbered "
                   "markers are the numbered settings below",
-    "WIRE_LATTICE": "The chosen motif on a small grid of points: printed struts dark to bright "
-                    "in print order, travels dashed, dwells as dots, red = a strut the nozzle "
-                    "would hit. The numbered markers are the numbered settings below",
+    "WIRE_LATTICE": "A small piece of your point cloud sliced for real with these settings "
+                    "(the refresh button picks another piece). Its lowest points count as held "
+                    "where the whole cloud holds them. Colours: the kind of line. The numbered "
+                    "markers are the numbered settings below",
     "CURVE": "Your own path from a curve or mesh edges, with its point attributes. The "
              "numbered markers are the numbered settings below",
 }
@@ -777,7 +798,7 @@ def graphs_title(mode):
 
 
 def diagram_params(g):
-    return {
+    d = {
         "layer_height": g.layer_height, "first_layer_height": g.first_layer_height,
         "line_width": g.line_width if g.mode not in ("WIRE_RINGS", "WIRE_LATTICE") else g.strand_width,
         "walls": g.walls, "bottom_layers": g.bottom_layers, "top_layers": g.top_layers,
@@ -789,6 +810,32 @@ def diagram_params(g):
         "wire_mode": g.wire_mode, "triangulate": g.triangulate, "clearance": g.clearance,
         "dwell_ms": g.dwell_ms, "nozzle_profile": g.nozzle_profile,
     }
+    if g.mode == "WIRE_LATTICE":
+        for k in ("lat_classic", "lat_min_angle", "lat_max_bridge", "lat_max_cant", "lat_chain",
+                  "lat_unsupported", "lat_support_angle", "lat_from_bed", "lat_pillar_angle",
+                  "bridge_sag", "cant_sag", "cant_dwell", "apex_sag", "apex_knot", "foot_knot",
+                  "knot_sync", "foot_dwell_ms", "tol", "strand_width"):
+            d[k] = getattr(g, k)
+        d["line_width"] = g.strand_width
+        d["lat_seed"] = g.lat_preview_seed
+    return d
+
+
+_PIECE = {}
+
+
+def lattice_piece(g):
+    """(key, points, standing) of the piece of the point cloud the lattice
+    drawing shows (from the analysis in memory: panels never sample)."""
+    ap = state.ANALYSIS_POINTS
+    if ap is None or g.source is None or g.source.name != ap.get("name"):
+        return ("demo",), None, None
+    a = state.ANALYSIS or {}
+    key = (ap["name"], len(ap["mm"]), id(ap), int(g.lat_preview_seed), round(g.tol, 4))
+    if _PIECE.get("key") != key:
+        pts, held = graphs.lattice_piece(ap["mm"], g.lat_preview_seed, g.tol, a.get("spacing"))
+        _PIECE.update(key=key, pts=pts, held=held)
+    return key, _PIECE["pts"], _PIECE["held"]
 
 
 class GCG_PT_settings(Step, bpy.types.Panel):
@@ -805,6 +852,10 @@ class GCG_PT_settings(Step, bpy.types.Panel):
         dp = diagram_params(g)
         key = "mode " + m + " " + str(sorted((k, round(v, 4) if isinstance(v, float) else v)
                                              for k, v in dp.items()))
+        if m == "WIRE_LATTICE":
+            pk, pts, held = lattice_piece(g)
+            key += str(pk)
+            dp["lat_points"], dp["lat_standing"] = pts, held
         draw_mode = (lambda m=m, dp=dp: graphs.mode_diagram(m, dp))
         picture(lay, context, "mode", key, draw_mode, graphs_title(m), MODE_LEGEND.get(m, ""), 0.9)
         _MARKS.clear()
@@ -868,11 +919,15 @@ class GCG_PT_settings(Step, bpy.types.Panel):
                 col.prop(g, "layer_height")
                 col.prop(g, "seam")
         elif m == "WIRE_LATTICE":
-            marked(col, 1, g, "wire_mode")
-            marked(col, 2, g, "neighbors")
-            marked(col, 3, g, "clearance")
-            marked(col, 4, g, "dwell_ms")
+            r = col.row(align=True)
+            r.use_property_split = False
+            r.prop(g, "wire_mode", expand=True)
+            col.separator()
+            col.prop(g, "neighbors")
+            col.prop(g, "tol")
             col.prop(g, "strand_width")
+            marked(col, 1, g, "dwell_ms")
+            col.prop(g, "clearance")
             col.label(text="Point attributes: 4 Modify Path, Where",
                       icon='OUTLINER_DATA_POINTCLOUD')
         else:
@@ -892,7 +947,14 @@ class GCG_PT_settings(Step, bpy.types.Panel):
         if adv(context):
             lay.prop(g, "use_mesh_normals")
         detail("mode", graphs_title(m), key, draw_mode, mode_rows(m), [MODE_LEGEND.get(m, "")])
-        caption(caption_at, "mode", graphs_title(m) + " · legend")
+        if m == "WIRE_LATTICE":
+            r = caption_at.row(align=True)
+            r.alignment = 'CENTER'
+            r.operator("gcg.pic_detail", text=graphs_title(m) + " · legend  ›",
+                       icon='INFO').name = "mode"
+            r.operator("gcg.lattice_piece_next", text="", icon='FILE_REFRESH')
+        else:
+            caption(caption_at, "mode", graphs_title(m) + " · legend")
 
 
 def _num3(v):
@@ -1120,9 +1182,8 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         lay = self.layout
         _split(lay)
         if g.mode == "WIRE_LATTICE":
-            col = lay.column(align=True)
-            col.prop(g, "triangulate")
-            col.prop(g, "tol")
+            self._lattice(context, lay, g)
+            return
         rings = g.mode == "WIRE_RINGS" and g.wire_structure == "RINGS"
         edges = g.mode == "WIRE_RINGS" and g.wire_structure == "EDGES"
         if rings:
@@ -1167,6 +1228,119 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             lay.prop(g, "wire_base")
         lay.prop(g, "check_collisions")
         lay.prop(g, "nozzle_profile", text="Hot End")
+
+    def _lattice(self, context, lay, g):
+        """Point Lattice (0.21): every kind of line with its own speed,
+        flow, sag compensation, dwell and fan."""
+        classic = g.lat_classic
+        col = lay.column(heading="Struts", align=True)
+        col.prop(g, "speed_strut", text="Speed")
+        col.prop(g, "strut_flow", text="Flow")
+        col.prop(g, "speed_down")
+        col.prop(g, "foot_dwell_ms")
+        col.prop(g, "apex_sag")
+        col.prop(g, "apex_knot")
+        sub = col.column(align=True)
+        sub.active = not g.knot_sync
+        sub.prop(g, "foot_knot")
+        col.prop(g, "knot_sync")
+        col.enabled = not classic
+        col = lay.column(heading="Bridges", align=True)
+        col.enabled = not classic
+        marked(col, 2, g, "bridge_speed", text="Speed")
+        col.prop(g, "bridge_flow", text="Flow")
+        col.prop(g, "bridge_sag", text="Sag Compensation")
+        col.prop(g, "fan_bridge", text="Fan")
+        col = lay.column(heading="Cantilevers", align=True)
+        col.enabled = not classic
+        marked(col, 3, g, "cant_speed", text="Speed")
+        col.prop(g, "cant_flow", text="Flow")
+        col.prop(g, "cant_sag", text="Sag Compensation")
+        col.prop(g, "cant_dwell")
+        col.prop(g, "fan_cant", text="Fan")
+        col = lay.column(align=True)
+        col.prop(g, "ring_flow", text="Bed Line Flow")
+        if g.wire_mode == "TRUSS":
+            col.prop(g, "triangulate")
+        lay.prop(g, "check_collisions")
+        lay.prop(g, "nozzle_profile", text="Hot End")
+        if adv(context):
+            lay.prop(g, "lat_classic")
+
+
+class GCG_PT_overhangs(Sub, bpy.types.Panel):
+    """Point Lattice: which lines count as held, how far overhangs may reach,
+    and what happens to lines nothing holds"""
+    bl_label = "Overhangs"
+    bl_parent_id = "GCG_PT_settings"
+    glyph = "SUPPORT"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode == "WIRE_LATTICE"
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        _split(lay)
+        lay.active = not g.lat_classic
+        if g.lat_classic:
+            lay.label(text="2_4 Order: no support rules", icon='INFO')
+        col = lay.column(align=True)
+        col.prop(g, "lat_min_angle")
+        col.prop(g, "lat_max_bridge")
+        col.prop(g, "lat_max_cant")
+        col.prop(g, "lat_chain")
+        lay.label(text="Lines nothing holds:")
+        r = lay.row(align=True)
+        r.use_property_split = False
+        r.prop(g, "lat_unsupported", expand=True)
+        if g.lat_unsupported == "SUPPORT":
+            col = lay.column(align=True)
+            marked(col, 4, g, "lat_support_angle")
+            col.prop(g, "lat_from_bed")
+        if g.wire_mode == "PILLARS":
+            lay.prop(g, "lat_pillar_angle")
+        st = state.BASE.meta.get("lattice_counts") if (state.BASE is not None
+                                                        and state.BASE.meta) else None
+        if st and g.mode == "WIRE_LATTICE":
+            box = lay.box()
+            c = box.column(align=True)
+            c.scale_y = 0.8
+            for name, n in st.items():
+                if n:
+                    c.label(text=f"{name}: {n:,}")
+            sk = state.BASE.meta.get("lattice_skipped")
+            if sk is not None and len(sk):
+                c.label(text=f"Left out: {len(sk):,}", icon='ERROR')
+
+
+class GCG_PT_calibration(Sub, bpy.types.Panel):
+    """A test piece: bridges and cantilevers of growing length. Print it once per
+    filament and read off what held"""
+    bl_label = "Calibration"
+    bl_parent_id = "GCG_PT_settings"
+    bl_options = {'DEFAULT_CLOSED'}
+    glyph = "ADHESION"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode == "WIRE_LATTICE"
+
+    def draw(self, context):
+        g = context.scene.gcg
+        lay = self.layout
+        col = lay.column(align=True)
+        for line in ("Bridges and cantilevers, each one point longer",
+                     "than the last. It prints with Unsupported: Print",
+                     "Anyway; set Max Bridge / Max Cantilever to the",
+                     "longest that held."):
+            col.label(text=line)
+        _split(lay)
+        col = lay.column(align=True)
+        col.prop(g, "calib_spacing")
+        col.prop(g, "calib_steps")
+        lay.operator("gcg.lattice_calibration", icon='MOD_LATTICE')
 
 
 class GCG_PT_mix(Sub, bpy.types.Panel):
@@ -1745,7 +1919,7 @@ class GCG_PT_preview(Step, bpy.types.Panel):
             return
         nl = int(tp.layer.max()) + 1
         hi = min(g.layer_hi, nl - 1)
-        zs = tp.pos[tp.layer == hi, 2]
+        zs = tp.pos[(tp.layer == hi) & ~tp.travel, 2]  # printed points: not the travel lifts
         z = float(zs.max()) if len(zs) else 0.0
         box = lay.box()
         head = box.row(align=True)
@@ -1894,7 +2068,7 @@ for _c in (GCG_PT_speeds, GCG_PT_retraction, GCG_PT_adaptive, GCG_PT_mix, GCG_PT
 
 CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament,
            GCG_PT_settings, GCG_PT_multi, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
-           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density,
+           GCG_PT_wire, GCG_PT_overhangs, GCG_PT_calibration, GCG_PT_mix, GCG_PT_wire_density,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 

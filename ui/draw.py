@@ -746,17 +746,33 @@ def hud_layout(region=None, ui=None):
     x0 = cx - (bw + 6 * ui + sw) / 2
     y0 = 14 * ui
     bar_x = left + 10 * ui
-    by0, by1 = 30 * ui, max(30 * ui + 120 * ui, H * 0.5)
+    # 0.21: the layer bar starts above the move row (play, move bar, speed)
+    by0, by1 = 62 * ui, max(62 * ui + 120 * ui, H * 0.5)
+    my0, my1 = 16 * ui, 38 * ui
+    mx0 = bar_x + 18 * ui
+    mx1 = max(min(mx0 + 220 * ui, x0 - 60 * ui), mx0 + 60 * ui)
     return {
         "slice": (x0, y0, x0 + bw, y0 + bh),
         "switch": (x0 + bw + 6 * ui, y0, x0 + bw + 6 * ui + sw, y0 + bh),
         "bar": (bar_x - 12 * ui, by0 - 10 * ui, bar_x + 12 * ui, by1 + 10 * ui),
+        "play": (bar_x - 11 * ui, my0, bar_x + 11 * ui, my1),
+        "move": (mx0, my0, mx1, my1),
+        "mult": (mx1 + 6 * ui, my0, mx1 + 48 * ui, my1),
+        "move_x0": mx0 + 6 * ui, "move_x1": mx1 - 6 * ui,
         "bar_x": bar_x, "bar_y0": by0, "bar_y1": by1,
         "legend_x": bar_x + 30 * ui, "ui": ui,
     }
 
 
-HOVER = {"slice": False, "switch": False, "bar": False}
+HOVER = {"slice": False, "switch": False, "bar": False, "play": False, "move": False,
+         "mult": False}
+PLAY_SPEEDS = (1, 2, 5, 10, 20, 50, 100, 200, 500)
+
+
+def move_at(x, L):
+    """The share of the layer under x (region pixels) of the move bar."""
+    a, b = L["move_x0"], L["move_x1"]
+    return float(min(max((x - a) / max(b - a, 1.0), 0.0), 1.0))
 
 
 def layer_label(scene):
@@ -767,7 +783,7 @@ def layer_label(scene):
         return None
     nl = int(tp.layer.max()) + 1
     hi = min(g.layer_hi, nl - 1)
-    zs = tp.pos[tp.layer == hi, 2]
+    zs = tp.pos[(tp.layer == hi) & ~tp.travel, 2]  # printed points: not the travel lifts
     z = float(zs.max()) if len(zs) else 0.0
     move = "" if g.layer_progress >= 0.999 else f"  {g.layer_progress * 100:.0f}% of the layer"
     return f"Layer {hi + 1} / {nl}   Z {z:.2f} mm{move}"
@@ -927,7 +943,7 @@ def _draw_bar(scene, L, font):
         blf.position(font, x + 12 * ui, y0 - 4 * ui, 0)
         blf.draw(font, "1")
     # the label beside the handle
-    zs = tp.pos[tp.layer == hi, 2]
+    zs = tp.pos[(tp.layer == hi) & ~tp.travel, 2]  # printed points: not the travel lifts
     z = float(zs.max()) if len(zs) else 0.0
     blf.size(font, 13 * ui)
     blf.color(font, *acc)
@@ -958,13 +974,79 @@ def draw_hud(height=None):
             _draw_button(scene, L, font)
             if bar:
                 _draw_bar(scene, L, font)
+                _draw_move(scene, L, font)
         x = L["legend_x"] if bar else _left_margin(ui)
-        _draw_legend(scene, g, x, ui, font)
+        _draw_legend(scene, g, x, ui, font, base=(L["bar_y0"] - 8 * ui) if bar else 22 * ui)
     finally:
         gpu.state.blend_set('NONE')
 
 
-def _draw_legend(scene, g, x, ui, font):
+def _draw_move(scene, L, font):
+    """The move row under the layer bar (0.21): play / pause this layer, the
+    nozzle's way through it (drag), the play speed (click: faster, Shift:
+    slower)."""
+    from .operators import GCG_OT_play
+    g = scene.gcg
+    ui = L["ui"]
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    acc = (0.98, 0.80, 0.40, 1.0)
+    ink = (0.95, 0.96, 0.98, 1.0)
+    # play / pause
+    x0, y0, x1, y1 = L["play"]
+    hov = HOVER.get("play", False)
+    _shadowed(sh, L["play"], 6 * ui, (0.22, 0.23, 0.26, 0.95) if hov else (0.15, 0.16, 0.18, 0.92),
+              ui)
+    cx, cy, s_ = (x0 + x1) / 2, (y0 + y1) / 2, 4.5 * ui
+    if GCG_OT_play.running:
+        for dx in (-2.2 * ui, 2.2 * ui):
+            _rect(sh, cx + dx - 1.1 * ui, cy - s_, cx + dx + 1.1 * ui, cy + s_, ink)
+    else:
+        b = batch_for_shader(sh, 'TRIS', {"pos": [(cx - s_ * 0.7, cy - s_), (cx - s_ * 0.7, cy + s_),
+                                                  (cx + s_, cy)]})
+        sh.bind()
+        sh.uniform_float("color", ink)
+        b.draw(sh)
+    # the move bar
+    x0, y0, x1, y1 = L["move"]
+    a, b_ = L["move_x0"], L["move_x1"]
+    cy = (y0 + y1) / 2
+    hov = HOVER.get("move", False)
+    _shadowed(sh, (a, cy - 2 * ui, b_, cy + 2 * ui), 2 * ui, (0.30, 0.31, 0.35, 0.95), ui)
+    p = float(g.layer_progress)
+    hx = a + (b_ - a) * p
+    _round_rect(sh, a, cy - 2 * ui, max(hx, a + 4 * ui), cy + 2 * ui, 2 * ui,
+                (acc[0], acc[1], acc[2], 0.85))
+    _shadowed(sh, (hx - 5 * ui, cy - 7 * ui, hx + 5 * ui, cy + 7 * ui), 3.5 * ui,
+              (1.0, 0.90, 0.60, 1) if hov else acc, ui)
+    # its label: the layer's time so far
+    tp = state.FINAL
+    e = state.EST
+    nl = int(tp.layer.max()) + 1
+    hi = min(g.layer_hi, nl - 1)
+    txt = f"Layer {hi + 1}  ·  {p * 100:.0f}%"
+    if e is not None and len(e.get("layer_time", [])) > hi:
+        from ..core.gcode import format_duration
+        lt = float(e["layer_time"][hi])
+        txt += f"  ·  {format_duration(lt * p)} / {format_duration(lt)}"
+    blf.size(font, 10 * ui)
+    blf.color(font, 0.62, 0.64, 0.70, 1)
+    blf.position(font, a, y1 + 3 * ui, 0)
+    blf.draw(font, txt)
+    # the speed
+    x0, y0, x1, y1 = L["mult"]
+    hov = HOVER.get("mult", False)
+    _shadowed(sh, L["mult"], 6 * ui, (0.22, 0.23, 0.26, 0.95) if hov else (0.15, 0.16, 0.18, 0.92),
+              ui)
+    sp = g.play_speed
+    label = f"x{sp:g}" if sp < 1000 else "x1k"
+    blf.size(font, 11 * ui)
+    tw = blf.dimensions(font, label)[0]
+    blf.color(font, *ink)
+    blf.position(font, (x0 + x1) / 2 - tw / 2, (y0 + y1) / 2 - 4 * ui, 0)
+    blf.draw(font, label)
+
+
+def _draw_legend(scene, g, x, ui, font, base=None):
     if not (g.show_legend and (g.show_overlay or g.show_bed)):
         return
     blf.size(font, 11 * ui)
@@ -982,7 +1064,9 @@ def _draw_legend(scene, g, x, ui, font):
     present = []
     if leg and leg[0] == "FEATURE":
         pf = set(np.unique(state.FINAL.feature[state.FINAL.printing()]).tolist())
-        present = [(label, col) for i, (code, label, col) in enumerate(FEATURES)
+        lat = g.mode == "WIRE_LATTICE"
+        present = [("Bed Line" if (lat and code == "RING") else label, col)
+                   for i, (code, label, col) in enumerate(FEATURES)
                    if i in pf and code != "TRAVEL"]
     elif leg and leg[0] == "MATERIAL":
         cols, names = material_palette(bpy.context.scene)
@@ -992,7 +1076,7 @@ def _draw_legend(scene, g, x, ui, font):
     leg_h = 0
     if leg:
         leg_h = (len(present) * 15 * ui if leg[0] in ("FEATURE", "MATERIAL") else 30 * ui) + 8 * ui
-    y = 22 * ui + leg_h + line_h * (len(lines) - 1)
+    y = (22 * ui if base is None else base) + leg_h + line_h * (len(lines) - 1)
     for txt, col in lines:
         blf.color(font, *col)
         blf.position(font, x, y, 0)

@@ -197,6 +197,17 @@ def settings(scene):
         "adaptive_blend": g.adaptive_blend,
         "wire_mode": g.wire_mode, "neighbors": g.neighbors, "triangulate": g.triangulate,
         "tol": g.tol, "clearance": g.clearance, "check": g.check_collisions,
+        # Point Lattice 0.21
+        "lat_classic": g.lat_classic, "lat_min_angle": g.lat_min_angle,
+        "lat_max_bridge": g.lat_max_bridge, "lat_max_cant": g.lat_max_cant,
+        "lat_chain": g.lat_chain, "lat_unsupported": g.lat_unsupported,
+        "lat_support_angle": g.lat_support_angle, "lat_from_bed": g.lat_from_bed,
+        "lat_pillar_angle": g.lat_pillar_angle,
+        "bridge_speed": g.bridge_speed, "bridge_flow": g.bridge_flow, "bridge_sag": g.bridge_sag,
+        "cant_speed": g.cant_speed, "cant_flow": g.cant_flow, "cant_sag": g.cant_sag,
+        "cant_dwell": g.cant_dwell,
+        "feature_fan": ({F["BRIDGE"]: g.fan_bridge, F["CANTILEVER"]: g.fan_cant}
+                        if g.mode == "WIRE_LATTICE" else {}),
         "nozzle_profile": _floats(g.nozzle_profile),
         "filament_diameter": g.filament_diameter, "filament_density": g.filament_density,
         "filament_type": g.filament if g.filament != "CUSTOM" else "PLA",
@@ -393,7 +404,14 @@ def effect_dicts(scene, only_enabled=True):
             "line_min": e.line_min, "support_check": e.support_check,
             "bridge_max": e.bridge_max,
             "features": ({F[f] for f in e.features} | ({F["BOTTOM"]} if e.type == "MATERIAL"
-                                                       and "SOLID" in e.features else set())),
+                                                       and "SOLID" in e.features else set())
+                         # 0.21: the Point Lattice's bridges, overhangs and support
+                         # struts are wire struts too
+                         | ({F["BRIDGE"], F["CANTILEVER"], F["BRACE"]}
+                            if "STRUT" in e.features else set())
+                         # its bed lines (RING) too
+                         | ({F["RING"]} if "STRUT" in e.features
+                            and scene.gcg.mode == "WIRE_LATTICE" else set())),
             "material": mat, "slot": e.slot,
             # 0.18: an Attribute's input range, the value at weight 0, dwell by weight
             "attr_auto": e.attr_auto, "attr_lo": e.attr_lo, "attr_hi": e.attr_hi,

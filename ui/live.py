@@ -13,7 +13,8 @@ ORDER = ("slice", "effects", "final", "stats", "preview")
 _pending = set()
 _registered = False
 _last = 0.0
-DELAY = {"slice": 0.25, "effects": 0.06, "final": 0.05, "stats": 0.05, "preview": 0.0}
+DELAY = {"slice": 0.25, "effects": 0.06, "final": 0.05, "stats": 0.05, "preview": 0.0,
+         "analyze": 0.4}
 SUSPEND = 0   # >0 while operators write settings in bulk
 
 
@@ -47,7 +48,7 @@ def _run():
         if scene is None:
             return None
         g = scene.gcg
-        if "analyze" in jobs and g.source is not None and g.source.type == 'MESH':
+        if "analyze" in jobs and g.source is not None and g.source.type in ('MESH', 'POINTCLOUD'):
             try:
                 bridge.analyze(scene)
             except Exception as e:

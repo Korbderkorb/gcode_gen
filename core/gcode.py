@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.20.2"
+VERSION = "0.21.0"
 
 
 def line_area(w, h):
@@ -150,7 +150,7 @@ TIME_GROUPS = [
     ("Inner walls", ("INNER",)),
     ("Top/bottom", ("SOLID", "BOTTOM")),
     ("Infill", ("INFILL",)),
-    ("Wireframe", ("RING", "STRUT")),
+    ("Wireframe", ("RING", "STRUT", "BRIDGE", "CANTILEVER", "BRACE")),
     ("Custom path", ("CUSTOM",)),
     ("Skirt/brim", ("SKIRT", "BRIM")),
     ("Support", ("SUPPORT", "INTERFACE")),
@@ -717,6 +717,11 @@ def emit_standalone(tp, s, slug):
     retract_end = set(b for a, b, ln in runs if a in retracting)
     fan_layer = int(s.get("fan_first_layer", 1))
     fan_val = int(round(max(min(s.get("fan_speed", 1.0), 1.0), 0.0) * 255))
+    # 0.21: a fan per kind of line (Point Lattice bridges / overhangs), from
+    # the fan layer on; back to the filament's fan after
+    feat_fan = {int(k): int(round(max(min(float(v), 1.0), 0.0) * 255))
+                for k, v in (s.get("feature_fan") or {}).items()}
+    fan_now = None
     temp_first, temp = int(round(s["nozzle_temp_first"])), int(round(s["nozzle_temp"]))
     bed_first, bed = int(round(s["bed_temp_first"])), int(round(s["bed_temp"]))
     cur_layer = -1
@@ -838,6 +843,7 @@ def emit_standalone(tp, s, slug):
                     w(f"M140 S{bed}")
             if cur_layer == fan_layer:
                 w(f"M106 S{fan_val}")
+                fan_now = fan_val
                 if bambu and s.get("aux_fan", False):
                     w("M106 P2 S{}".format(fan_val))
         if i == 0:
@@ -854,6 +860,11 @@ def emit_standalone(tp, s, slug):
             if f != last_feat:
                 last_feat = f
                 w(f";TYPE:{_TYPE.get(int(f), 'Custom')}")
+                if feat_fan and fan_now is not None:
+                    want = feat_fan.get(int(f), fan_val)
+                    if want != fan_now:
+                        w(f"M106 S{want} ; fan for this kind of line")
+                        fan_now = want
             if E[i] > 0:
                 w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} E{E[i]:.5f} F{V[i] * 60:.0f}")
             elif L[i] > 0:
@@ -943,4 +954,5 @@ _TYPE = {F["OUTER"]: "WALL-OUTER", F["INNER"]: "WALL-INNER", F["INFILL"]: "FILL"
          F["SOLID"]: "SKIN", F["SPIRAL"]: "WALL-OUTER", F["STRUT"]: "SUPPORT",
          F["RING"]: "WALL-OUTER", F["CUSTOM"]: "WALL-OUTER", F["BOTTOM"]: "SKIN",
          F["SKIRT"]: "SKIRT", F["BRIM"]: "SKIRT", F["SUPPORT"]: "SUPPORT",
-         F["INTERFACE"]: "SUPPORT-INTERFACE"}
+         F["INTERFACE"]: "SUPPORT-INTERFACE", F["BRIDGE"]: "SUPPORT",
+         F["CANTILEVER"]: "SUPPORT", F["BRACE"]: "SUPPORT"}

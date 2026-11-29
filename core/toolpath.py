@@ -43,6 +43,11 @@ FEATURES = [
     ("BRIM", "Brim", (0.30, 0.75, 0.70)),
     ("SUPPORT", "Support", (0.62, 0.66, 0.74)),
     ("INTERFACE", "Support Interface", (0.42, 0.52, 0.82)),
+    # Point Lattice line classes (0.21): effects that act on wire struts act
+    # on these too (bridge.effect_dicts)
+    ("BRIDGE", "Wire Bridge", (0.30, 0.60, 0.98)),
+    ("CANTILEVER", "Wire Overhang", (0.98, 0.62, 0.18)),
+    ("BRACE", "Support Strut", (0.72, 0.45, 0.95)),
 ]
 F = {code: i for i, (code, _, _) in enumerate(FEATURES)}
 
