@@ -274,7 +274,8 @@ def stats(tp, mats, setup, flush_mm3, seg=None, s=None):
     ch_t = float(setup.get("change_time", 60.0))
     for k, a, b in changes:
         tb, ta = int(mats[b].get("tool", 0)), int(mats[a].get("tool", 0))
-        pv = toolchange.purge_volume(setup, mats, loaded, a, b, flush_mm3)
+        pv = toolchange.purge_volume(setup, mats, loaded, a, b, flush_mm3,
+                                     bool((s or {}).get("flush_by_colour", False)))
         if tb != ta:
             switches += 1
             t += sw_t

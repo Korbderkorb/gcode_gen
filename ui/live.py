@@ -47,6 +47,11 @@ def _run():
         if scene is None:
             return None
         g = scene.gcg
+        if "analyze" in jobs and g.source is not None and g.source.type == 'MESH':
+            try:
+                bridge.analyze(scene)
+            except Exception as e:
+                print("GCODE_GEN: analysis", e)
         if "slice" in jobs and g.auto_slice and g.source is not None:
             bridge.slice_scene(scene)           # effects and stats included
         else:

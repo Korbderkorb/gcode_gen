@@ -81,6 +81,7 @@ def apply_printer(g, slug):
         except (TypeError, ValueError):
             pass
     g.profile_id = ""
+    g.quality_id = ""
     try:
         from . import ams
         ams.load(g)
@@ -140,6 +141,146 @@ def _set_profile(self, value):
     self.profile_id = ""
 
 
+# ---- nozzle size and quality preset (0.20, core/quality.py) ----------------
+_QUALITY_ITEMS = []
+_QUALITY_DATA = {}
+_NOZZLE_ITEMS = []
+
+
+def _model(g):
+    from . import ams
+    return ams.toolchange_model(g)
+
+
+def quality_list(g):
+    """[(id, name, description, settings or None)]: the presets for this
+    printer and nozzle, then the imported / saved profiles."""
+    from ..core import profiles, quality
+    p = printers.get(g.printer_slug)
+    out = []
+    for name, st in quality.presets(p.get("firmware"), _model(g), g.nozzle_diameter):
+        src = "Bambu Studio" if p.get("firmware") == "bambu" and "mm " not in name[:6] \
+            else "GCODE GEN, from the nozzle size"
+        out.append(("Q:" + name, name, f"{src}: layer {st['layer_height']:g} mm, "
+                    f"first layer {st.get('first_layer_height', 0):g} mm, line "
+                    f"{st.get('line_width', 0):g} mm, {st.get('walls', 2)} walls", st))
+    for pid, pr in profiles.for_printer(g.printer_slug):
+        nd = (pr.get("settings") or {}).get("nozzle_diameter")
+        if nd and abs(float(nd) - g.nozzle_diameter) > 1e-6:
+            continue
+        tag = "" if pr.get("builtin") else " (yours)"
+        out.append(("P:" + pid, pr["name"] + tag, f"From {pr.get('source') or 'GCODE GEN'}", None))
+    return out
+
+
+def quality_items(self, context):
+    _QUALITY_ITEMS.clear()
+    _QUALITY_DATA.clear()
+    _QUALITY_ITEMS.append(("NONE", "Quality...", "Pick the settings for this nozzle", 0))
+    for qid, name, desc, st in quality_list(self):
+        _QUALITY_ITEMS.append((qid, name, desc, _num(qid)))
+        _QUALITY_DATA[qid] = st
+    return _QUALITY_ITEMS
+
+
+def _get_quality(self):
+    return _num(self.quality_id) if self.quality_id else 0
+
+
+def _set_quality(self, value):
+    for qid, name, _d, st in quality_list(self):
+        if _num(qid) == value:
+            if qid.startswith("P:"):
+                apply_profile(self, qid[2:])
+                self.quality_id = qid
+            else:
+                apply_quality(self, qid, st)
+            return
+
+
+QUALITY_KEYS = ("auto_width", "layer_height", "first_layer_height", "line_width", "walls",
+                "top_layers", "bottom_layers", "infill_percent", "speed_outer", "speed_wall",
+                "speed_infill", "speed_solid", "speed_first", "speed_support", "travel_speed")
+
+
+def apply_quality(g, qid, st):
+    import json
+    live.SUSPEND += 1
+    try:
+        for k in QUALITY_KEYS:
+            if k in st:
+                try:
+                    setattr(g, k, st[k])
+                except (TypeError, ValueError, AttributeError):
+                    pass
+    finally:
+        live.SUSPEND -= 1
+    g.quality_id = qid
+    g.quality_ref = json.dumps({k: st[k] for k in QUALITY_KEYS if k in st})
+    live.request("slice")
+
+
+def quality_modified(g):
+    """The settings were changed after the preset was picked."""
+    import json
+    if not g.quality_id.startswith("Q:") or not g.quality_ref:
+        return False
+    try:
+        ref = json.loads(g.quality_ref)
+    except ValueError:
+        return False
+    for k, v in ref.items():
+        cur = getattr(g, k, None)
+        if isinstance(v, bool) or isinstance(cur, bool):
+            if bool(cur) != bool(v):
+                return True
+        elif cur is None or abs(float(cur) - float(v)) > 1e-4:
+            return True
+    return False
+
+
+def nozzle_items(self, context):
+    from ..core import quality
+    p = printers.get(self.printer_slug)
+    _NOZZLE_ITEMS.clear()
+    for d in quality.sizes(self.printer_slug, p.get("firmware"), _model(self), self.nozzle_diameter):
+        _NOZZLE_ITEMS.append((f"{d:g}", f"{d:g} mm", f"A {d:g} mm nozzle", int(round(d * 1000))))
+    return _NOZZLE_ITEMS
+
+
+def _get_nozzle(self):
+    return int(round(self.nozzle_diameter * 1000))
+
+
+def _set_nozzle(self, value):
+    """A nozzle size: every nozzle of a Bambu printer (one size for all), the
+    single nozzle of others; then that nozzle's Standard preset."""
+    from ..core import quality
+    d = value / 1000.0
+    set_nozzle_size(self, d, None)
+    p = printers.get(self.printer_slug)
+    n, st = quality.standard(quality.presets(p.get("firmware"), _model(self), d))
+    if st is not None:
+        apply_quality(self, "Q:" + n, st)
+
+
+def set_nozzle_size(g, d, index, sync=True):
+    """index None: all nozzles. sync False: the caller syncs the slots."""
+    from . import ams
+    ams._LOADING[0] = True
+    try:
+        for i, nz in enumerate(g.nozzles):
+            if index is None or i == index:
+                nz.diameter = d
+    finally:
+        ams._LOADING[0] = False
+    if index is None or index == 0 or not len(g.nozzles):
+        g.nozzle_diameter = d
+    ams.save(g)
+    if sync:
+        ams.sync(g)
+
+
 def apply_profile(g, pid):
     """Put a profile's settings on the scene (the order of profiles.KEYS)."""
     from ..core import profiles
@@ -155,6 +296,11 @@ def apply_profile(g, pid):
         except (TypeError, ValueError, AttributeError):
             print("GCODE_GEN: profile value not taken", k, st[k])
     sync_heaters(g, g.printer_slug, {k: v for k, v in (pr.get("heaters") or {}).items()})
+    if "nozzle_diameter" in st:
+        try:
+            set_nozzle_size(g, float(st["nozzle_diameter"]), None, sync=False)   # the cards too
+        except (TypeError, ValueError):
+            pass
     try:
         from . import ams
         ams.from_filament(g)        # the filament values live in the main slot
@@ -241,10 +387,27 @@ SLICE = _upd("slice")
 
 def _source_update(self, context):
     """Picking a model switches GCODE GEN on in the viewport (it starts off,
-    so a new Blender file looks as usual)."""
+    so a new Blender file looks as usual), shows all its layers and measures
+    it (0.20: the analysis runs by itself)."""
     if self.source is not None and not self.tool_on:
         self.tool_on = True
+    self.layer_hi = 100000
+    self.layer_lo = 0
+    self.layer_progress = 1.0
+    live.request("analyze")
     SLICE(self, context)
+
+
+def _tool_on_update(self, context):
+    """Switched on: the view frames the print volume and sees from 0.1 mm to
+    100 m (0.20)."""
+    if self.tool_on:
+        try:
+            from . import bridge
+            bridge.frame_volume(context)
+        except Exception as e:
+            print("GCODE_GEN: frame", e)
+    live.request("preview")
 EFFECTS = _upd("effects")
 PREVIEW = _upd("preview")
 STATS = _upd("stats")
@@ -515,9 +678,39 @@ class GCG_AmsSlot(bpy.types.PropertyGroup):
     fan: FloatProperty(name="Fan", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
                        update=_slot_changed)
     fan_first_layer: IntProperty(name="Fan From Layer", default=1, min=0, update=_slot_changed)
+    nozzle: IntProperty(name="Feeds Nozzle", default=-1, min=-1, max=15, update=_slot_changed)
     filament_id: StringProperty(name="Preset ID", default="", update=_slot_changed)
     preset: StringProperty(name="Preset", default="")
     show: BoolProperty(name="Show Settings", default=False)
+
+
+def _nozzle_changed(self, context):
+    from . import ams
+    if ams._LOADING[0]:
+        return
+    g = context.scene.gcg
+    if ams.shared_size(g):                  # Bambu: one size for every nozzle
+        ams._LOADING[0] = True
+        try:
+            for nz in g.nozzles:
+                if abs(nz.diameter - self.diameter) > 1e-9:
+                    nz.diameter = self.diameter
+        finally:
+            ams._LOADING[0] = False
+    ams.save(g)
+    ams.sync(g)
+    live.request("slice")
+
+
+class GCG_Nozzle(bpy.types.PropertyGroup):
+    """One nozzle (extruder) of the printer: its size and kind (0.20)."""
+    diameter: FloatProperty(name="Diameter", default=0.4, min=0.1, max=30.0, soft_max=2.0,
+                            step=10, precision=2, update=_nozzle_changed)
+    volume: EnumProperty(name="Flow", update=_nozzle_changed, items=[
+        ("Standard", "Standard", "A standard hot end"),
+        ("High Flow", "High Flow", "A high-flow hot end (Bambu Lab: longer melt zone)"),
+        ("TPU High Flow", "TPU High Flow", "Bambu Lab's hot end for TPU")])
+    hardened: BoolProperty(name="Hardened Steel", default=False, update=_nozzle_changed)
 
 
 class GCG_ToolDef(bpy.types.PropertyGroup):
@@ -564,6 +757,14 @@ class GCG_Settings(bpy.types.PropertyGroup):
     origin_y: FloatProperty(name="Origin Y", default=0.0, update=STATS)
     heaters: CollectionProperty(type=GCG_Heater)
     profile_id: StringProperty(default="")
+    quality_id: StringProperty(default="")
+    quality_ref: StringProperty(default="")
+    quality: EnumProperty(name="Quality", items=quality_items, get=_get_quality, set=_set_quality)
+    nozzle_choice: EnumProperty(name="Nozzle", items=nozzle_items, get=_get_nozzle,
+                                set=_set_nozzle)
+    nozzles: CollectionProperty(type=GCG_Nozzle)
+    flush_by_colour: BoolProperty(name="By Colour", default=True, update=STATS)
+    ui_advanced: BoolProperty(name="Advanced", default=False)
     profile: EnumProperty(name="Profile", items=profile_items, get=_get_profile, set=_set_profile)
     units: EnumProperty(name="Model Units", update=SLICE, items=[
         ("MM", "1 unit = 1 mm", "Blender units are millimetres (recommended)"),
@@ -905,7 +1106,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                   description="Follow the nozzle through the current layer")
     play_speed: FloatProperty(name="Speed", default=20.0, min=0.1, max=1000.0,
                               description="Playback speed (x real time)")
-    tool_on: BoolProperty(name="GCODE GEN in the Viewport", default=False, update=PREVIEW,
+    tool_on: BoolProperty(name="GCODE GEN in the Viewport", default=False, update=_tool_on_update,
                           description="Show GCODE GEN in the viewport (print volume, toolpath, "
                                       "controls). Off: the viewport is left alone")
     show_hud: BoolProperty(name="Viewport Controls", default=True, update=PREVIEW,
@@ -1014,7 +1215,7 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     standby_delta: FloatProperty(name="Standby", default=0.0, min=-300.0, max=0.0)
 
 
-CLASSES = (GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
+CLASSES = (GCG_Nozzle, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
            GCG_PrinterEdit)
 
 

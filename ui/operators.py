@@ -131,22 +131,7 @@ class GCG_OT_analyze(bpy.types.Operator):
         return s is not None and s.type == 'MESH'
 
     def execute(self, context):
-        sc = context.scene
-        g = sc.gcg
-        k = bridge.mm_per_unit(sc)
-        src = bridge.SourceMesh(g.source, context.evaluated_depsgraph_get(), k)
-        try:
-            state.ANALYSIS = analysis.analyze(src.verts, src.tris, bridge.settings(sc))
-            a = state.ANALYSIS
-            if not a.get("empty"):
-                state.ANALYSIS_MESH = {"verts": src.verts / k, "tris": src.tris.copy(),
-                                       "angle": a["face_overhang"], "limit": a["overhang_limit"],
-                                       "unit": 1.0 / k, "name": g.source.name,
-                                       "matrix": np.array(g.source.matrix_world)}
-        finally:
-            src.free()
-        state.ANALYSIS_KEY = (g.source.name, state.VERSION)
-        a = state.ANALYSIS
+        a = bridge.analyze(context.scene)
         if a.get("empty"):
             self.report({'WARNING'}, "The model has no faces")
             return {'CANCELLED'}
@@ -922,6 +907,17 @@ class GCG_OT_ams_slot(bpy.types.Operator):
         grid.prop(s, "fan", text="Fan")
         grid.prop(s, "fan_first_layer", text="From Layer")
         col.separator()
+        if ams.per_slot(g) and not ams.is_spool(s.key):
+            r = col.row(align=True)
+            r.label(text="Feeds")
+            cur = ams.slot_nozzle(g, s.key)
+            for j in range(ams.nozzle_count(g)):
+                op = r.operator("gcg.slot_nozzle", text=ams.nozzle_name(g, j), depress=cur == j)
+                op.slot, op.nozzle = s.key, j
+        elif ams.nozzle_count(g) > 1:
+            col.label(text=f"Feeds the {ams.nozzle_name(g, ams.slot_nozzle(g, s.key)).lower()}",
+                      icon='TOOL_SETTINGS')
+        col.separator()
         grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         grid.prop(s, "flow", text="Flow")
         grid.prop(s, "max_volumetric", text="Max mm³/s")
@@ -968,10 +964,8 @@ class GCG_OT_printer_settings(bpy.types.Operator):
             row.prop(g, "origin_x", text="X0 at")
             row.prop(g, "origin_y", text="Y0 at")
         col = lay.column(align=True)
-        col.label(text="Nozzle and filament")
-        row = col.row(align=True)
-        row.prop(g, "nozzle_diameter", text="Nozzle")
-        row.prop(g, "filament_diameter", text="Filament Ø")
+        col.label(text="Filament")
+        col.prop(g, "filament_diameter", text="Filament Ø")
         if len(g.heaters):
             col = lay.column(align=True)
             for h in g.heaters:
@@ -999,57 +993,140 @@ class GCG_OT_printer_settings(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class GCG_OT_mm_options(bpy.types.Operator):
-    """Several filaments in one print: in which order they print, purging, the prime tower,
-    and what the changes cost"""
-    bl_idname = "gcg.mm_options"
-    bl_label = "Filament Changes"
+class GCG_OT_nozzle_settings(bpy.types.Operator):
+    """This nozzle: its size, hot end and which filaments feed it"""
+    bl_idname = "gcg.nozzle_settings"
+    bl_label = "Nozzle"
     bl_options = {'REGISTER'}
+    index: IntProperty(default=0, options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        from . import ams
+        g = _g(context)
+        i = properties.index
+        if i >= len(g.nozzles):
+            return "A nozzle"
+        n = g.nozzles[i]
+        return (f"{ams.nozzle_name(g, i)}: {n.diameter:g} mm, {n.volume}. Fed by "
+                f"{ams.fed_by(g, i)}. Click for its settings")
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=340)
+        return context.window_manager.invoke_popup(self, width=300)
 
     def draw(self, context):
-        from ..core import printers as pr, gcode as gc
+        from . import ams
         g = _g(context)
         lay = self.layout
-        setup = pr.tool_setup(g.printer_slug)
-        lay.label(text="Filament changes", icon='MATERIAL')
+        i = self.index
+        if i >= len(g.nozzles):
+            lay.label(text="No such nozzle", icon='ERROR')
+            return
+        n = g.nozzles[i]
+        lay.label(text=ams.nozzle_name(g, i), icon='TOOL_SETTINGS')
         col = lay.column()
         col.use_property_split = True
         col.use_property_decorate = False
-        r = col.row()
-        r.active = g.mode in ("SHELL", "SOLID")
-        r.prop(g, "material_order")
-        col.prop(g, "material_merge")
-        if setup["kind"] == "filament" or setup.get("filament_changer") or g.use_ams:
-            col.prop(g, "flush_volume")
-        if setup["count"] > 1 and not setup.get("dynamic_nozzles"):
-            col.prop(g, "idle_temps")
-        col.prop(g, "prime_tower")
-        if g.prime_tower:
-            c = col.column(align=True)
-            c.prop(g, "tower_size")
-            c.prop(g, "tower_prime")
-            col.prop(g, "tower_auto")
-            if not g.tower_auto:
-                c = col.column(align=True)
-                c.prop(g, "tower_x")
-                c.prop(g, "tower_y")
-        st = state.MATERIAL_STATS
-        if g.use_materials and st and not st.get("error"):
-            box = lay.box()
-            box.label(text=f"{st['changes']} change(s), +{gc.format_duration(st['time_s'])}, "
-                           f"{st['purge_g']:.1f} g purged", icon='TIME')
-            for j, u in sorted(st["used"].items()):
-                if j < len(g.materials) and u["mm"] > 0:
-                    box.label(text=f"{g.materials[j].name}: {u['g']:.1f} g")
-            for w in (st.get("setup_problems") or []) + (st.get("reach") or []):
-                box.label(text=w, icon='ERROR')
-        elif g.use_materials and st and st.get("error"):
-            lay.label(text=st["error"], icon='ERROR')
-        if setup["count"] > 1 and g.mode in ("WIRE_RINGS", "WIRE_LATTICE", "CURVE"):
-            lay.operator("gcg.idle_check", icon='MOD_PHYSICS')
+        col.prop(n, "diameter", text="Size (mm)")
+        if ams.shared_size(g):
+            col.label(text="Bambu Studio: one size for all nozzles", icon='INFO')
+        col.prop(n, "volume")
+        col.prop(n, "hardened")
+        lay.separator()
+        lay.label(text="Fed by: " + ams.fed_by(g, i), icon='PACKAGE')
+        if g.use_ams and not ams.per_slot(g):
+            for u in range(g.ams_units):
+                r = lay.row(align=True)
+                r.label(text=f"AMS {ams.UNITS[u]}")
+                for j in range(ams.nozzle_count(g)):
+                    op = r.operator("gcg.ams_unit_nozzle", text=ams.nozzle_name(g, j),
+                                    depress=ams.unit_nozzle(g, u) == j)
+                    op.unit, op.nozzle = u, j
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class GCG_OT_ams_unit_nozzle(bpy.types.Operator):
+    """Plug this AMS unit into this nozzle: all four of its slots feed it"""
+    bl_idname = "gcg.ams_unit_nozzle"
+    bl_label = "AMS Unit to Nozzle"
+    bl_options = {'REGISTER', 'UNDO'}
+    unit: IntProperty(options={'HIDDEN'})
+    nozzle: IntProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        g = _g(context)
+        if 0 <= self.unit < len(g.ams_nozzle):
+            g.ams_nozzle[self.unit] = self.nozzle
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_slot_nozzle(bpy.types.Operator):
+    """The nozzle this slot's filament goes to"""
+    bl_idname = "gcg.slot_nozzle"
+    bl_label = "Slot to Nozzle"
+    bl_options = {'REGISTER', 'UNDO'}
+    slot: StringProperty(options={'HIDDEN'})
+    nozzle: IntProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        from . import ams
+        s = ams.find(_g(context), self.slot)
+        if s is None:
+            return {'CANCELLED'}
+        s.nozzle = self.nozzle
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_quality_reset(bpy.types.Operator):
+    """Settings were changed after the quality preset was picked: back to the preset"""
+    bl_idname = "gcg.quality_reset"
+    bl_label = "Back to the Preset"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        g = _g(context)
+        qid = g.quality_id
+        for q, _n, _d, st in props.quality_list(g):
+            if q == qid and st is not None:
+                props.apply_quality(g, q, st)
+                return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+class GCG_OT_pic_detail(bpy.types.Operator):
+    """The drawing large, with its legend"""
+    bl_idname = "gcg.pic_detail"
+    bl_label = "Drawing"
+    bl_options = {'REGISTER'}
+    name: StringProperty(options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=420)
+
+    def draw(self, context):
+        from . import panels
+        panels.draw_detail(self.layout, context, self.name)
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class GCG_OT_analysis_detail(bpy.types.Operator):
+    """The model's analysis: size, mesh, bed contact, overhangs"""
+    bl_idname = "gcg.analysis_detail"
+    bl_label = "Model"
+    bl_options = {'REGISTER'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=360)
+
+    def draw(self, context):
+        from . import panels
+        panels.draw_analysis(self.layout, context)
 
     def execute(self, context):
         return {'FINISHED'}
@@ -1071,7 +1148,7 @@ class GCG_OT_ams_info(bpy.types.Operator):
 
 
 class GCG_OT_material_effect(bpy.types.Operator):
-    """Add a Material effect for the active material to 5 Modify Path: where it prints"""
+    """Add a Material effect for the active material to 4 Modify Path: where it prints"""
     bl_idname = "gcg.material_effect"
     bl_label = "Where it Prints"
     bl_options = {'REGISTER', 'UNDO'}
@@ -2642,7 +2719,8 @@ class GCG_OT_texture_show(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (GCG_OT_pick_slot, GCG_OT_slot_main, GCG_OT_printer_settings, GCG_OT_mm_options,
+CLASSES = (GCG_OT_pick_slot, GCG_OT_slot_main, GCG_OT_printer_settings, GCG_OT_nozzle_settings, GCG_OT_ams_unit_nozzle,
+           GCG_OT_slot_nozzle, GCG_OT_pic_detail, GCG_OT_quality_reset, GCG_OT_analysis_detail,
            GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
            GCG_OT_point_attribute_pick, GCG_OT_material_next, GCG_OT_ams_slot, GCG_OT_ams_info, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,

@@ -33,7 +33,14 @@ TIPS = {
         "filament_id": "Bambu's preset id of this material (from its AMS slot), written into "
                        "the file for the printer's slot mapping",
     },
+    "GCG_Nozzle": {
+        "diameter": "The nozzle's size in mm (Bambu Lab printers: one size for all nozzles)",
+        "volume": "The hot end: standard, high flow or TPU high flow (written into the file "
+                  "for the printer)",
+        "hardened": "A hardened steel nozzle (abrasive filaments: carbon or glass filled)",
+    },
     "GCG_AmsSlot": {
+        "nozzle": "The nozzle this slot feeds (-1: the one its AMS unit feeds)",
         "fan": "Part cooling fan for this filament (1 = full)",
         "fan_first_layer": "The fan starts at this layer (0 = from the first)",
         "key": "The slot's name: AMS unit A-D and tray 1-4, or EXT for the external spool",
@@ -72,6 +79,17 @@ TIPS = {
                       "1 = right)",
         "ams_slots": "The slots of the printer's AMS units and its external spool",
         "filament_slot": "The slot the main filament comes from",
+        "quality": "Layer height, first layer, line width, walls, shells, infill and speeds "
+                   "together, for this printer and nozzle: Bambu Studio's presets on Bambu Lab "
+                   "printers, else Fine / Standard / Draft from the nozzle size; your saved and "
+                   "imported profiles too",
+        "nozzle_choice": "The nozzle size: picks that nozzle's Standard quality preset",
+        "nozzles": "The printer's nozzles: size and hot end (stored with the printer)",
+        "flush_by_colour": "Scale the purge by the colour change: dark to light purges more, "
+                           "light to dark less, the same colour least (an approximation of the "
+                           "slicers' flushing tables)",
+        "ui_advanced": "Show every setting (off: the essential ones; the quality preset sets "
+                       "the rest)",
         "use_ams": "This printer has an AMS (or another filament changer): its slots can each "
                    "hold a filament, Material effects say where each prints. Off: one spool "
                    "per nozzle. Stored with the printer",

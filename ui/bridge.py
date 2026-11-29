@@ -47,6 +47,50 @@ def mm_per_unit(scene):
     return us.scale_length * 1000.0
 
 
+def analyze(scene):
+    """Measure the source mesh (size, health, overhangs, sections) into
+    state.ANALYSIS (0.20: also runs by itself when a model is picked)."""
+    from ..core import analysis
+    g = scene.gcg
+    if g.source is None or g.source.type != 'MESH':
+        state.ANALYSIS = None
+        return {"empty": True}
+    k = mm_per_unit(scene)
+    src = SourceMesh(g.source, depsgraph(), k)
+    try:
+        state.ANALYSIS = analysis.analyze(src.verts, src.tris, settings(scene))
+        a = state.ANALYSIS
+        if not a.get("empty"):
+            state.ANALYSIS_MESH = {"verts": src.verts / k, "tris": src.tris.copy(),
+                                   "angle": a["face_overhang"], "limit": a["overhang_limit"],
+                                   "unit": 1.0 / k, "name": g.source.name,
+                                   "matrix": np.array(g.source.matrix_world)}
+    finally:
+        src.free()
+    state.ANALYSIS_KEY = (g.source.name, state.VERSION)
+    return state.ANALYSIS
+
+
+def frame_volume(context):
+    """Every 3D view frames the print volume and sees from 0.1 mm to 100 m."""
+    g = context.scene.gcg
+    k = mm_per_unit(context.scene)
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            for sp in area.spaces:
+                if sp.type != 'VIEW_3D':
+                    continue
+                sp.clip_start = 0.1 / k
+                sp.clip_end = 100000.0 / k
+                r3 = sp.region_3d
+                if r3 is not None:
+                    r3.view_location = (g.bed_x / 2 / k, g.bed_y / 2 / k, g.bed_z / 4 / k)
+                    r3.view_distance = max(g.bed_x, g.bed_y, g.bed_z) * 1.7 / k
+            area.tag_redraw()
+
+
 def _sync_slots(g):
     """The print's materials from the slots (ui/ams.py, 0.19)."""
     try:
@@ -155,6 +199,9 @@ def settings(scene):
         s["start_gcode_override"] = g.start_text.as_string()
     if g.end_text is not None:
         s["end_gcode_override"] = g.end_text.as_string()
+    s["nozzles"] = [{"diameter": n.diameter, "volume": n.volume, "hardened": n.hardened}
+                    for n in g.nozzles]
+    s["flush_by_colour"] = g.flush_by_colour
     mats = material_list(g)
     if mats:
         # several materials (0.15): the export prepares the path for them; the
@@ -193,6 +240,8 @@ def material_list(g):
                     "bed_temp": m.bed_temp, "bed_temp_first": m.bed_temp_first,
                     "density": m.density, "max_volumetric": m.max_volumetric,
                     "diameter": g.filament_diameter, "flow": m.flow, "tool": m.tool,
+                    "nozzle_diameter": (g.nozzles[m.tool].diameter if m.tool < len(g.nozzles)
+                                        else g.nozzle_diameter),
                     "slot": m.slot, "filament_id": m.filament_id or _generic_id(g, m.type)})
     return out
 
@@ -624,7 +673,7 @@ class Job:
         g = scene.gcg
         obj = g.source
         if obj is None:
-            raise ValueError("Pick a model first (2 Analyze).")
+            raise ValueError("Pick a model first (1 Printer).")
         self.k = mm_per_unit(scene)
         self.s = settings(scene)
         self.mode = g.mode

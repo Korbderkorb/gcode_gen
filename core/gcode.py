@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 
 
 def line_area(w, h):
@@ -456,6 +456,7 @@ class MultiMaterial:
         self.count = 0
         self.missing = set()
         self.flush = float(s.get("flush_volume", 300.0))
+        self.by_colour = bool(s.get("flush_by_colour", False))
         self.retract = float(s.get("retract_length", 0.8))
         self.toolchange = toolchange
         self.started_from_template = False
@@ -503,7 +504,7 @@ class MultiMaterial:
         rlv = rl[e_] if isinstance(rl, list) and e_ < len(rl) else (rl[0] if isinstance(rl, list) and rl else rl)
         ctx = dict(ctx, count=self.count, new_retracted=float(rlv or 0.0) if back else 0.0,
                    purge_mm3=self.toolchange.purge_volume(self.setup, self.mats, self.loaded,
-                                                          prev, nxt, self.flush))
+                                                          prev, nxt, self.flush, self.by_colour))
         self.used_tools.add(old_tool)
         self.used_tools.add(tool)
         lines, miss = self.toolchange.render_change(self.setup, self.base, self.mats, prev, nxt, ctx)

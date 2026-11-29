@@ -176,6 +176,13 @@ def _slice_info(slug, s, info, name):
     used_g = info.get("filament_g", 0.0)
     mats = s.get("materials") or []
     mi = info.get("materials")
+    nzs = s.get("nozzles") or []
+
+    def nd(t):
+        return float(nzs[t]["diameter"]) if t < len(nzs) else float(noz)
+
+    def nv(t):
+        return nzs[t].get("volume", "Standard") if t < len(nzs) else "Standard"
     if len(mats) > 1 and mi:
         # one entry per material: the printer maps them to AMS trays / nozzles
         rows = []
@@ -187,12 +194,13 @@ def _slice_info(slug, s, info, name):
                         f'type="{_esc(_btype(m["type"]))}" '
                         f'color="{_esc(m.get("colour", "#FFFFFF"))}" used_m="{u["mm"] / 1000.0:.2f}" '
                         f'used_g="{u["g"]:.2f}" group_id="{int(m.get("tool", 0))}" '
-                        f'nozzle_diameter="{float(noz):.2f}" volume_type="Standard" '
+                        f'nozzle_diameter="{nd(int(m.get("tool", 0))):.2f}" '
+                        f'volume_type="{nv(int(m.get("tool", 0)))}" '
                         f'used_for_object="true" used_for_support="false"/>')
         maps = " ".join(str(int(m.get("tool", 0)) + 1) for m in mats)
         nozzles = sorted(set(int(m.get("tool", 0)) for m in mats))
-        noz_rows = "\n".join(f'    <nozzle id="{t}" extruder_id="{t + 1}" nozzle_diameter="{noz}" '
-                             f'volume_type="Standard"/>' for t in nozzles)
+        noz_rows = "\n".join(f'    <nozzle id="{t}" extruder_id="{t + 1}" nozzle_diameter="{nd(t):g}" '
+                             f'volume_type="{nv(t)}"/>' for t in nozzles)
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <config>
   <header>
@@ -204,7 +212,7 @@ def _slice_info(slug, s, info, name):
     <metadata key="extruder_type" value="0"/>
     <metadata key="nozzle_volume_type" value="0"/>
     <metadata key="printer_model_id" value="{mid}"/>
-    <metadata key="nozzle_diameters" value="{" ".join(str(noz) for _ in nozzles)}"/>
+    <metadata key="nozzle_diameters" value="{" ".join(f"{nd(t):g}" for t in nozzles)}"/>
     <metadata key="timelapse_type" value="0"/>
     <metadata key="prediction" value="{int(round(info.get('time_s', 0)))}"/>
     <metadata key="weight" value="{used_g:.2f}"/>

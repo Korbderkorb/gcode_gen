@@ -893,8 +893,12 @@ def base_variables(setup, mats, s, model=""):
     # nozzle (BambuStudio: the nozzle id where the printer maps nozzles
     # dynamically, else -1: NOT verified for the H2D)
     n_noz = max(int(setup.get("count", 1)), 1)
-    v["nozzle_diameter_at_nozzle_id"] = [float(s.get("nozzle_diameter", 0.4))] * n_noz
-    v["nozzle_volume_types"] = ["Standard"] * n_noz
+    noz = s.get("nozzles") or []
+    v["nozzle_diameter_at_nozzle_id"] = [float(noz[i]["diameter"]) if i < len(noz)
+                                         else float(s.get("nozzle_diameter", 0.4))
+                                         for i in range(n_noz)]
+    v["nozzle_volume_types"] = [noz[i].get("volume", "Standard") if i < len(noz) else "Standard"
+                                for i in range(n_noz)]
     fm = mats[first] if 0 <= first < len(mats) else mats[0]
     v["initial_no_support_filament_id"] = first
     v["initial_filament_id"] = first
@@ -1033,16 +1037,44 @@ def _num(v, default):
         return default
 
 
-def purge_volume(setup, mats, loaded, prev, nxt, flush_mm3):
+def _rgb(h):
+    try:
+        h = str(h).lstrip("#")
+        return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except (ValueError, IndexError):
+        return (0.5, 0.5, 0.5)
+
+
+def colour_factor(c_from, c_to):
+    """How much more (or less) purge a colour change needs (0.20, an
+    approximation of the slicers' flushing-volume tables): dark to light
+    needs most, light to dark little, the same colour least.
+    0.4 (same colour) .. 2.0 (black to white)."""
+    a, b = _rgb(c_from), _rgb(c_to)
+
+    def lum(c):
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / 3.0)
+    f = 0.4 + 1.2 * max(lum(b) - lum(a), 0.0) + 0.3 * dist
+    return min(max(f, 0.4), 2.0)
+
+
+def purge_volume(setup, mats, loaded, prev, nxt, flush_mm3, by_colour=False):
     """mm³ purged at a change prev -> nxt (material indices). loaded: per
     nozzle, the material in it now. No purge when the nozzle switched to
-    already holds the new material (another nozzle, H2D)."""
+    already holds the new material (another nozzle, H2D). by_colour: the
+    volume scaled by the colours of the old and the new filament in that
+    nozzle (colour_factor)."""
     tool = int(mats[nxt].get("tool", 0))
     if loaded.get(tool) == nxt:
         return 0.0
     if setup["kind"] in ("dual", "changer") and not setup.get("filament_changer"):
         return 0.0          # every tool keeps its own material
     v = float(flush_mm3)
+    if by_colour and v > 0:
+        old = loaded.get(tool, prev)
+        if old is not None and 0 <= old < len(mats):
+            v *= colour_factor(mats[old].get("colour", "#808080"), mats[nxt].get("colour", "#808080"))
     return max(v, MIN_PURGE_MM3) if v > 0 else 0.0
 
 

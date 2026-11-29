@@ -1548,3 +1548,47 @@ def _pattern_disc(img, P, r, z, pattern, density, colour, width, sector=False):
                 continue
             a, b = q[0], q[-1]
         polyline(img, P([(a[0], a[1], z), (b[0], b[1], z)]), colour, width)
+
+
+# --------------------------------------------------------------------------
+# Legend samples (0.20): a small picture of a line type for a legend row
+# --------------------------------------------------------------------------
+
+def legend_swatch(kind, colour=None):
+    """A 40 x 20 (design px) sample: 'line', 'thick', 'dash', 'dot', 'dots',
+    'box' (outline), 'fill', 'bar', 'curve', 'num:<n>', 'grad' (dark to
+    bright: print order)."""
+    c = list(colour) if colour is not None else list(INK)
+    if len(c) < 4:
+        c = c[:3] + [1.0]
+    w, h = 40, 20
+    img = np.empty((int(round(h * PX[0])), int(round(w * PX[0])), 4), np.float32)
+    img[:] = PANEL
+    y = h / 2
+    if kind in ("line", "thick"):
+        polyline(img, [(4, y), (w - 4, y)], c, 2.6 if kind == "thick" else 1.4)
+    elif kind == "dash":
+        polyline(img, [(4, y), (w - 4, y)], c, 1.2, dash=3.0)
+    elif kind == "dot":
+        dots(img, [(w / 2, y)], c, 2.6)
+    elif kind == "dots":
+        dots(img, [(10, y), (20, y), (30, y)], c, 1.6)
+    elif kind == "box":
+        polyline(img, [(8, 4), (w - 8, 4), (w - 8, h - 4), (8, h - 4)], c, 1.2, closed=True)
+    elif kind == "fill":
+        fill_poly(img, [(8, 4), (w - 8, 4), (w - 8, h - 4), (8, h - 4)], c)
+    elif kind == "bar":
+        for i, t in enumerate((0.35, 0.8, 0.55, 0.95, 0.45)):
+            fill_poly(img, [(6 + i * 6, 3), (10 + i * 6, 3), (10 + i * 6, 3 + t * 14),
+                            (6 + i * 6, 3 + t * 14)], c)
+    elif kind == "curve":
+        xs = np.linspace(4, w - 4, 20)
+        polyline(img, np.column_stack([xs, 4 + (xs - 4) / (w - 8) * 12]), c, 1.4)
+    elif kind == "grad":
+        for i in range(8):
+            t = i / 7
+            cc = [PANEL[k] + (c[k] - PANEL[k]) * (0.35 + 0.65 * t) for k in range(3)] + [1.0]
+            polyline(img, [(4 + i * 4, y), (8 + i * 4, y)], cc, 2.4)
+    elif kind.startswith("num:"):
+        marker(img, kind[4:], w / 2, y)
+    return img

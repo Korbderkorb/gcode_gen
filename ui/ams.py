@@ -23,7 +23,7 @@ UNITS = "ABCD"
 _LOADING = [False]
 FIELDS = ("loaded", "name", "type", "colour", "nozzle_temp", "nozzle_temp_first", "bed_temp",
           "bed_temp_first", "density", "max_volumetric", "flow", "filament_id", "preset",
-          "fan", "fan_first_layer")
+          "fan", "fan_first_layer", "nozzle")
 PALETTE = ((0.95, 0.95, 0.95), (0.10, 0.10, 0.10), (0.85, 0.20, 0.20), (0.20, 0.45, 0.85),
            (0.95, 0.80, 0.15), (0.20, 0.65, 0.30), (0.95, 0.50, 0.10), (0.55, 0.30, 0.70))
 
@@ -104,12 +104,43 @@ def default_units(slug):
     return 1 if (st["kind"] == "filament" or st.get("filament_changer")) else 0
 
 
+def is_bambu(g):
+    return printers.get(g.printer_slug).get("firmware") == "bambu"
+
+
+def shared_size(g):
+    """Bambu Studio has one nozzle size for all nozzles of a printer (its
+    H2D machine presets are 0.4/0.4, 0.6/0.6 ...)."""
+    return is_bambu(g) and nozzle_count(g) > 1
+
+
+def per_slot(g):
+    """A slot can feed any nozzle (generic printers); on Bambu Lab printers
+    a whole AMS unit is plugged into one nozzle."""
+    return nozzle_count(g) > 1 and not is_bambu(g)
+
+
+def nozzle_name(g, i):
+    names = printers.tool_setup(g.printer_slug).get("names") or []
+    n = names[i] if i < len(names) else f"Nozzle {i + 1}"
+    if nozzle_count(g) == 2 and n in ("Left", "Right"):
+        return f"{n} nozzle"
+    return n
+
+
+def unit_nozzle(g, u):
+    return int(g.ams_nozzle[u]) if u < len(g.ams_nozzle) else 0
+
+
 def slot_nozzle(g, key):
     """The nozzle a slot feeds (two-nozzle printers: by its unit)."""
     if nozzle_count(g) < 2:
         return 0
     if key[:1] == "T" and key[1:].isdigit():
         return int(key[1:]) - 1
+    s = find(g, key)
+    if s is not None and s.nozzle >= 0 and per_slot(g) and not is_spool(key):
+        return min(s.nozzle, nozzle_count(g) - 1)
     if key.startswith("EXT"):
         return 1 if key.endswith("R") else 0
     u = UNITS.index(key[0])
@@ -142,8 +173,25 @@ def load(g):
         noz = list(data.get("nozzle") or [0, 1, 0, 1])
         g.ams_nozzle = [int(noz[i]) if i < len(noz) else 0 for i in range(4)]
         _rebuild(g, data.get("slots") or {})
+        _load_nozzles(g, data.get("nozzles") or [])
     finally:
         _LOADING[0] = False
+
+
+def _load_nozzles(g, stored):
+    """One entry per nozzle: what was stored, else the printer's size."""
+    g.nozzles.clear()
+    for i in range(nozzle_count(g)):
+        n = g.nozzles.add()
+        d = stored[i] if i < len(stored) and isinstance(stored[i], dict) else {}
+        n.diameter = float(d.get("diameter", g.nozzle_diameter))
+        try:
+            n.volume = d.get("volume", "Standard")
+        except TypeError:
+            n.volume = "Standard"
+        n.hardened = bool(d.get("hardened", False))
+    if len(g.nozzles):
+        g.nozzle_diameter = g.nozzles[0].diameter
 
 
 def _rebuild(g, stored):
@@ -173,7 +221,9 @@ def save(g):
         return
     data = {"units": int(g.ams_units), "use": bool(g.use_ams),
             "nozzle": [int(x) for x in g.ams_nozzle],
-            "slots": {s.key: {f: _get(s, f) for f in FIELDS} for s in g.ams_slots}}
+            "slots": {s.key: {f: _get(s, f) for f in FIELDS} for s in g.ams_slots},
+            "nozzles": [{"diameter": n.diameter, "volume": n.volume, "hardened": n.hardened}
+                        for n in g.nozzles]}
     try:
         printers.set_ams(g.printer_slug, data)
     except Exception as e:   # no user folder (tests without one): keep the scene copy
@@ -333,6 +383,9 @@ def sync(g):
         m0 = main(g)
         if m0 is not None:
             to_filament(g, m0)
+            t = slot_nozzle(g, m0.key)
+            if t < len(g.nozzles):
+                _set(g, "nozzle_diameter", g.nozzles[t].diameter)
     finally:
         live.SUSPEND -= 1
         _SYNC[0] = False
@@ -381,7 +434,7 @@ def explain(g=None):
     """How the printer knows the slot (the info icon's tooltip)."""
     if g is not None and not g.use_ams:
         return ("One spool per nozzle. Tick AMS for a printer with an AMS / MMU: each slot "
-                "then holds a filament, and Material effects (5 Modify Path) say where each "
+                "then holds a filament, and Material effects (4 Modify Path) say where each "
                 "prints. The main slot (star) prints everywhere else")
     return ("A sent file names its filaments (type, colour, Bambu preset), not slots. "
             "Bambu Studio, Handy or the printer map each filament to the AMS slot "
@@ -460,3 +513,46 @@ def from_filament(g):
         _LOADING[0] = False
     save(g)
     sync(g)
+
+
+# ---------------------------------------------------------------- nozzles (0.20)
+
+def fed_by(g, i):
+    """What feeds nozzle i, in words: 'AMS A + external spool', 'External
+    spool only', 'AMS A (A1, A2)' ..."""
+    parts = []
+    if g.use_ams:
+        if per_slot(g):
+            keys_ = [s.key for s in g.ams_slots if not is_spool(s.key) and s.loaded
+                     and slot_nozzle(g, s.key) == i]
+            if keys_:
+                parts.append("AMS " + ", ".join(keys_))
+        else:
+            units = [UNITS[u] for u in range(g.ams_units) if unit_nozzle(g, u) == i]
+            if units:
+                parts.append("AMS " + " + ".join(units))
+    spool = [s for s in g.ams_slots if is_spool(s.key) and slot_nozzle(g, s.key) == i]
+    if spool:
+        word = "external spool" if parts else "External spool"
+        parts.append(word + ("" if spool[0].loaded else " (empty)"))
+    if not parts:
+        return "Nothing loaded"
+    return " + ".join(parts) + ("" if len(parts) > 1 or not g.use_ams else " only")
+
+
+def nozzle_warnings(g):
+    """Sizes that do not suit the print: a layer thicker than 80 % of a
+    nozzle that prints, a line narrower than a nozzle that prints it."""
+    out = []
+    used = sorted({m.tool for m in g.materials}) or [0]
+    for t in used:
+        if t >= len(g.nozzles):
+            continue
+        d = g.nozzles[t].diameter
+        name = nozzle_name(g, t)
+        if g.layer_height > 0.8 * d + 1e-9:
+            out.append(f"{name} ({d:g} mm): layer {g.layer_height:g} mm is too thick")
+        if g.line_width < d - 1e-9 and g.mode not in ("WIRE_RINGS", "WIRE_LATTICE"):
+            out.append(f"{name} ({d:g} mm): lines of {g.line_width:g} mm are narrower "
+                       f"than the nozzle")
+    return out
