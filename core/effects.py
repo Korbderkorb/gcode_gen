@@ -407,6 +407,9 @@ def apply(base, effects, ch, report=None, zhop=None):
         if not e.get("enabled", True):
             continue
         kind = e.get("type", "DISPLACE")
+        if kind == "POINTMAP":
+            point_map(tp, base, e, ch, report)
+            continue
         cur = tp       # masks see the path as it is now (stacking works)
         m = mask(e, cur, ch)
         if not np.any(m):
@@ -486,6 +489,78 @@ def apply(base, effects, ch, report=None, zhop=None):
 
 
 SUPPORT_F = (F["SUPPORT"], F["INTERFACE"])
+
+# the lift of a lattice's duplicate dwell point (wireframe.EPS_DUP)
+_EPS_DUP = 0.0005
+
+
+def point_map(tp, base, e, ch, report=None):
+    """A Point Lattice's point attribute mapped onto a print setting (0.17,
+    core/remap.py): e = {target FLOW|SPEED|PAUSE|MATERIAL, mask_name (the
+    attribute), auto (range = the printed points' own min..max) or lo / hi,
+    lut (the curve, 0..1), out_lo / out_hi; MATERIAL: positions / labels of
+    the ramp's markers, or direct (values are material numbers)}.
+    Every path point standing on a lattice point (meta source_index) takes
+    that point's value; flow and speed multiply, a dwell is placed where a
+    strut arrives at the point (or on the motif's duplicate dwell point right
+    after), a material carries on over lift points."""
+    from . import remap
+    si = base.meta.get("source_index")
+    n = len(tp.pos)
+    if si is None or len(si) != n or not n:
+        return
+    si = np.asarray(si, np.int64)
+    on = si >= 0
+    v = ch.get("at:" + e.get("mask_name", ""))
+    target = e.get("target", "FLOW")
+    rep = None
+    if report is not None:
+        rep = report.setdefault("point_maps", {})
+    if v is None:
+        if rep is not None:
+            rep[target] = {"missing": True}
+        return
+    v = np.asarray(v, float).reshape(n)
+    vmin, vmax, cnt = remap.value_range(v, on)
+    if e.get("auto", True):
+        lo, hi = vmin, vmax
+    else:
+        lo, hi = float(e.get("lo", 0.0)), float(e.get("hi", 1.0))
+    if rep is not None:
+        rep[target] = {"min": vmin, "max": vmax, "lo": lo, "hi": hi, "n": cnt,
+                       "values": v[on].astype(np.float32)}
+    if target == "MATERIAL":
+        if e.get("direct", False):
+            per = np.rint(np.where(np.isfinite(v), v, 0)).astype(np.int64)
+        else:
+            t = remap.normalise(v, lo, hi)
+            per = remap.bands(t, e.get("positions") or [0.0], e.get("labels") or [0]).astype(np.int64)
+        per = np.where(on, per, -1)
+        first = per[per >= 0]
+        last = int(first[0]) if len(first) else 0
+        out = np.empty(n, np.int64)
+        for i in range(n):
+            if per[i] >= 0:
+                last = per[i]
+            out[i] = last
+        tp.material = np.maximum(out, 0).astype(tp.material.dtype)
+        return
+    val = remap.map_values(v, lo, hi, e.get("lut"), float(e.get("out_lo", 0.0)),
+                           float(e.get("out_hi", 1.0)))
+    printed = on & ~tp.travel
+    if target == "FLOW":
+        tp.flow = np.where(on, tp.flow * val, tp.flow)
+    elif target == "SPEED":
+        tp.speed = np.where(printed, tp.speed * np.maximum(val, 1e-3), tp.speed)
+    elif target == "PAUSE":
+        P = tp.pos
+        for i in np.nonzero(printed & (val > 0))[0]:
+            t_ = i
+            if (i + 1 < n and tp.travel[i + 1] and abs(P[i + 1, 2] - P[i, 2] - _EPS_DUP) < 2.5e-4
+                    and abs(P[i + 1, 0] - P[i, 0]) < 1e-5 and abs(P[i + 1, 1] - P[i, 1]) < 1e-5):
+                t_ = i + 1              # the motif dwells on the duplicate point
+            if tp.pause[t_] >= 0:       # a confirmation pause (-1) stays
+                tp.pause[t_] = max(float(tp.pause[t_]), float(val[i]))
 
 
 def adapt_support(base, tp):

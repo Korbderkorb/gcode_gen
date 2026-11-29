@@ -29,6 +29,49 @@ TIPS = {
         "flow": "Extrusion multiplier for this material only (1.0 = as sliced)",
         "tool": "Which nozzle prints this material (0 = the first: Left on an H2D, T0 on a "
                 "tool changer). On a single nozzle with an AMS every material uses nozzle 0",
+        "slot": "The AMS slot this material comes from (its settings follow the slot)",
+        "filament_id": "Bambu's preset id of this material (from its AMS slot), written into "
+                       "the file for the printer's slot mapping",
+    },
+    "GCG_PointMap": {
+        "use": "Use this attribute for this setting (off: the setting stays as in Slice "
+               "Settings everywhere)",
+        "auto": "Spread the attribute's own lowest..highest value (over the points the lattice "
+                "prints) to the whole curve. Off: set From / To yourself, e.g. to keep the same "
+                "mapping across several models",
+        "lo": "The attribute value that maps to the left end of the curve (lower values too)",
+        "hi": "The attribute value that maps to the right end of the curve (higher values too). "
+              "From above To turns the mapping round",
+        "out_lo": "What the left (black) end of the curve gives: a flow or speed multiplier "
+                  "(1.0 = as set in Slice Settings) or a dwell in ms",
+        "out_hi": "What the right (white) end of the curve gives: a flow or speed multiplier "
+                  "(1.0 = as set in Slice Settings) or a dwell in ms",
+        "ramp": "The curve from attribute to setting: a colour ramp, black = Lowest, white = "
+                "Highest, grey in between; add stops to bend it. For materials each marker "
+                "starts a material (left to right: material 0, 1, 2...)",
+        "direct": "The attribute already holds material numbers (0, 1, 2...): use them as they "
+                  "are, no ramp",
+    },
+    "GCG_AmsSlot": {
+        "key": "The slot's name: AMS unit A-D and tray 1-4, or EXT for the external spool",
+        "loaded": "A filament is in this slot (off: empty, materials cannot use it)",
+        "name": "Your name for the filament in this slot (shown in the lists)",
+        "type": "The kind of plastic: sets temperatures, density and flow limit; Bambu "
+                "printers match it when the file is sent",
+        "colour": "The colour of the spool: written into the file, so the printer's automatic "
+                  "slot mapping finds this slot",
+        "nozzle_temp": "Nozzle temperature for this filament after the first layer, °C",
+        "nozzle_temp_first": "Nozzle temperature for this filament on the first layer, °C",
+        "bed_temp": "Bed temperature this filament wants, °C",
+        "bed_temp_first": "Bed temperature for the first layer, °C",
+        "density": "g/cm³: for the weight",
+        "max_volumetric": "The most this filament can melt per second, mm³/s",
+        "flow": "Extrusion multiplier for this filament (1.0 = as sliced)",
+        "filament_id": "Bambu's preset id (GFA00 = Bambu PLA Basic, GFL99 = Generic PLA): "
+                       "the AMS reads it from a Bambu spool's tag, and the sent file names "
+                       "it, so the mapping finds the slot. Empty: the generic id of the type",
+        "preset": "The Bambu Studio filament preset the slot was filled from",
+        "show": "Show this slot's settings",
     },
     "GCG_ToolDef": {
         "name": "The nozzle's name (Left, Right, T2...)",
@@ -40,6 +83,18 @@ TIPS = {
         "reach_to": "The largest X this nozzle reaches, mm (H2D: left 0-325, right 25-350)",
     },
     "GCG_Settings": {
+        "ams_units": "How many AMS units are on this printer (4 slots each). Stored with the "
+                     "printer: a second printer of the same model gets its own (Duplicate)",
+        "ams_nozzle": "Two-nozzle printers: which nozzle each AMS unit feeds (0 = left, "
+                      "1 = right)",
+        "ams_slots": "The slots of the printer's AMS units and its external spool",
+        "filament_slot": "The AMS slot the single filament comes from",
+        "filament_id": "Bambu's preset id of the filament (from its AMS slot), written into "
+                       "the file for the printer's slot mapping",
+        "map_flow": "Point Lattice: how the Flow attribute maps onto the struts' flow",
+        "map_speed": "Point Lattice: how the Speed attribute maps onto the struts' speed",
+        "map_pause": "Point Lattice: how the Pause attribute maps onto a dwell at the points",
+        "map_material": "Point Lattice: how the Material attribute picks each strut's material",
         "use_materials": "Print with several materials: a list of materials, a Material effect "
                          "(or a point attribute on a lattice) says where each one goes, and the "
                          "export writes the printer's own material changes",

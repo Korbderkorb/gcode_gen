@@ -183,7 +183,8 @@ def _slice_info(slug, s, info, name):
             u = mi["used"].get(j, {"mm": 0.0, "g": 0.0})
             if u["mm"] <= 0:
                 continue
-            rows.append(f'    <filament id="{j + 1}" tray_info_idx="" type="{_esc(_btype(m["type"]))}" '
+            rows.append(f'    <filament id="{j + 1}" tray_info_idx="{_esc(m.get("filament_id") or "")}" '
+                        f'type="{_esc(_btype(m["type"]))}" '
                         f'color="{_esc(m.get("colour", "#FFFFFF"))}" used_m="{u["mm"] / 1000.0:.2f}" '
                         f'used_g="{u["g"]:.2f}" group_id="{int(m.get("tool", 0))}" '
                         f'nozzle_diameter="{float(noz):.2f}" volume_type="Standard" '
@@ -235,7 +236,7 @@ def _slice_info(slug, s, info, name):
     <metadata key="support_used" value="false"/>
     <metadata key="label_object_enabled" value="false"/>
     <object identify_id="1" name="{_esc(name)}" skipped="false" />
-    <filament id="1" tray_info_idx="" type="{_esc(ft)}" color="{_esc(col)}" used_m="{used_m:.2f}" used_g="{used_g:.2f}" />
+    <filament id="1" tray_info_idx="{_esc(s.get('filament_id') or '')}" type="{_esc(ft)}" color="{_esc(col)}" used_m="{used_m:.2f}" used_g="{used_g:.2f}" />
   </plate>
 </config>
 """
@@ -263,6 +264,7 @@ def _project_settings(slug, s):
             "filament_map": [str(int(m.get("tool", 0)) + 1) for m in mats],
             "filament_map_mode": "Manual",
             "filament_settings_id": [f"GCODE GEN {m['name']}" for m in mats],
+            "filament_ids": [m.get("filament_id") or "" for m in mats],
         }
     return json.dumps(dict({
         "printer_model": p["label"],
@@ -274,6 +276,7 @@ def _project_settings(slug, s):
         "nozzle_diameter": [str(s.get("nozzle_diameter", 0.4))],
         "layer_height": str(s.get("layer_height", 0.2)),
         "filament_type": [s.get("filament_type", "PLA")],
+        "filament_ids": [s.get("filament_id") or ""],
         "filament_diameter": [str(s.get("filament_diameter", 1.75))],
         "filament_density": [str(s.get("filament_density", 1.24))],
         "nozzle_temperature": [str(int(s.get("nozzle_temp", 210)))],

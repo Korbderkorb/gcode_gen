@@ -113,6 +113,11 @@ def _restore():
         for sc in bpy.data.scenes:
             if getattr(sc, "gcg", None) is not None:
                 _migrate(sc)
+                if sc.gcg.mode == "WIRE_LATTICE":
+                    bridge.ensure_point_maps(sc.gcg)
+                if not len(sc.gcg.ams_slots):
+                    from . import ams
+                    ams.load(sc.gcg)
     except Exception:
         import traceback
         traceback.print_exc()

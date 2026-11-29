@@ -602,6 +602,194 @@ def _hex_rgb(h):
     return tuple(int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
 
 
+_SLOT_ITEMS = []
+_PRESET_ITEMS = []
+_PRESET_LIST = []
+
+
+def _slot_items(self, context):
+    from . import ams
+    _SLOT_ITEMS.clear()
+    for s in context.scene.gcg.ams_slots:
+        if s.loaded:
+            _SLOT_ITEMS.append((s.key, ams.label(s), f"Use the filament in slot {s.key}"))
+    if not _SLOT_ITEMS:
+        _SLOT_ITEMS.append(("", "(no loaded slot)", "Set up the AMS in 1 Printer > AMS"))
+    return _SLOT_ITEMS
+
+
+class GCG_OT_use_slot(bpy.types.Operator):
+    """Take the filament of an AMS slot: type, colour, temperatures, preset (and the nozzle the
+    slot feeds). Later changes to the slot follow"""
+    bl_idname = "gcg.use_slot"
+    bl_label = "Use AMS Slot"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_property = "key"
+    target: StringProperty(default="MATERIAL", options={'HIDDEN'})
+    key: EnumProperty(name="Slot", items=_slot_items)
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from . import ams
+        g = _g(context)
+        s = ams.find(g, self.key)
+        if s is None:
+            return {'CANCELLED'}
+        if self.target == "FILAMENT":
+            ams.to_filament(g, s)
+        else:
+            if not len(g.materials):
+                return {'CANCELLED'}
+            ams.to_material(g, g.materials[min(g.material_index, len(g.materials) - 1)], s)
+            bridge.recolour_material_markers(g)
+        live.request("effects")
+        return {'FINISHED'}
+
+
+def _preset_items(self, context):
+    from . import ams
+    _PRESET_ITEMS.clear()
+    _PRESET_LIST[:] = ams.presets(context.scene.gcg)
+    for i, (shown, _prof) in enumerate(_PRESET_LIST):
+        _PRESET_ITEMS.append((f"P{i}", shown, f"Bambu Studio's '{shown}' preset"))
+    if not _PRESET_ITEMS:
+        _PRESET_ITEMS.append(("", "(no presets: Bambu Studio not found)", "Bambu Studio's "
+                                                                          "filament presets"))
+    return _PRESET_ITEMS
+
+
+class GCG_OT_ams_preset(bpy.types.Operator):
+    """Fill this slot from one of Bambu Studio's filament presets for this printer
+    (temperatures, density, flow limit and Bambu's preset id, which the slot mapping uses)"""
+    bl_idname = "gcg.ams_preset"
+    bl_label = "Filament Preset"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_property = "preset"
+    slot: StringProperty(options={'HIDDEN'})
+    preset: EnumProperty(name="Preset", items=_preset_items)
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from . import ams
+        g = _g(context)
+        s = ams.find(g, self.slot)
+        if s is None or not self.preset:
+            return {'CANCELLED'}
+        i = int(self.preset[1:])
+        if not (0 <= i < len(_PRESET_LIST)):
+            return {'CANCELLED'}
+        shown, profile = _PRESET_LIST[i]
+        ams.apply_preset(g, s, profile, shown)
+        live.request("stats")
+        return {'FINISHED'}
+
+
+class GCG_OT_ams_load(bpy.types.Operator):
+    """Load the AMS slots stored with this printer (or start a fresh set)"""
+    bl_idname = "gcg.ams_load"
+    bl_label = "Set Up AMS Slots"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import ams
+        ams.load(_g(context))
+        return {'FINISHED'}
+
+
+class GCG_OT_printer_duplicate(bpy.types.Operator):
+    """A copy of this printer under a new name: for several printers of the same model with
+    different filaments in their AMS. The copy is based on the same model"""
+    bl_idname = "gcg.printer_duplicate"
+    bl_label = "Duplicate Printer"
+    bl_options = {'REGISTER', 'UNDO'}
+    label: StringProperty(name="Name", default="")
+
+    def invoke(self, context, event):
+        g = _g(context)
+        self.label = printers.get(g.printer_slug)["label"] + " 2"
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        from . import ams
+        g = _g(context)
+        if not self.label.strip():
+            return {'CANCELLED'}
+        ams.save(g)                     # the copy starts with this AMS
+        try:
+            new = printers.duplicate(g.printer_slug, self.label.strip())
+        except RuntimeError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        props.printer_items(g, context)
+        g.printer_slug = new
+        props.apply_printer(g, new)
+        self.report({'INFO'}, f"New printer '{self.label.strip()}'")
+        return {'FINISHED'}
+
+
+_PICK_ITEMS = []
+
+
+def _pick_items(self, context):
+    _PICK_ITEMS.clear()
+    try:
+        names = bridge.point_attribute_names(context.scene.gcg.source)
+    except Exception:
+        names = []
+    for n in names:
+        _PICK_ITEMS.append((n, n, f"The point attribute '{n}' of the model"))
+    if not _PICK_ITEMS:
+        _PICK_ITEMS.append(("", "(no point attributes)", "The model has no numeric point "
+                                                         "attributes"))
+    return _PICK_ITEMS
+
+
+class GCG_OT_point_attribute_pick(bpy.types.Operator):
+    """Pick one of the model's point attributes (point cloud, Geometry Nodes points or the
+    mesh's vertices) for this setting"""
+    bl_idname = "gcg.point_attribute_pick"
+    bl_label = "Pick Point Attribute"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_property = "name"
+    target: StringProperty(options={'HIDDEN'})
+    name: EnumProperty(name="Attribute", items=_pick_items)
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not self.name:
+            return {'CANCELLED'}
+        akey = {t: a for t, _k, a, _l in bridge.MAP_TARGETS}.get(self.target)
+        if akey is None:
+            return {'CANCELLED'}
+        g = _g(context)
+        setattr(g, akey, self.name)
+        getattr(g, {t: k for t, k, _a, _l in bridge.MAP_TARGETS}[self.target]).use = True
+        return {'FINISHED'}
+
+
+class GCG_OT_point_map_reset(bpy.types.Operator):
+    """Back to the default curve: straight from black to white, or one marker per material
+    in their colours, evenly spread"""
+    bl_idname = "gcg.point_map_reset"
+    bl_label = "Reset Curve"
+    bl_options = {'REGISTER', 'UNDO'}
+    target: StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        bridge.ensure_point_maps(_g(context), reset=self.target)
+        live.request("effects")
+        return {'FINISHED'}
+
+
 class GCG_OT_material_add(bpy.types.Operator):
     """Add a material. The first one takes the filament of 1 Printer > Filament; a new one
     goes on the next free nozzle of a printer with several"""
@@ -630,6 +818,7 @@ class GCG_OT_material_add(bpy.types.Operator):
             m.tool = free[0] if free and setup["count"] > 1 else 0
             g.material_index = n
             g.use_materials = True
+            bridge.sync_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -661,6 +850,7 @@ class GCG_OT_material_remove(bpy.types.Operator):
             elif g.support_material == i:
                 g.support_material = -1
             g.material_index = max(min(i, len(g.materials) - 1), 0)
+            bridge.sync_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -692,6 +882,7 @@ class GCG_OT_material_move(bpy.types.Operator):
             if g.support_material in (i, j):
                 g.support_material = j if g.support_material == i else i
             g.material_index = j
+            bridge.recolour_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -2269,7 +2460,8 @@ class GCG_OT_texture_show(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
+CLASSES = (GCG_OT_use_slot, GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
+           GCG_OT_point_attribute_pick, GCG_OT_point_map_reset, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,
            GCG_OT_printer_edit, GCG_OT_printer_dialog, GCG_OT_printer_take_gcode,
            GCG_OT_printer_open_text, GCG_OT_printer_remove,

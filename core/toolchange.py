@@ -261,6 +261,81 @@ def _short_model(model):
     return {"H2DPro": "H2DP", "A1mini": "A1M"}.get(short, short)
 
 
+_PRESETS = {}
+
+
+def bambu_filament_presets(model, folder=None):
+    """Bambu Studio's filament presets this printer model can use (its
+    0.4 mm nozzle: the preset's compatible_printers): [(name shown, profile
+    name)], e.g. ('Bambu PLA Basic', 'Bambu PLA Basic @BBL X1C'). Read once
+    per model."""
+    import glob
+    folder = folder or bambu_profiles_dir()
+    if not folder:
+        return []
+    key = (folder, model)
+    if key in _PRESETS:
+        return _PRESETS[key]
+    want = f"{model} 0.4 nozzle"
+    found = {}
+    for path in glob.glob(os.path.join(folder, "filament", "**", "*.json"), recursive=True):
+        try:
+            with open(path, encoding="utf-8") as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if str(j.get("instantiation", "true")).lower() == "false":
+            continue
+        if want not in (j.get("compatible_printers") or []):
+            continue
+        n = j.get("name") or os.path.splitext(os.path.basename(path))[0]
+        shown = n.split(" @")[0]
+        # the preset made for this model wins over a shared one
+        rank = 0 if _short_model(model) in n else 1
+        if shown not in found or rank < found[shown][1]:
+            found[shown] = (n, rank)
+    out = sorted(((k, v[0]) for k, v in found.items()), key=lambda kv: kv[0].lower())
+    _PRESETS[key] = out
+    return out
+
+
+def bambu_preset_values(profile, folder=None):
+    """What a filament preset sets (0.17, AMS slots): type, Bambu's preset
+    id (tray_info_idx, the id the AMS reads from a Bambu spool's tag),
+    temperatures (textured PEI plate), density, flow limit, vendor."""
+    j = _load_bambu(folder or bambu_profiles_dir(), "filament", profile)
+
+    def first(k, d=None):
+        v = j.get(k)
+        if isinstance(v, list):
+            v = v[0] if v else None
+        if v in (None, ""):
+            return d
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return v
+    bed = first("textured_plate_temp") or first("hot_plate_temp", 60.0)
+    bed1 = first("textured_plate_temp_initial_layer") or first("hot_plate_temp_initial_layer", bed)
+    noz = first("nozzle_temperature", 220.0)
+    return {"type": str(first("filament_type", "PLA")), "filament_id": str(j.get("filament_id") or ""),
+            "nozzle_temp": int(round(noz)),
+            "nozzle_temp_first": int(round(first("nozzle_temperature_initial_layer", noz))),
+            "bed_temp": int(round(bed)), "bed_temp_first": int(round(bed1)),
+            "density": float(first("filament_density", 1.24)),
+            "max_volumetric": float(first("filament_max_volumetric_speed", 12.0)),
+            "vendor": str(first("filament_vendor", "") or "")}
+
+
+def generic_filament_id(ftype, model, folder=None):
+    """Bambu's id of the 'Generic <type>' preset ('GFL99' for PLA), '' when
+    there is none (what Bambu Studio writes for a generic filament)."""
+    try:
+        return str(bambu_filament(ftype, model, folder).get("filament_id") or "")
+    except Exception:
+        return ""
+
+
 def bambu_filament(ftype, model, folder=None):
     """A BambuStudio filament profile for a material type on a printer
     model ('Bambu Lab H2D'): 'Generic <type> @BBL <short>' where it exists."""

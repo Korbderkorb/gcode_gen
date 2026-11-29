@@ -241,7 +241,9 @@ USER_FIELDS = ("label", "vendor", "bed", "height", "firmware", "model_id", "excl
                # 0.7: bed shape and origin, extra heaters, start options
                "shape", "origin", "heaters", "leveling", "prime", "progress", "imported_from",
                # 0.15: nozzles / tools and how materials change (core.toolchange)
-               "tools")
+               "tools",
+               # 0.17: what is loaded in the AMS units (see set_ams)
+               "ams")
 
 
 def set_user_file(path):
@@ -289,6 +291,42 @@ def put_user(slug, fields):
     USER[slug] = {k: fields[k] for k in USER_FIELDS if k in fields}
     save_user()
     PRINTERS = all_printers()
+
+
+def set_ams(slug, data):
+    """Store what this printer's AMS holds (0.17): {"units": n, "nozzle":
+    [nozzle fed by each unit], "slots": {"A1": {...}, ..., "EXT": {...}}}.
+    A built-in printer gets a user entry holding only this."""
+    global PRINTERS
+    if slug in USER:
+        USER[slug]["ams"] = data
+    else:
+        USER[slug] = {"ams": data}
+    save_user()
+    PRINTERS = all_printers()
+
+
+def duplicate(slug, label):
+    """A copy of a printer under a new name (several printers of the same
+    model, each with its own AMS): based on the built-in model. Returns the
+    new slug."""
+    import re
+    global PRINTERS
+    p = get(slug)
+    u = {k: v for k, v in (USER.get(slug) or {}).items()}
+    if slug in profiles.PRINTER_PROFILES or slug in ADDED:
+        u["based_on"] = slug                    # a built-in model (maybe customised)
+    elif p.get("based_on"):
+        u["based_on"] = p["based_on"]
+    u["label"] = label
+    stem = "my_" + (re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "printer")
+    new, k = stem, 2
+    while new in PRINTERS or new in USER:
+        new, k = f"{stem}_{k}", k + 1
+    USER[new] = {f: u[f] for f in USER_FIELDS if f in u}
+    save_user()
+    PRINTERS = all_printers()
+    return new
 
 
 def remove_user(slug):

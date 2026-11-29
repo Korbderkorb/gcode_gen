@@ -105,6 +105,8 @@ def settings(scene):
         "filament_diameter": g.filament_diameter, "filament_density": g.filament_density,
         "filament_type": g.filament if g.filament != "CUSTOM" else "PLA",
         "filament_colour": "#%02X%02X%02X" % tuple(int(c * 255) for c in g.filament_colour),
+        "filament_id": g.filament_id or _generic_id(g, g.filament if g.filament != "CUSTOM" else "PLA"),
+        "filament_slot": g.filament_slot,
         "nozzle_temp": g.nozzle_temp, "nozzle_temp_first": g.nozzle_temp_first,
         "bed_temp": g.bed_temp, "bed_temp_first": g.bed_temp_first,
         "fan_speed": g.fan_speed, "fan_first_layer": g.fan_first_layer,
@@ -178,8 +180,17 @@ def material_list(g):
                     "nozzle_temp": m.nozzle_temp, "nozzle_temp_first": m.nozzle_temp_first,
                     "bed_temp": m.bed_temp, "bed_temp_first": m.bed_temp_first,
                     "density": m.density, "max_volumetric": m.max_volumetric,
-                    "diameter": g.filament_diameter, "flow": m.flow, "tool": m.tool})
+                    "diameter": g.filament_diameter, "flow": m.flow, "tool": m.tool,
+                    "slot": m.slot, "filament_id": m.filament_id or _generic_id(g, m.type)})
     return out
+
+
+def _generic_id(g, ftype):
+    try:
+        from . import ams
+        return ams.generic_id(g, ftype)
+    except Exception:
+        return ""
 
 
 _SETUP = {}
@@ -216,6 +227,156 @@ def _floats(text):
             except ValueError:
                 pass
     return out
+
+
+# Point Lattice: attribute -> setting mappings (0.17, core/remap.py)
+MAP_TARGETS = (("FLOW", "map_flow", "attr_flow", "Flow"),
+               ("SPEED", "map_speed", "attr_speed", "Speed"),
+               ("PAUSE", "map_pause", "attr_pause", "Dwell"),
+               ("MATERIAL", "map_material", "attr_material", "Material"))
+OUT_DEFAULTS = {"FLOW": (0.6, 1.4), "SPEED": (0.6, 1.4), "PAUSE": (0.0, 1500.0)}
+
+
+def _value_ramp(r):
+    """Black (lowest) to white (highest), straight."""
+    r.color_mode = 'RGB'
+    r.interpolation = 'LINEAR'
+    els = r.elements
+    while len(els) > 2:
+        els.remove(els[len(els) - 1])
+    els[0].position, els[0].color = 0.0, (0.0, 0.0, 0.0, 1.0)
+    els[1].position, els[1].color = 1.0, (1.0, 1.0, 1.0, 1.0)
+
+
+def _material_ramp(g, r, force=False):
+    """One marker per material, evenly spread, in the materials' colours
+    (left to right = material 0, 1, 2...). Only when the count differs,
+    unless force. Returns True when it changed the ramp."""
+    n = max(len(g.materials), 1)
+    els = r.elements
+    if not force and len(els) == n:
+        return False
+    r.interpolation = 'CONSTANT'
+    while len(els) > 1:
+        els.remove(els[len(els) - 1])
+    els[0].position = 0.0
+    for k in range(1, n):
+        els.new(k / n)
+    recolour_ramp(g, r)
+    return True
+
+
+def recolour_ramp(g, r):
+    mats = list(g.materials)
+    if not mats:
+        return
+    for k, el in enumerate(sorted(r.elements, key=lambda e: e.position)):
+        c = tuple(mats[k % len(mats)].colour) + (1.0,)
+        if any(abs(a - b) > 1e-4 for a, b in zip(el.color, c)):
+            el.color = c
+
+
+def recolour_material_markers(g):
+    mp = g.map_material
+    if mp.ramp is not None and mp.ramp.color_ramp is not None:
+        recolour_ramp(g, mp.ramp.color_ramp)
+
+
+def ensure_point_maps(g, reset=None):
+    """Every mapping has its ramp (a hidden texture) and its output range.
+    reset = a target: back to the default curve / markers."""
+    for target, key, _a, label in MAP_TARGETS:
+        mp = getattr(g, key)
+        if mp.ramp is None or reset == target:
+            tex = mp.ramp or bpy.data.textures.new(f".GCG {label} Curve", 'BLEND')
+            tex.use_color_ramp = True
+            tex.use_fake_user = True
+            if mp.ramp is None:
+                mp.ramp = tex
+            if target == "MATERIAL":
+                _material_ramp(g, tex.color_ramp, True)
+            else:
+                _value_ramp(tex.color_ramp)
+        if not mp.ready:
+            if target in OUT_DEFAULTS:
+                mp.out_lo, mp.out_hi = OUT_DEFAULTS[target]
+            mp.ready = True
+
+
+def sync_material_markers(g):
+    """After materials were added or removed: one marker per material."""
+    mp = g.map_material
+    if mp.ramp is None:
+        ensure_point_maps(g)
+    elif mp.ramp.color_ramp is not None:
+        _material_ramp(g, mp.ramp.color_ramp)
+        recolour_ramp(g, mp.ramp.color_ramp)
+
+
+def ramp_lut(r, n=256):
+    """The ramp sampled into a lookup table, grey value (mean of R, G, B)."""
+    if r is None:
+        return None
+    return [sum(r.evaluate(i / (n - 1))[:3]) / 3.0 for i in range(n)]
+
+
+def point_map_dicts(scene):
+    """The Point Lattice's attribute mappings as effect dicts (type
+    POINTMAP), run before the effect stack (core.effects.point_map)."""
+    g = scene.gcg
+    if g.mode != "WIRE_LATTICE":
+        return []
+    out = []
+    for target, key, akey, _label in MAP_TARGETS:
+        mp, name = getattr(g, key), getattr(g, akey)
+        if target == "MATERIAL" and not (g.use_materials and len(g.materials) > 1):
+            continue
+        if not mp.use or not name:
+            continue
+        d = {"type": "POINTMAP", "enabled": True, "uid": "map:" + target, "target": target,
+             "mask": "ATTRIBUTE", "mask_name": name, "pattern": "CONSTANT", "direction": "",
+             "auto": mp.auto, "lo": mp.lo, "hi": mp.hi, "out_lo": mp.out_lo,
+             "out_hi": mp.out_hi, "direct": mp.direct}
+        r = mp.ramp.color_ramp if mp.ramp is not None else None
+        if target == "MATERIAL":
+            n = len(g.materials)
+            pos = sorted(el.position for el in r.elements) if r is not None \
+                else [k / n for k in range(n)]
+            d["positions"] = pos
+            d["labels"] = [k % n for k in range(len(pos))]
+        else:
+            d["lut"] = ramp_lut(r)
+        out.append(d)
+    return out
+
+
+def point_attribute_names(obj, dg=None):
+    """Numeric point attributes of a point cloud, of Geometry Nodes points
+    on a mesh, or of a mesh's vertices (for the pickers)."""
+    if obj is None:
+        return []
+    keep = {'FLOAT', 'INT', 'INT8', 'BOOLEAN', 'FLOAT_COLOR', 'BYTE_COLOR'}
+    names = []
+    holder, pc = (None, None)
+    try:
+        holder, pc = _sample_points(obj)  # noqa: F841 (keeps pc alive)
+    except Exception:
+        pc = None
+    attrs = None
+    if pc is not None:
+        attrs = pc.attributes
+    elif obj.type == 'MESH':
+        ev = obj.evaluated_get(dg or depsgraph())
+        attrs = ev.data.attributes
+    if attrs is None:
+        return []
+    for a in attrs:
+        if a.domain != 'POINT' or a.data_type not in keep:
+            continue
+        if a.name.startswith(".") or a.name in ("position", "radius", "id"):
+            continue
+        names.append(a.name)
+    return sorted(set(names))
 
 
 def effect_dicts(scene, only_enabled=True):
@@ -589,8 +750,8 @@ class Job:
                 raise ValueError("A point cloud can only be printed as a Point Lattice.")
             _check_lattice_size(n, self.s, allow_large)
             self.lattice = pts.tolist()
-            self.lattice_values = _lattice_values(
-                g, lambda name: pointcloud_attribute(pc, name), self.s)
+            # the points' attributes are mapped onto the path after
+            # slicing (point maps, effects stage): nothing to carry here
             self.lattice_index = np.arange(n, dtype=np.int64)
             return
         src = SourceMesh(obj, dg, self.k)
@@ -605,13 +766,6 @@ class Job:
                 _check_lattice_size(len(pts), self.s, allow_large)
                 self.lattice = pts.tolist()
                 self.lattice_index = first.astype(np.int64)
-
-                def vertex_attr(name):
-                    r = src.attribute(name)
-                    if r is None or r[0] != "POINT":
-                        return None
-                    return r[1][first]
-                self.lattice_values = _lattice_values(g, vertex_attr, self.s)
                 return
             if use_edges:
                 if len(src.edges) > 60000:
@@ -720,6 +874,12 @@ def slice_scene(scene, progress=None, job=None, allow_large=False):
     live._pending.discard("slice")
     state.SLICE_INFO = {"time": time.time() - t0, "mode": g.mode,
                         "warnings": list(base.meta.get("warnings", []))}
+    state.POINT_ATTRS = []
+    if g.mode == "WIRE_LATTICE":
+        try:
+            state.POINT_ATTRS = point_attribute_names(g.source)
+        except Exception:
+            pass
     sup = np.isin(base.feature, (F["SUPPORT"], F["INTERFACE"])) & base.printing()
     if sup.any():
         L = base.seg_lengths()
@@ -1013,12 +1173,13 @@ def drop_channels(prefix=None):
 def apply_effects(scene):
     if state.BASE is None:
         return None
-    eds = effect_dicts(scene)
+    eds = point_map_dicts(scene) + effect_dicts(scene)
     ensure_channels(scene, eds)
     rep = {}
     # openings move dry at travel speed (also after reopening a file)
     state.BASE.meta["travel_speed"] = float(scene.gcg.travel_speed)
     state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep, zhop=scene.gcg.zhop)
+    state.POINT_MAPS = rep.get("point_maps", {})
     state.SLICE_INFO["moved"] = rep.get("moved", 0.0)
     state.SLICE_INFO["openings"] = {k: rep[k] for k in ("opened_mm", "bridged_mm",
                                                         "support_opened_mm") if k in rep}

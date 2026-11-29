@@ -350,7 +350,8 @@ class GCG_PT_printer(Step, bpy.types.Panel):
         st = printers.gcode_status(g.printer_slug)
         if st["verified"]:
             item(lay, 'CHECKMARK', "Start/end G-code: " + {
-                "sliced": "from a sliced file", "imported": "from your slicer profile"}.get(
+                "sliced": "from a sliced file", "imported": "from your slicer profile",
+                "bambu_studio": "Bambu Studio's own"}.get(
                     st["start"], "your own"))
         elif st["start"] == "vendor":
             r = lay.row(align=True)
@@ -375,6 +376,10 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
     def draw(self, context):
         g = context.scene.gcg
         lay = self.layout
+        r = lay.row(align=True)
+        r.label(text=f"AMS slot {g.filament_slot}" if g.filament_slot else "No AMS slot",
+                icon='PACKAGE')
+        r.operator("gcg.use_slot", text="From Slot", icon='VIEWZOOM').target = "FILAMENT"
         _split(lay)
         lay.prop(g, "filament")
         col = lay.column(align=True)
@@ -396,6 +401,84 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
         col.prop(g, "filament_density")
         col.prop(g, "max_volumetric")
         lay.prop(g, "filament_colour")
+
+
+class GCG_PT_ams(Sub, bpy.types.Panel):
+    """What is loaded in this printer's AMS units: each slot's filament, stored with the
+    printer. Materials and the filament pick a slot; the file names the slot's filament so
+    the printer's mapping finds it"""
+    bl_label = "AMS Slots"
+    glyph = "FILAMENT"
+    bl_parent_id = "GCG_PT_printer"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        from . import ams
+        g = context.scene.gcg
+        lay = self.layout
+        if not len(g.ams_slots):
+            lay.operator("gcg.ams_load", icon='ADD')
+            return
+        p = printers.get(g.printer_slug)
+        lay.label(text=f"Loaded in: {p['label']}", icon='DISK_DRIVE')
+        lay.prop(g, "ams_units")
+        nz = ams.nozzle_count(g)
+        names = printers.tool_setup(g.printer_slug).get("names") or []
+        bambu = p.get("firmware") == "bambu"
+        cur, col = None, None
+        for s in g.ams_slots:
+            unit = "EXT" if s.key.startswith("EXT") else s.key[0]
+            if unit != cur:
+                cur = unit
+                box = lay.box()
+                hr = box.row(align=True)
+                if unit == "EXT":
+                    hr.label(text="External spool" + ("s" if nz > 1 else ""), icon='DOT')
+                else:
+                    hr.label(text=f"AMS {unit}", icon='PACKAGE')
+                    if nz > 1:
+                        u = ams.UNITS.index(unit)
+                        hr.prop(g, "ams_nozzle", index=u, text="Nozzle")
+                        n_ = int(g.ams_nozzle[u])
+                        hr.label(text=names[n_] if n_ < len(names) else "")
+                col = box.column(align=True)
+            r = col.row(align=True)
+            r.prop(s, "show", text="", icon='TRIA_DOWN' if s.show else 'TRIA_RIGHT', emboss=False)
+            if s.loaded:
+                r.label(text=s.key, icon_value=mat_swatch(s.colour))
+                r.label(text=s.name or s.preset or props.FILAMENT_LABELS.get(s.type, s.type))
+            else:
+                r.label(text=s.key, icon='BLANK1')
+                r.label(text="empty")
+            r.prop(s, "loaded", text="")
+            if not s.show:
+                continue
+            b = col.box()
+            _split(b)
+            if bambu:
+                rr = b.row(align=True)
+                rr.label(text=s.preset or "no preset", icon='PRESET')
+                rr.operator("gcg.ams_preset", text="Preset", icon='VIEWZOOM').slot = s.key
+            b.prop(s, "name")
+            b.prop(s, "type")
+            b.prop(s, "colour")
+            c = b.column(align=True)
+            c.prop(s, "nozzle_temp")
+            c.prop(s, "nozzle_temp_first")
+            c = b.column(align=True)
+            c.prop(s, "bed_temp")
+            c.prop(s, "bed_temp_first")
+            c = b.column(align=True)
+            c.prop(s, "flow")
+            c.prop(s, "max_volumetric")
+            c.prop(s, "density")
+            if bambu:
+                b.prop(s, "filament_id")
+        if bambu:
+            col = lay.column(align=True)
+            for j, line in enumerate(_wrap_text(ams.explain(), 36)):
+                col.label(text=line, icon='INFO' if j == 0 else 'BLANK1')
+        lay.operator("gcg.printer_duplicate", text="Same Model, Other AMS: Duplicate", icon='DUPLICATE')
 
 
 # ------------------------------------------------------------------ 2 Analyze
@@ -486,6 +569,8 @@ def diagram_params(g):
         "brim_lines": g.brim_lines, "brim_gap": g.brim_gap, "infill_pattern": g.infill_pattern,
         "point_spacing": g.point_spacing, "wire_height": g.wire_height,
         "wire_segments": g.wire_segments, "neighbors": g.neighbors,
+        "wire_mode": g.wire_mode, "triangulate": g.triangulate, "clearance": g.clearance,
+        "dwell_ms": g.dwell_ms, "nozzle_profile": g.nozzle_profile,
     }
 
 
@@ -565,12 +650,8 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             marked(col, 3, g, "clearance")
             marked(col, 4, g, "dwell_ms")
             col.prop(g, "strand_width")
-            pa = col.column(align=True)
-            pa.label(text="Point Attributes", icon='OUTLINER_DATA_POINTCLOUD')
-            pa.prop(g, "attr_flow", text="Flow")
-            pa.prop(g, "attr_speed", text="Speed")
-            pa.prop(g, "attr_pause", text="Pause (ms)")
-            pa.prop(g, "curve_speed_is_factor")
+            col.label(text="Attributes: Point Attributes below",
+                      icon='OUTLINER_DATA_POINTCLOUD')
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")
@@ -586,6 +667,108 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             sub.enabled = g.use_z_start
             sub.prop(g, "z_start", text="")
         lay.prop(g, "use_mesh_normals")
+
+
+def _num3(v):
+    a = abs(v)
+    if a >= 1000 or (0 < a < 0.01):
+        return f"{v:.3g}"
+    return f"{v:.3f}".rstrip("0").rstrip(".") if a < 10 else f"{v:.1f}"
+
+
+class GCG_PT_points(Sub, bpy.types.Panel):
+    """Point Lattice: the model's point attributes drive the print. Each setting reads one
+    attribute, spreads its values over a curve (black = lowest, white = highest) and maps
+    them to a range of flow, speed or dwell; materials by the ramp's markers"""
+    bl_label = "Point Attributes"
+    bl_parent_id = "GCG_PT_settings"
+    glyph = "DENSITY"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gcg.mode == "WIRE_LATTICE"
+
+    def draw(self, context):
+        from ..core import remap
+        g = context.scene.gcg
+        lay = self.layout
+        names = state.POINT_ATTRS or []
+        if names:
+            lay.label(text="On the points: " + ", ".join(names[:6]) + (" ..." if len(names) > 6 else ""),
+                      icon='OUTLINER_DATA_POINTCLOUD')
+        else:
+            lay.label(text="No point attributes found (slice first)", icon='INFO')
+        units = {"FLOW": "×", "SPEED": "×", "PAUSE": "ms"}
+        for target, key, akey, label in bridge.MAP_TARGETS:
+            mp = getattr(g, key)
+            name = getattr(g, akey)
+            box = lay.box()
+            head = box.row(align=True)
+            if target == "MATERIAL" and not (g.use_materials and len(g.materials) > 1):
+                head.label(text="Material", icon='MATERIAL')
+                box.label(text="Turn on Materials with 2 or more to pick them here",
+                          icon='INFO')
+                continue
+            head.prop(mp, "use", text="")
+            head.label(text=label)
+            sub = head.row(align=True)
+            sub.active = mp.use
+            sub.prop(g, akey, text="")
+            sub.operator("gcg.point_attribute_pick", text="", icon='VIEWZOOM').target = target
+            if not mp.use:
+                continue
+            if not name:
+                box.label(text="Name an attribute", icon='INFO')
+                continue
+            info = state.POINT_MAPS.get(target)
+            lo = hi = None
+            if info is None:
+                box.label(text="Slice to read the values", icon='INFO')
+            elif info.get("missing"):
+                box.label(text=f"'{name}' is not on the points", icon='ERROR')
+            else:
+                lo, hi = info["lo"], info["hi"]
+                box.label(text=f"{_num3(info['min'])} to {_num3(info['max'])} on "
+                               f"{info['n']:,} points")
+                vals = info.get("values")
+                if vals is not None and len(vals):
+                    span = (min(lo, hi), max(lo, hi))
+                    k_ = f"pmap {target} {name} {info['n']} {info['min']:.6g} {info['max']:.6g} {lo:.6g} {hi:.6g}"
+                    picture(box, context, graphs.icon(k_, lambda v=vals, s_=span: graphs.histogram(
+                        v, s_[0] - 1e-9, s_[1] + 1e-9, graphs.COLOURS["SETTINGS"], bins=40)), 0.6)
+            r = box.row(align=True)
+            r.prop(mp, "auto")
+            if not mp.auto:
+                r = box.row(align=True)
+                r.prop(mp, "lo")
+                r.prop(mp, "hi")
+                lo, hi = mp.lo, mp.hi
+            if target == "MATERIAL":
+                box.prop(mp, "direct")
+                if mp.direct:
+                    continue
+            if mp.ramp is not None:
+                box.template_color_ramp(mp.ramp, "color_ramp", expand=False)
+            box.operator("gcg.point_map_reset", text="Reset Curve" if target != "MATERIAL"
+                         else f"One Marker per Material ({len(g.materials)})",
+                         icon='LOOP_BACK').target = target
+            if target != "MATERIAL":
+                r = box.row(align=True)
+                r.prop(mp, "out_lo", text=f"Black {units[target]}")
+                r.prop(mp, "out_hi", text=f"White {units[target]}")
+                continue
+            # which values print in which material
+            if mp.ramp is not None and lo is not None:
+                els = sorted(mp.ramp.color_ramp.elements, key=lambda e: e.position)
+                pos = [e.position for e in els]
+                n = len(g.materials)
+                labels = [k % n for k in range(len(pos))]
+                col = box.column(align=True)
+                for va, vb, mi, nm in remap.describe(pos, labels, lo, hi, [m.name for m in g.materials]):
+                    row = col.row(align=True)
+                    row.label(text=f"{_num3(va)} to {_num3(vb)}",
+                              icon_value=mat_swatch(g.materials[mi].colour))
+                    row.label(text=f"{mi}  {nm}")
 
 
 class GCG_UL_materials(bpy.types.UIList):
@@ -649,6 +832,9 @@ class GCG_PT_materials(Sub, bpy.types.Panel):
         i = min(g.material_index, len(g.materials) - 1)
         m = g.materials[i]
         box = lay.box()
+        r = box.row(align=True)
+        r.label(text=f"AMS slot {m.slot}" if m.slot else "No AMS slot", icon='PACKAGE')
+        r.operator("gcg.use_slot", text="From Slot", icon='VIEWZOOM').target = "MATERIAL"
         _split(box)
         box.prop(m, "type")
         box.prop(m, "colour")
@@ -679,8 +865,8 @@ class GCG_PT_materials(Sub, bpy.types.Panel):
         r.operator("gcg.material_effect", text="By Height", icon='SORTSIZE').preset = "MATERIAL_HEIGHT"
         box.label(text=f"{n_eff} Material effect(s) in 5 Modify Path", icon='MODIFIER')
         if g.mode == "WIRE_LATTICE":
-            _split(box)
-            box.prop(g, "attr_material")
+            box.label(text=f"Lattice: attribute '{g.attr_material}' (Point Attributes)",
+                      icon='OUTLINER_DATA_POINTCLOUD')
         r = box.row(align=True)
         r.prop(g, "support_material", text="Support")
         sm = g.support_material
@@ -1568,8 +1754,8 @@ class GCG_PT_export(Step, bpy.types.Panel):
             lay.label(text=g.last_export, icon='FILE')
 
 
-CLASSES = (GCG_UL_effects, GCG_UL_materials, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
-           GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
+CLASSES = (GCG_UL_effects, GCG_UL_materials, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_ams, GCG_PT_analyze,
+           GCG_PT_settings, GCG_PT_points, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
            GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density, GCG_PT_materials,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 

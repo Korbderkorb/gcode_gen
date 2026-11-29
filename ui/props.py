@@ -8,7 +8,7 @@ so dragging a slider never blocks the UI.
 import zlib
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+from bpy.props import (BoolProperty, IntVectorProperty, CollectionProperty, EnumProperty, FloatProperty,
                        FloatVectorProperty, IntProperty, PointerProperty, StringProperty)
 
 from ..core import printers
@@ -81,6 +81,11 @@ def apply_printer(g, slug):
         except (TypeError, ValueError):
             pass
     g.profile_id = ""
+    try:
+        from . import ams
+        ams.load(g)
+    except Exception as e:  # never block picking a printer
+        print("GCODE_GEN: AMS", e)
     live.request("preview")
 
 
@@ -374,7 +379,44 @@ def _material_type_update(self, context):
 
 
 def _material_update(self, context):
+    try:
+        from . import bridge
+        bridge.recolour_material_markers(context.scene.gcg)
+    except Exception:
+        pass
     live.request("stats")
+
+
+def _attr_update(self, context):
+    """A point attribute's name: Custom mode builds its path from it (slice
+    again); a Point Lattice only maps it onto the printed path (effects)."""
+    live.request("slice" if self.mode == "CURVE" else "effects")
+
+
+def _mode_update(self, context):
+    if self.mode == "WIRE_LATTICE":
+        try:
+            from . import bridge
+            bridge.ensure_point_maps(self)
+        except Exception as e:  # never block a mode change
+            print("GCODE_GEN: point maps", e)
+    live.request("slice")
+
+
+class GCG_PointMap(bpy.types.PropertyGroup):
+    """How one point attribute drives one print setting of a Point Lattice
+    (0.17): its input range, a curve (a colour ramp, black = lowest, white =
+    highest) and the output range; for materials the ramp's markers mark
+    where each material begins."""
+    use: BoolProperty(name="Use", default=True, update=EFFECTS)
+    auto: BoolProperty(name="Auto Range", default=True, update=EFFECTS)
+    lo: FloatProperty(name="From", default=0.0, update=EFFECTS)
+    hi: FloatProperty(name="To", default=1.0, update=EFFECTS)
+    out_lo: FloatProperty(name="Lowest", default=0.6, update=EFFECTS)
+    out_hi: FloatProperty(name="Highest", default=1.4, update=EFFECTS)
+    ramp: PointerProperty(name="Curve", type=bpy.types.Texture)
+    direct: BoolProperty(name="Values Are Material Numbers", default=False, update=EFFECTS)
+    ready: BoolProperty(default=False)
 
 
 class GCG_Material(bpy.types.PropertyGroup):
@@ -394,6 +436,73 @@ class GCG_Material(bpy.types.PropertyGroup):
                                   update=_material_update)
     flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=_material_update)
     tool: IntProperty(name="Nozzle", default=0, min=0, max=15, update=_material_update)
+    slot: StringProperty(name="AMS Slot", default="")
+    filament_id: StringProperty(name="Preset ID", default="", update=_material_update)
+
+
+def _slot_changed(self, context):
+    from . import ams
+    if ams._LOADING[0]:
+        return
+    g = context.scene.gcg
+    ams.save(g)
+    ams.push(g, self)
+    live.request("stats")
+
+
+def _slot_type_update(self, context):
+    from . import ams
+    if not ams._LOADING[0]:
+        v = FILAMENTS.get(self.type)
+        if v:
+            ams._LOADING[0] = True
+            try:
+                (self.nozzle_temp, self.nozzle_temp_first, self.bed_temp, self.bed_temp_first,
+                 self.density, _fan, self.max_volumetric) = v
+                self.filament_id = ""
+                self.preset = ""
+            finally:
+                ams._LOADING[0] = False
+    _slot_changed(self, context)
+
+
+def _ams_units_update(self, context):
+    from . import ams
+    ams.units_changed(self)
+    live.request("stats")
+
+
+def _ams_nozzle_update(self, context):
+    from . import ams
+    if ams._LOADING[0]:
+        return
+    ams.save(self)
+    for s in self.ams_slots:
+        ams.push(self, s)
+    live.request("stats")
+
+
+class GCG_AmsSlot(bpy.types.PropertyGroup):
+    """One slot of an AMS (or the external spool) of the printer: the filament loaded."""
+    key: StringProperty(default="A1")
+    loaded: BoolProperty(name="Loaded", default=True, update=_slot_changed)
+    name: StringProperty(name="Name", default="", update=_slot_changed)
+    type: EnumProperty(name="Type", items=filament_items(False), update=_slot_type_update)
+    colour: FloatVectorProperty(name="Colour", subtype='COLOR', size=3, min=0, max=1,
+                                default=(0.95, 0.95, 0.95), update=_slot_changed)
+    nozzle_temp: IntProperty(name="Nozzle °C", default=215, min=0, max=500, update=_slot_changed)
+    nozzle_temp_first: IntProperty(name="First Layer", default=220, min=0, max=500,
+                                   update=_slot_changed)
+    bed_temp: IntProperty(name="Bed °C", default=60, min=0, max=150, update=_slot_changed)
+    bed_temp_first: IntProperty(name="First Layer", default=65, min=0, max=150,
+                                update=_slot_changed)
+    density: FloatProperty(name="Density", default=1.24, min=0.5, max=3.0, update=_slot_changed)
+    max_volumetric: FloatProperty(name="Max Volumetric", default=21.0, min=0.0, max=200.0,
+                                  update=_slot_changed)
+    flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=_slot_changed)
+    filament_id: StringProperty(name="Preset ID", default="", update=_slot_changed)
+    preset: StringProperty(name="Preset", default="")
+    show: BoolProperty(name="Show Settings", default=False)
 
 
 class GCG_ToolDef(bpy.types.PropertyGroup):
@@ -466,7 +575,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
                             poll=lambda self, o: o.type in {'MESH', 'CURVE', 'CURVES', 'POINTCLOUD'}
                             and not o.get("gcg_toolpath"))
     toolpath: PointerProperty(name="Toolpath", type=bpy.types.Object)
-    mode: EnumProperty(name="Mode", update=SLICE, items=[
+    mode: EnumProperty(name="Mode", update=_mode_update, items=[
         ("SPIRAL", "Spiral Vase", "One seamless spiral up the outer wall", "MOD_SCREW", 0),
         ("SHELL", "Shell", "Walls only, planar layers", "MOD_SOLIDIFY", 1),
         ("SOLID", "Solid", "Walls, skins and infill", "MESH_CUBE", 2),
@@ -703,16 +812,29 @@ class GCG_Settings(bpy.types.PropertyGroup):
     tree_max: FloatProperty(name="Max Diameter", default=8.0, min=1.0, max=50.0, update=SLICE)
     tree_spacing: FloatProperty(name="Tip Spacing", default=5.0, min=1.0, max=30.0, update=SLICE)
     # authored path attributes (CURVE mode)
-    attr_flow: StringProperty(name="Flow Attribute", default="flow", update=SLICE)
-    attr_speed: StringProperty(name="Speed Attribute", default="speed", update=SLICE)
-    attr_pause: StringProperty(name="Pause Attribute", default="pause", update=SLICE)
+    attr_flow: StringProperty(name="Flow Attribute", default="flow", update=_attr_update)
+    attr_speed: StringProperty(name="Speed Attribute", default="speed", update=_attr_update)
+    attr_pause: StringProperty(name="Pause Attribute", default="pause", update=_attr_update)
     attr_travel: StringProperty(name="Travel Attribute", default="travel", update=SLICE)
     curve_speed_is_factor: BoolProperty(name="Speed Is Multiplier", default=True, update=SLICE)
     # ---------------------------------------------------------------- materials (0.15)
     use_materials: BoolProperty(name="Several Materials", default=False, update=EFFECTS)
     materials: CollectionProperty(type=GCG_Material)
     material_index: IntProperty(default=0)
-    attr_material: StringProperty(name="Material Attribute", default="material", update=SLICE)
+    attr_material: StringProperty(name="Material Attribute", default="material",
+                                  update=_attr_update)
+    # the printer's AMS (0.17, ui/ams.py): stored with the printer
+    ams_units: IntProperty(name="AMS Units", default=1, min=0, max=4, update=_ams_units_update)
+    ams_nozzle: IntVectorProperty(name="Feeds Nozzle", size=4, default=(0, 1, 0, 1), min=0,
+                                  max=1, update=_ams_nozzle_update)
+    ams_slots: CollectionProperty(type=GCG_AmsSlot)
+    filament_slot: StringProperty(name="AMS Slot", default="")
+    filament_id: StringProperty(name="Preset ID", default="", update=STATS)
+    # Point Lattice: attribute -> setting mappings (0.17)
+    map_flow: PointerProperty(type=GCG_PointMap)
+    map_speed: PointerProperty(type=GCG_PointMap)
+    map_pause: PointerProperty(type=GCG_PointMap)
+    map_material: PointerProperty(type=GCG_PointMap)
     material_order: EnumProperty(name="Order", update=STATS, items=[
         ("LAYER", "Per Layer", "Every layer prints material by material, the loaded one first: "
                                "the fewest changes (Shell and Solid)", "SORTSIZE", 0),
@@ -877,7 +999,7 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     standby_delta: FloatProperty(name="Standby", default=0.0, min=-300.0, max=0.0)
 
 
-CLASSES = (GCG_Material, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
+CLASSES = (GCG_PointMap, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
            GCG_PrinterEdit)
 
 

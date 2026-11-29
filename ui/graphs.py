@@ -1079,24 +1079,7 @@ def mode_diagram(mode, p):
         _place_markers(img, marks)
         return img
     if mode == "WIRE_LATTICE":
-        rng = np.random.default_rng(3)
-        pts = np.array([[x, y, z] for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (0, 1, 2)], float)
-        pts += rng.normal(0, 0.08, pts.shape)
-        P = Iso((-1.3, -1.3, -0.1), (1.3, 1.3, 2.2), margin=30)
-        nb = int(np.clip(p.get("neighbors", 6), 1, 8))
-        d = np.linalg.norm(pts[:, None] - pts[None], axis=2)
-        for i in range(len(pts)):
-            for j in np.argsort(d[i])[1:nb + 1]:
-                if j > i and pts[j, 2] >= pts[i, 2] - 0.2:
-                    polyline(img, P(pts[[i, j]]), (0.30, 0.85, 0.55, 1), 1.2, alpha=0.8)
-        dots(img, P(pts), WHITE, 2.0)
-        c = P([(0, 0, 2.6)])[0]
-        cone = P([(0, 0, 2.05), (0.6, 0, 2.9), (-0.6, 0, 2.9)])
-        polyline(img, cone, WARN, 1.2, closed=True, alpha=0.8)
-        marks = [(1, P(pts[13:14])[0], None, "motif"), (2, P(pts[4:5])[0], None, "neighbours"),
-                 (3, c, None, "clearance"), (4, P(pts[26:27])[0], None, "dwell")]
-        _place_markers(img, marks)
-        return img
+        return _lattice_sketch(img, p)
     # CURVE: an authored path with its point attributes
     t = np.linspace(0, 1, 160)
     pts = np.column_stack([np.cos(t * 13) * (1 - 0.35 * t), np.sin(t * 13) * (1 - 0.35 * t), t * 1.6])
@@ -1113,6 +1096,67 @@ def mode_diagram(mode, p):
     marks = [(1, uv[10], None, "flow"), (2, uv[80], None, "speed"), (3, uv[30], None, "pause"),
              (4, (a + b) / 2, None, "travel")]
     _place_markers(img, marks)
+    return img
+
+
+def lattice_sketch_path(p):
+    """The motif run for real (core.wireframe.lattice_path) on a small
+    jittered 3 x 3 x 3 grid of points 10 mm apart, with the panel's motif,
+    neighbours, triangulate, clearance and dwell: what the slicer does, small."""
+    from ..core import wireframe as wf
+    rng = np.random.default_rng(3)
+    pts = np.array([[x * 10.0, y * 10.0, z * 10.0] for z in (0, 1, 2)
+                    for x in (-1, 0, 1) for y in (-1, 0, 1)], float)
+    pts[:, :2] += rng.normal(0, 1.2, (len(pts), 2))
+    raw = str(p.get("nozzle_profile") or "").replace(";", ",").split(",")
+    prof, _ = wf.parse_profile([v for v in raw if v.strip()])
+    mode = p.get("wire_mode", "TRUSS")
+    r = wf.lattice_path([tuple(q) for q in pts], mode, int(np.clip(p.get("neighbors", 6), 1, 26)),
+                        bool(p.get("triangulate", True)), prof, 0.5,
+                        float(p.get("dwell_ms", 800.0)), float(np.clip(p.get("clearance", 5.0), 0, 15)),
+                        1.0, 1.0, mode == "SPIKE_RETRACE")
+    return pts, r
+
+
+def _lattice_sketch(img, p):
+    pts, r = lattice_sketch_path(p)
+    path = np.asarray(r["path"], float).reshape(-1, 3)
+    trav = np.asarray(r["travel"], bool)
+    zmax = max(float(path[:, 2].max()) if len(path) else 20.0, 22.0)
+    P = Iso((-15, -15, -1), (15, 15, zmax + 1), margin=30)
+    printed = [i for i in range(1, len(path)) if not (trav[i - 1] and trav[i])]
+    moves = [i for i in range(1, len(path)) if trav[i - 1] and trav[i]]
+    for i in moves:                                      # travels: thin, dashed
+        polyline(img, P(path[i - 1:i + 1]), FAINT, 0.8, dash=2.5, alpha=0.7)
+    n = max(len(printed), 1)
+    for k, i in enumerate(printed):                      # struts: dark -> bright in print order
+        f = k / max(n - 1, 1)
+        col = (0.18 + 0.25 * f, 0.45 + 0.45 * f, 0.32 + 0.25 * f, 1.0)
+        polyline(img, P(path[i - 1:i + 1]), col, 1.8)
+    dots(img, P(pts), WHITE, 1.6)
+    pause = np.asarray(r["pause"], float)
+    dw = path[pause > 0] if len(pause) == len(path) else np.zeros((0, 3))
+    if len(dw):
+        dots(img, P(dw), WARN, 2.2)
+    hits = np.asarray(r.get("collisions") or [], float).reshape(-1, 3)
+    if len(hits):
+        dots(img, P(hits), (0.95, 0.25, 0.2, 1.0), 2.6)
+    marks = []
+    if printed:
+        a = path[printed[len(printed) // 2] - 1:printed[len(printed) // 2] + 1].mean(axis=0)
+        marks.append((1, P([a])[0], None, "motif"))
+    marks.append((2, P(pts[13:14])[0], None, "neighbours"))
+    if moves:
+        top = max(moves, key=lambda i: path[i, 2])
+        marks.append((3, P(path[top:top + 1])[0], None, "clearance"))
+    if len(dw):
+        marks.append((4, P(dw[-1:])[0], None, "dwell"))
+    _place_markers(img, marks)
+    label = {"TRUSS": "Truss", "ZIGZAG": "Zigzag", "SPIKE": "Spike",
+             "SPIKE_RETRACE": "Spike Retrace: collides", "LATTICE": "Lattice"}.get(
+        p.get("wire_mode", "TRUSS"), "")
+    text(img, f"{label} · {len(printed)} struts", img.shape[1] // 2, img.shape[0] - 12,
+         colour=WARN if len(hits) else INK, size=7.0, align="center")
     return img
 
 
