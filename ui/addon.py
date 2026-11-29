@@ -117,9 +117,13 @@ def _restore():
         for sc in bpy.data.scenes:
             if getattr(sc, "gcg", None) is not None:
                 _migrate(sc)
-                if not len(sc.gcg.ams_slots):
-                    from . import ams
+                from . import ams
+                from ..core import printers as _pr
+                # the slots belong to the printer: its stored AMS wins
+                if not len(sc.gcg.ams_slots) or _pr.get(sc.gcg.printer_slug).get("ams"):
                     ams.load(sc.gcg)
+                ams.migrate(sc.gcg)
+                ams.sync(sc.gcg)
     except Exception:
         import traceback
         traceback.print_exc()

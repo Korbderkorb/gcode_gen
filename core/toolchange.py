@@ -324,6 +324,7 @@ def bambu_preset_values(profile, folder=None):
             "bed_temp": int(round(bed)), "bed_temp_first": int(round(bed1)),
             "density": float(first("filament_density", 1.24)),
             "max_volumetric": float(first("filament_max_volumetric_speed", 12.0)),
+            "fan": min(max(float(first("fan_max_speed", 100.0)) / 100.0, 0.0), 1.0),
             "vendor": str(first("filament_vendor", "") or "")}
 
 

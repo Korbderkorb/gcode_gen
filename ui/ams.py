@@ -22,7 +22,8 @@ from ..core import printers
 UNITS = "ABCD"
 _LOADING = [False]
 FIELDS = ("loaded", "name", "type", "colour", "nozzle_temp", "nozzle_temp_first", "bed_temp",
-          "bed_temp_first", "density", "max_volumetric", "flow", "filament_id", "preset")
+          "bed_temp_first", "density", "max_volumetric", "flow", "filament_id", "preset",
+          "fan", "fan_first_layer")
 PALETTE = ((0.95, 0.95, 0.95), (0.10, 0.10, 0.10), (0.85, 0.20, 0.20), (0.20, 0.45, 0.85),
            (0.95, 0.80, 0.15), (0.20, 0.65, 0.30), (0.95, 0.50, 0.10), (0.55, 0.30, 0.70))
 
@@ -42,11 +43,56 @@ def our_type(bambu_type, name=""):
     return _TYPE.get(head, "PLA")
 
 
+def spool_keys(nozzles):
+    """The spools without an AMS: one per nozzle (EXT, EXT-L / EXT-R, or
+    T1..Tn on a tool changer)."""
+    if nozzles < 2:
+        return ["EXT"]
+    if nozzles == 2:
+        return ["EXT-L", "EXT-R"]
+    return [f"T{k + 1}" for k in range(nozzles)]
+
+
 def keys(units, nozzles):
-    """Slot names: A1..A4, B1.. per unit, then the external spool(s)."""
+    """Slot names: A1..A4, B1.. per unit, then the spool(s)."""
     out = [f"{UNITS[u]}{k + 1}" for u in range(max(0, min(units, 4))) for k in range(4)]
-    out += ["EXT"] if nozzles < 2 else ["EXT-L", "EXT-R"]
-    return out
+    return out + spool_keys(nozzles)
+
+
+def is_spool(key):
+    return key.startswith("EXT") or (key[:1] == "T" and key[1:].isdigit())
+
+
+def shown(g, s):
+    """Is this slot in the table: spools always, AMS slots with Use AMS."""
+    return is_spool(s.key) or bool(g.use_ams)
+
+
+def visible(g):
+    return [s for s in g.ams_slots if shown(g, s)]
+
+
+def loaded(g):
+    return [s for s in visible(g) if s.loaded]
+
+
+def display(g, key):
+    """The slot's name in the panel: A1.., Spool (no AMS) / Ext, Left / Right."""
+    if key == "EXT":
+        return "Ext" if g.use_ams else "Spool"
+    if key in ("EXT-L", "EXT-R"):
+        return ("Ext " if g.use_ams else "") + ("Left" if key == "EXT-L" else "Right")
+    return key
+
+
+def main(g):
+    """The slot that prints wherever no Material effect says otherwise: the
+    one marked main, else the first loaded one."""
+    ls = loaded(g)
+    for s in ls:
+        if s.key == g.main_slot:
+            return s
+    return ls[0] if ls else None
 
 
 def nozzle_count(g):
@@ -62,6 +108,8 @@ def slot_nozzle(g, key):
     """The nozzle a slot feeds (two-nozzle printers: by its unit)."""
     if nozzle_count(g) < 2:
         return 0
+    if key[:1] == "T" and key[1:].isdigit():
+        return int(key[1:]) - 1
     if key.startswith("EXT"):
         return 1 if key.endswith("R") else 0
     u = UNITS.index(key[0])
@@ -73,8 +121,9 @@ def _defaults(s, i):
     s.loaded = True
     s.type = "PLA"
     v = props.FILAMENTS["PLA"]
-    (s.nozzle_temp, s.nozzle_temp_first, s.bed_temp, s.bed_temp_first, s.density, _f,
+    (s.nozzle_temp, s.nozzle_temp_first, s.bed_temp, s.bed_temp_first, s.density, s.fan,
      s.max_volumetric) = v
+    s.fan_first_layer = 1
     s.colour = PALETTE[i % len(PALETTE)]
     s.name = ""
     s.flow = 1.0
@@ -89,6 +138,7 @@ def load(g):
     _LOADING[0] = True
     try:
         g.ams_units = int(data.get("units", default_units(slug)))
+        g.use_ams = bool(data.get("use", False))
         noz = list(data.get("nozzle") or [0, 1, 0, 1])
         g.ams_nozzle = [int(noz[i]) if i < len(noz) else 0 for i in range(4)]
         _rebuild(g, data.get("slots") or {})
@@ -121,7 +171,8 @@ def _get(s, f):
 def save(g):
     if _LOADING[0]:
         return
-    data = {"units": int(g.ams_units), "nozzle": [int(x) for x in g.ams_nozzle],
+    data = {"units": int(g.ams_units), "use": bool(g.use_ams),
+            "nozzle": [int(x) for x in g.ams_nozzle],
             "slots": {s.key: {f: _get(s, f) for f in FIELDS} for s in g.ams_slots}}
     try:
         printers.set_ams(g.printer_slug, data)
@@ -147,9 +198,13 @@ def find(g, key):
     return None
 
 
-def label(s):
-    what = s.name or s.preset or s.type
-    return f"{s.key}  {what}" if s.loaded else f"{s.key}  (empty)"
+def what(s):
+    return s.name or s.preset or s.type
+
+
+def label(s, g=None):
+    k = display(g, s.key) if g is not None else s.key
+    return f"{k}  {what(s)}" if s.loaded else f"{k}  (empty)"
 
 
 def short(s):
@@ -193,37 +248,102 @@ def toolchange_model(g):
 
 def to_material(g, m, s):
     """A material takes the slot's filament (and the slot's nozzle)."""
-    m.slot = s.key
-    m.type = s.type
+    _set(m, "slot", s.key)
+    _set(m, "type", s.type)
     for f in ("nozzle_temp", "nozzle_temp_first", "bed_temp", "bed_temp_first", "density",
               "max_volumetric", "flow"):
-        setattr(m, f, getattr(s, f))
-    m.colour = s.colour
-    m.filament_id = filament_id(g, s)
-    m.name = s.name or s.preset or s.type
-    if nozzle_count(g) > 1:
-        m.tool = slot_nozzle(g, s.key)
+        _set(m, f, getattr(s, f))
+    _set(m, "colour", tuple(s.colour))
+    _set(m, "filament_id", filament_id(g, s))
+    _set(m, "name", what(s))
+    _set(m, "tool", slot_nozzle(g, s.key) if nozzle_count(g) > 1 else 0)
 
 
 def to_filament(g, s):
     """The single filament (1 Printer > Filament) takes the slot's."""
-    g.filament_slot = s.key
-    g.filament = s.type
-    g.nozzle_temp, g.nozzle_temp_first = s.nozzle_temp, s.nozzle_temp_first
-    g.bed_temp, g.bed_temp_first = s.bed_temp, s.bed_temp_first
-    g.filament_density = s.density
-    g.max_volumetric = s.max_volumetric
-    g.filament_colour = s.colour
-    g.filament_id = filament_id(g, s)
+    _set(g, "filament_slot", s.key)
+    _set(g, "filament", s.type)
+    for a, b in (("nozzle_temp", "nozzle_temp"), ("nozzle_temp_first", "nozzle_temp_first"),
+                 ("bed_temp", "bed_temp"), ("bed_temp_first", "bed_temp_first"),
+                 ("filament_density", "density"), ("max_volumetric", "max_volumetric"),
+                 ("fan_speed", "fan"), ("fan_first_layer", "fan_first_layer")):
+        _set(g, a, getattr(s, b))
+    _set(g, "filament_colour", tuple(s.colour))
+    _set(g, "filament_id", filament_id(g, s))
 
 
-def push(g, s):
-    """A slot changed: the materials (and the filament) that use it follow."""
-    for m in g.materials:
-        if m.slot == s.key:
-            to_material(g, m, s)
-    if g.filament_slot == s.key:
-        to_filament(g, s)
+def push(g, s=None):
+    """A slot changed: the print's materials follow."""
+    sync(g)
+
+
+def _set(obj, attr, v):
+    """Assign only when it differs (every assignment runs update callbacks)."""
+    cur = getattr(obj, attr)
+    if hasattr(cur, "__len__") and not isinstance(cur, str):
+        if len(cur) == len(v) and all(abs(a - b) < 1e-6 for a, b in zip(cur, v)):
+            return
+    elif isinstance(cur, float):
+        if abs(cur - v) < 1e-9:
+            return
+    elif cur == v:
+        return
+    setattr(obj, attr, v)
+
+
+def used_keys(g):
+    """The slots this print uses, main first: the main slot, then every
+    loaded slot a Material effect or the support asks for (slot order)."""
+    m = main(g)
+    if m is None:
+        return []
+    want = {e.slot for e in g.effects if e.type == "MATERIAL" and e.enabled}
+    if g.support and g.support_slot:
+        want.add(g.support_slot)
+    return [m.key] + [s.key for s in loaded(g) if s.key in want and s.key != m.key]
+
+
+_SYNC = [False]
+
+
+def sync(g):
+    """The print's materials (scene.gcg.materials, read by the export and the
+    preview) from the slots: the main slot first, then the ones effects and
+    the support use; the single-filament settings mirror the main slot.
+    Safe to call often: it only writes what changed (never from a draw)."""
+    if _SYNC[0] or _LOADING[0]:
+        return
+    from . import live
+    _SYNC[0] = True
+    live.SUSPEND += 1
+    try:
+        keys_ = used_keys(g)
+        if [m.slot for m in g.materials] != keys_:
+            g.materials.clear()
+            for _k in keys_:
+                g.materials.add()
+        for m, k in zip(g.materials, keys_):
+            to_material(g, m, find(g, k))
+        # two slots with the same filament are still two materials
+        names = [m.name for m in g.materials]
+        for m, k in zip(g.materials, keys_):
+            if names.count(m.name) > 1:
+                _set(m, "name", f"{m.name} {display(g, k)}")
+        _set(g, "use_materials", len(keys_) > 1)
+        m0 = main(g)
+        if m0 is not None:
+            to_filament(g, m0)
+    finally:
+        live.SUSPEND -= 1
+        _SYNC[0] = False
+
+
+def material_index(g, key):
+    """The print's material number of a slot (None: not in the print)."""
+    for i, m in enumerate(g.materials):
+        if m.slot == key:
+            return i
+    return None
 
 
 def apply_preset(g, s, profile, shown):
@@ -236,6 +356,8 @@ def apply_preset(g, s, profile, shown):
         s.nozzle_temp, s.nozzle_temp_first = v["nozzle_temp"], v["nozzle_temp_first"]
         s.bed_temp, s.bed_temp_first = v["bed_temp"], v["bed_temp_first"]
         s.density, s.max_volumetric = v["density"], v["max_volumetric"]
+        if v.get("fan") is not None:
+            s.fan = v["fan"]
         s.filament_id = v["filament_id"]
         s.preset = shown
         s.loaded = True
@@ -255,10 +377,86 @@ def presets(g):
         return []
 
 
-def explain():
-    """How the printer knows the slot (shown in the AMS panel)."""
+def explain(g=None):
+    """How the printer knows the slot (the info icon's tooltip)."""
+    if g is not None and not g.use_ams:
+        return ("One spool per nozzle. Tick AMS for a printer with an AMS / MMU: each slot "
+                "then holds a filament, and Material effects (5 Modify Path) say where each "
+                "prints. The main slot (star) prints everywhere else")
     return ("A sent file names its filaments (type, colour, Bambu preset), not slots. "
             "Bambu Studio, Handy or the printer map each filament to the AMS slot "
             "with the same preset and colour (Bambu spools are read from their tag), "
             "and you can change the mapping there. GCODE GEN writes each slot's "
             "exact type, colour and preset, so the automatic mapping picks that slot.")
+
+
+# ---------------------------------------------------------------- older files
+
+def _close(a, b, tol=0.06):
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def migrate(g):
+    """Files before 0.19 kept their own list of materials; now the slots are
+    the materials. Each old material is matched to a loaded slot: the slot
+    it came from, else one with the same type and colour. Material effects,
+    the support and the main material follow the match; what matches no
+    slot is dropped (the effect rests until it is given a slot). The
+    printer's stored AMS is never changed by this."""
+    if g.slots_migrated:
+        return []
+    g.slots_migrated = True
+    mats = list(g.materials)
+    if not mats:
+        return []
+    turned_on = False
+    _LOADING[0] = True          # no sync while the old list is still read
+    try:
+        # the spools first, then the AMS slots (switched on only if used)
+        pool = [s for s in g.ams_slots if s.loaded and is_spool(s.key)] +             [s for s in g.ams_slots if s.loaded and not is_spool(s.key)]
+        mapping, lost = {}, []
+        for i, m in enumerate(mats):
+            hit = next((s for s in pool if m.slot and s.key == m.slot), None) or \
+                next((s for s in pool if s.type == m.type and _close(s.colour, m.colour)), None)
+            if hit is not None:
+                mapping[i] = hit.key
+            else:
+                lost.append(m.name or f"material {i}")
+        if not g.use_ams and any(not is_spool(k) for k in mapping.values()):
+            g.use_ams = turned_on = True
+        if 0 in mapping:
+            g.main_slot = mapping[0]
+        for e in g.effects:
+            if e.type == "MATERIAL" and not e.slot:
+                e.slot = mapping.get(e.material, "")
+        if g.support_material >= 0:
+            g.support_slot = mapping.get(g.support_material, "")
+    finally:
+        _LOADING[0] = False
+    if turned_on:
+        save(g)                 # only the AMS switch, never the slots
+    if lost:
+        print("GCODE_GEN: no AMS slot holds", ", ".join(lost), "- their effects rest")
+    return lost
+
+
+def from_filament(g):
+    """A print profile set the filament values on the scene (temperatures,
+    fan, flow limit...): they go into the main slot, the one place where
+    filaments are set (0.19)."""
+    s = main(g)
+    if s is None:
+        return
+    _LOADING[0] = True
+    try:
+        if g.filament != "CUSTOM":
+            _set(s, "type", g.filament)
+        for a, b in (("nozzle_temp", "nozzle_temp"), ("nozzle_temp_first", "nozzle_temp_first"),
+                     ("bed_temp", "bed_temp"), ("bed_temp_first", "bed_temp_first"),
+                     ("filament_density", "density"), ("max_volumetric", "max_volumetric"),
+                     ("fan_speed", "fan"), ("fan_first_layer", "fan_first_layer")):
+            _set(s, b, getattr(g, a))
+    finally:
+        _LOADING[0] = False
+    save(g)
+    sync(g)

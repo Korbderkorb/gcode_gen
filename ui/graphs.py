@@ -13,12 +13,17 @@ import numpy as np
 from ..core import strokefont
 
 SIZE = 128
-MOST = 160
-PANEL = (0.11, 0.11, 0.12, 1.0)
-GRID = (0.22, 0.22, 0.24, 1.0)
-WHITE = (0.92, 0.92, 0.92, 1.0)
-DIM = (0.45, 0.45, 0.48, 1.0)
+MOST = 240
+# the neutral colours follow the Blender theme (theme(), 0.19): lists, so the
+# default arguments that hold them change with them
+PANEL = [0.11, 0.11, 0.12, 1.0]
+GRID = [0.22, 0.22, 0.24, 1.0]
+WHITE = [0.92, 0.92, 0.92, 1.0]
+DIM = [0.45, 0.45, 0.48, 1.0]
 WARN = (0.95, 0.30, 0.25, 1.0)
+# drawing resolution: pictures are designed in fixed pixels (SIZE, BIG) and
+# drawn PX times finer, as large as they are shown (0.19)
+PX = [1.0]
 
 COLOURS = {
     "PRINTER": (0.62, 0.62, 0.70, 1.0),
@@ -47,18 +52,68 @@ def unregister():
     _order.clear()
 
 
-def icon(key, draw):
+def _mix(a, b, t):
+    return [a[i] + (b[i] - a[i]) * t for i in range(3)] + [1.0]
+
+
+def theme():
+    """The neutral colours from the Blender theme: the panel's background,
+    lines and lettering between it and the text colour (dark and light
+    themes alike)."""
+    try:
+        t = bpy.context.preferences.themes[0].user_interface
+        back = list(t.panel_back)[:3]
+        ink = list(t.wcol_regular.text)[:3]
+    except Exception:
+        back, ink = [0.239, 0.239, 0.239], [0.902, 0.902, 0.902]
+    PANEL[:] = back + [1.0]
+    GRID[:] = _mix(back, ink, 0.10)
+    DIM[:] = _mix(back, ink, 0.42)
+    WHITE[:] = _mix(back, ink, 0.95)
+    INK[:] = _mix(back, ink, 0.85)
+    FAINT[:] = _mix(back, ink, 0.30)
+    return tuple(round(x, 3) for x in back + ink)
+
+
+def to_alpha(img, back):
+    """Colour to alpha: the background colour becomes transparent, every
+    other colour the most transparent colour that looks the same over it
+    (anti-aliased edges stay smooth over any background)."""
+    C = img[..., :3]
+    B = np.asarray(back[:3], np.float32)
+    up = np.where(C > B, (C - B) / np.maximum(1.0 - B, 1e-6), 0.0)
+    dn = np.where(C < B, (B - C) / np.maximum(B, 1e-6), 0.0)
+    a = np.clip(np.maximum(up, dn).max(axis=2), 0.0, 1.0)
+    out = np.where(a[..., None] > 1e-4, (C - B) / np.maximum(a[..., None], 1e-4) + B, 0.0)
+    a = a * img[..., 3]
+    # Blender draws icon pixels as premultiplied alpha
+    img[..., :3] = np.clip(out, 0.0, 1.0) * a[..., None]
+    img[..., 3] = a
+    return img
+
+
+def icon(key, draw, px=1.0, clear=False):
+    """The picture under key (drawn once). px: drawn that many times finer;
+    clear: on a transparent background in the theme's colours."""
     if _collection is None:
         return 0
+    key = f"{key} @{px:.2f}{' c' if clear else ''}"
     known = _collection.get(key)
     if known is not None:
         return known.icon_id
+    if clear:
+        theme()
+    PX[0] = px
     try:
         picture = np.ascontiguousarray(draw(), np.float32)
+        if clear:
+            picture = to_alpha(picture, PANEL)
     except Exception:
         import traceback
         traceback.print_exc()
         picture = canvas()
+    finally:
+        PX[0] = 1.0
     preview = _collection.new(key)
     preview.image_size = (picture.shape[1], picture.shape[0])
     preview.image_pixels_float = picture.ravel()
@@ -73,6 +128,8 @@ def icon(key, draw):
 # --------------------------------------------------------------------------
 
 def canvas(size=SIZE, colour=PANEL, grid=True):
+    """A square picture, 'size' design pixels (PX times as many real ones)."""
+    size = int(round(size * PX[0]))
     image = np.empty((size, size, 4), np.float32)
     image[:] = colour
     if grid:
@@ -497,6 +554,7 @@ def mask_hist(m, colour=COLOURS["MODIFY"]):
 
 
 def where_graph(info, mats=(), colour=COLOURS["MODIFY"], w=256, h=112):
+    w, h = int(round(w * PX[0])), int(round(h * PX[0]))
     """The Where of an effect (0.18), wide and low: a histogram of the
     source values over the input range; bars in the material each value
     prints in (Material effects on the same source; unchanged = material 0) or
@@ -554,8 +612,8 @@ def where_graph(info, mats=(), colour=COLOURS["MODIFY"], w=256, h=112):
 # --------------------------------------------------------------------------
 
 BIG = 256
-INK = (0.80, 0.82, 0.86, 1.0)
-FAINT = (0.36, 0.37, 0.41, 1.0)
+INK = [0.80, 0.82, 0.86, 1.0]
+FAINT = [0.36, 0.37, 0.41, 1.0]
 GOOD = (0.40, 0.85, 0.45, 1.0)
 MARK = (0.98, 0.78, 0.22, 1.0)
 _DISC = {}
@@ -618,17 +676,23 @@ def _sample_segments(segs, step=0.3, dash=0.0):
     return q
 
 
+def design(img):
+    """(width, height) of a picture in design pixels."""
+    return img.shape[1] / PX[0], img.shape[0] / PX[0]
+
+
 def _stroke(img, segs, colour, width=1.0, alpha=1.0, dash=0.0):
-    pts = _sample_segments(segs, 0.3, dash)
+    k = PX[0]
+    pts = _sample_segments(np.asarray(segs, float) * k, 0.3, dash * k)
     if len(pts):
-        _blend(img, _coverage(img.shape, pts, max(width * 0.5, 0.35)), colour, alpha)
+        _blend(img, _coverage(img.shape, pts, max(width * 0.5 * k, 0.35)), colour, alpha)
 
 
 def dots(img, pts, colour, r=0.6, alpha=1.0):
     """An anti-aliased disc of radius r (px) at every point (n,2)."""
     if len(pts) == 0:
         return
-    _blend(img, _coverage(img.shape, pts, r), colour, alpha)
+    _blend(img, _coverage(img.shape, np.asarray(pts, float) * PX[0], r * PX[0]), colour, alpha)
 
 
 def polyline(img, pts, colour, width=1.0, closed=False, alpha=1.0, dash=0.0):
@@ -643,7 +707,7 @@ def polyline(img, pts, colour, width=1.0, closed=False, alpha=1.0, dash=0.0):
 def fill_poly(img, pts, colour, alpha=1.0):
     """Filled polygon, anti-aliased (4 samples per pixel)."""
     from ..core.polygons import points_in_polygon
-    pts = np.asarray(pts, float)
+    pts = np.asarray(pts, float) * PX[0]
     h, w = img.shape[:2]
     x0, y0 = np.floor(pts.min(axis=0)).astype(int) - 1
     x1, y1 = np.ceil(pts.max(axis=0)).astype(int) + 1
@@ -668,8 +732,8 @@ def text(img, s, x, y, colour=INK, size=7.0, align="left", width=1.0, bg=None):
         return
     segs = segs + np.array([x, y])
     if bg is not None:
-        lo = segs.reshape(-1, 2).min(axis=0) - 2.5
-        hi = segs.reshape(-1, 2).max(axis=0) + 2.5
+        lo = (segs.reshape(-1, 2).min(axis=0) - 2.5) * PX[0]
+        hi = (segs.reshape(-1, 2).max(axis=0) + 2.5) * PX[0]
         h_, w_ = img.shape[:2]
         img[max(int(lo[1]), 0):min(int(hi[1]) + 1, h_), max(int(lo[0]), 0):min(int(hi[0]) + 1, w_)] = bg
     _stroke(img, segs, colour, width)
@@ -759,7 +823,7 @@ def splat(img, P, pts, nrm, colour, ss=2):
         return
     h, w = img.shape[:2]
     H, W = h * ss, w * ss
-    uv = P(pts) * ss + (ss - 1) * 0.5
+    uv = P(pts) * PX[0] * ss + (ss - 1) * 0.5
     ix = np.round(uv[:, 0]).astype(np.int64)
     iy = np.round(uv[:, 1]).astype(np.int64)
     ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
@@ -1208,7 +1272,7 @@ def _lattice_sketch(img, p):
     label = {"TRUSS": "Truss", "ZIGZAG": "Zigzag", "SPIKE": "Spike",
              "SPIKE_RETRACE": "Spike Retrace: collides", "LATTICE": "Lattice"}.get(
         p.get("wire_mode", "TRUSS"), "")
-    text(img, f"{label} · {len(printed)} struts", img.shape[1] // 2, img.shape[0] - 12,
+    text(img, f"{label} · {len(printed)} struts", design(img)[0] // 2, design(img)[1] - 12,
          colour=WARN if len(hits) else INK, size=7.0, align="center")
     return img
 
@@ -1217,7 +1281,7 @@ def _place_markers(img, marks, edge=10, pitch=17):
     """Numbered circles in a tidy column at the left or right edge (the side
     nearer the thing they point at), evenly spaced, with thin leaders that
     end in a small dot on the thing itself."""
-    size = img.shape[0]
+    size = design(img)[1]
     sides = {"L": [], "R": []}
     for m in marks:
         a = np.asarray(m[1], float)
@@ -1418,7 +1482,7 @@ def _cutaway(mode, p):
     marks.append((nxt, P(seam[-2:-1])[0], None, "seam", "R"))
     _place_markers(img, marks + adh_marks)
     if solid and dens > 0:
-        text(img, f"INFILL {dens * 100:.0f}%", img.shape[1] / 2, 6, DIM, 6.5, align="center")
+        text(img, f"INFILL {dens * 100:.0f}%", design(img)[0] / 2, 6, DIM, 6.5, align="center")
     return img
 
 

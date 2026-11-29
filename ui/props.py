@@ -155,6 +155,11 @@ def apply_profile(g, pid):
         except (TypeError, ValueError, AttributeError):
             print("GCODE_GEN: profile value not taken", k, st[k])
     sync_heaters(g, g.printer_slug, {k: v for k, v in (pr.get("heaters") or {}).items()})
+    try:
+        from . import ams
+        ams.from_filament(g)        # the filament values live in the main slot
+    except Exception as e:
+        print("GCODE_GEN: profile filament", e)
     g.profile_id = pid
     live.request("slice")
     return True
@@ -250,6 +255,33 @@ FEATURE_ITEMS = [
     ("STRUT", "Wire Struts", "", 16), ("CUSTOM", "Custom Path", "", 32),
     ("INFILL", "Infill", "", 64), ("SOLID", "Solid / Skins", "", 128),
 ]
+
+
+def _effect_slot_update(self, context):
+    _resync(context)
+    live.request("effects")
+
+
+def _resync(context):
+    try:
+        from . import ams
+        ams.sync(context.scene.gcg)
+    except Exception as e:  # never block an edit
+        print("GCODE_GEN: slots", e)
+
+
+def _use_ams_update(self, context):
+    from . import ams
+    if ams._LOADING[0]:
+        return
+    ams.save(self)
+    ams.sync(self)
+    live.request("effects")
+
+
+def _main_slot_update(self, context):
+    _resync(context)
+    live.request("effects")
 
 
 class GCG_Effect(bpy.types.PropertyGroup):
@@ -371,6 +403,7 @@ class GCG_Effect(bpy.types.PropertyGroup):
     amount_lo: FloatProperty(name="At 0", default=1.0, update=EFFECTS)
     dwell_scaled: BoolProperty(name="Scale by Weight", default=False, update=EFFECTS)
     material: IntProperty(name="Material", default=1, min=0, max=63, update=EFFECTS)
+    slot: StringProperty(name="Filament", default="", update=_effect_slot_update)
     min_gap: FloatProperty(name="Min Gap", default=5.0, min=0.0, update=EFFECTS,
                            description="Minimum path length between two pauses (mm)")
     confirm: BoolProperty(name="Wait for Confirmation", default=False, update=EFFECTS)
@@ -426,8 +459,8 @@ def _slot_changed(self, context):
         return
     g = context.scene.gcg
     ams.save(g)
-    ams.push(g, self)
-    live.request("stats")
+    ams.sync(g)
+    live.request("effects")
 
 
 def _slot_type_update(self, context):
@@ -438,7 +471,7 @@ def _slot_type_update(self, context):
             ams._LOADING[0] = True
             try:
                 (self.nozzle_temp, self.nozzle_temp_first, self.bed_temp, self.bed_temp_first,
-                 self.density, _fan, self.max_volumetric) = v
+                 self.density, self.fan, self.max_volumetric) = v
                 self.filament_id = ""
                 self.preset = ""
             finally:
@@ -457,8 +490,7 @@ def _ams_nozzle_update(self, context):
     if ams._LOADING[0]:
         return
     ams.save(self)
-    for s in self.ams_slots:
-        ams.push(self, s)
+    ams.sync(self)
     live.request("stats")
 
 
@@ -480,6 +512,9 @@ class GCG_AmsSlot(bpy.types.PropertyGroup):
     max_volumetric: FloatProperty(name="Max Volumetric", default=21.0, min=0.0, max=200.0,
                                   update=_slot_changed)
     flow: FloatProperty(name="Flow", default=1.0, min=0.1, max=3.0, update=_slot_changed)
+    fan: FloatProperty(name="Fan", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+                       update=_slot_changed)
+    fan_first_layer: IntProperty(name="Fan From Layer", default=1, min=0, update=_slot_changed)
     filament_id: StringProperty(name="Preset ID", default="", update=_slot_changed)
     preset: StringProperty(name="Preset", default="")
     show: BoolProperty(name="Show Settings", default=False)
@@ -822,6 +857,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                 update=STATS)
     support_material: IntProperty(name="Support Material", default=-1, min=-1, max=63,
                                   update=STATS)
+    # 0.19: the filaments are the slots (ui/ams.py)
+    use_ams: BoolProperty(name="AMS", default=False, update=_use_ams_update)
+    main_slot: StringProperty(name="Main Filament", default="", update=_main_slot_update)
+    support_slot: StringProperty(name="Support Filament", default="", update=_main_slot_update)
+    slots_migrated: BoolProperty(default=False)
     idle_temps: BoolProperty(name="Cool Idle Nozzles", default=True, update=STATS)
     prime_tower: BoolProperty(name="Prime Tower", default=False, update=STATS)
     tower_size: FloatProperty(name="Size", default=20.0, min=8.0, max=80.0, update=STATS)

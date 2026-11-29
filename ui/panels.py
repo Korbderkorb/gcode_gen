@@ -64,42 +64,49 @@ def _split(layout):
     layout.use_property_decorate = False
 
 
-def tiles(layout, context, pictures):
-    """A row of square pictures across the sidebar, captions underneath."""
+# Every picture is shown through template_icon_view (0.19): without its box
+# it sits on the panel like a drawing, and hovering it shows the picture's
+# legend (the one item's description); a click shows it large. Each place a
+# picture appears has its own (window manager) enum property.
+PIC_NAMES = ("bed", "mode", "wire", "pattern", "where_l", "where_r")
+_PIC = {}
+
+
+def _pic_items_for(name):
+    def items(self, context):
+        return _PIC.get(name) or [("P", " ", " ", 0, 0)]
+    return items
+
+
+def _room(context):
     ui = context.preferences.system.ui_scale or 1.0
-    room = context.region.width - 44 * ui
-    count = max(len(pictures), 1)
-    scale = max(room / count / (20 * ui) - 0.35, 1.5)
+    return max(context.region.width - 44 * ui, 60.0), ui
+
+
+def pic(layout, context, name, key, draw, title, legend, fraction=1.0, design=256, count=1):
+    """A drawing as wide as fraction x the sidebar (count = pictures in the
+    row), drawn at that size on a transparent background; legend = its
+    tooltip. Returns the icon id."""
+    room, ui = _room(context)
+    shown = room * fraction / count
+    px = max(1.0, round(shown / design * 4) / 4)          # sharp at the size shown
+    ic = graphs.icon(key, draw, px, clear=True)
+    _PIC[name] = [("P", title, legend, ic, 0)]
+    return shown / (20 * ui) - 0.4
+
+
+def show_pics(layout, context, names_scales):
     row = layout.row(align=True)
-    for pic, _ in pictures:
-        row.template_icon(icon_value=pic, scale=scale)
-    if any(cap for _, cap in pictures):
-        row = layout.row(align=True)
-        row.scale_y = 0.7
-        for _, cap in pictures:
-            c = row.row()
-            c.alignment = 'CENTER'
-            c.label(text=cap)
-
-
-def picture(layout, context, pic, fraction=1.0):
-    """One square picture, as wide as the sidebar (times fraction)."""
-    ui = context.preferences.system.ui_scale or 1.0
-    room = (context.region.width - 44 * ui) * fraction
-    row = layout.row()
     row.alignment = 'CENTER'
-    row.template_icon(icon_value=pic, scale=max(room / (20 * ui) - 0.35, 3.0))
+    row.emboss = 'NONE'
+    for name, sc in names_scales:
+        row.template_icon_view(context.window_manager, "gcg_pic_" + name, show_labels=False,
+                               scale=max(sc, 2.0), scale_popup=max(sc * 1.6, 8.0))
 
 
-def wide_picture(layout, context, pics):
-    """Pictures side by side across the sidebar, touching: one wide picture
-    cut into square pieces (a single icon is always drawn square)."""
-    ui = context.preferences.system.ui_scale or 1.0
-    room = context.region.width - 44 * ui
-    row = layout.row(align=True)
-    row.alignment = 'CENTER'
-    for pic in pics:
-        row.template_icon(icon_value=pic, scale=max(room / len(pics) / (20 * ui) - 0.1, 2.0))
+def picture(layout, context, name, key, draw, title, legend, fraction=1.0, design=256):
+    sc = pic(layout, context, name, key, draw, title, legend, fraction, design)
+    show_pics(layout, context, [(name, sc)])
 
 
 def num(n):
@@ -300,12 +307,8 @@ class GCG_PT_printer(Step, bpy.types.Panel):
         p = printers.get(g.printer_slug)
         row = lay.row(align=True)
         row.prop(g, "printer", text="")
-        row.operator("gcg.printer_edit", text="", icon='PREFERENCES').new = False
+        row.operator("gcg.printer_settings", text="", icon='PREFERENCES')
         row.operator("gcg.printer_edit", text="", icon='ADD').new = True
-        if p.get("user"):
-            row.operator("gcg.printer_remove", text="",
-                         icon='LOOP_BACK' if p.get("builtin") else 'TRASH')
-        row.operator("gcg.import_profile", text="", icon='IMPORT')
         # print profiles of this printer (extruder + nozzle + material)
         from ..core import profiles
         row = lay.row(align=True)
@@ -331,99 +334,69 @@ class GCG_PT_printer(Step, bpy.types.Panel):
                None if bb is None else tuple(np.round(np.concatenate(bb), 1)), ckey,
                tuple(round(c, 2) for c in mcol))
         origin = props.origin_offset(g)
-        pic = graphs.icon(str(key), lambda: graphs.volume_axo(
+        fits = None
+        if bb is not None:
+            fits = printers.bbox_fits(bb[0], bb[1], g.bed_x, g.bed_y, g.bed_z, shape)
+        legend = (f"The print volume, {g.bed_x:.0f} x {g.bed_y:.0f} x {g.bed_z:.0f} mm"
+                  + (" (round bed)" if rnd else "") + ", with the model in it. "
+                  "Its bounding box is green when it fits, red when not"
+                  + (". The cross marks the machine's X0 Y0" if any(origin) else ""))
+        picture(lay, context, "bed", str(key), lambda: graphs.volume_axo(
             g.bed_x, g.bed_y, g.bed_z, None if bb is None else (tuple(bb[0]), tuple(bb[1])),
             p.get("exclude"), cmake() if cmake else None, _visible(mcol),
-            round_bed=rnd, origin=origin))
-        picture(lay, context, pic, 0.82)
+            round_bed=rnd, origin=origin), "Print volume", legend, 0.82)
         if bb is not None:
             size = bb[1] - bb[0]
-            fits = printers.bbox_fits(bb[0], bb[1], g.bed_x, g.bed_y, g.bed_z, shape)
             item(lay, 'CHECKMARK' if fits else 'ERROR',
                  (f"Fits: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm" if fits else
-                  f"Does not fit: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm "
-                  f"(or not on the bed)"), alert=not fits)
-        col = lay.column(align=True)
-        row = col.row(align=True)
-        row.prop(g, "bed_x", text="Ø X" if rnd else "X")
-        row.prop(g, "bed_y", text="Ø Y" if rnd else "Y")
-        row.prop(g, "bed_z", text="Z")
-        row = col.row(align=True)
-        row.prop(g, "bed_shape", text="")
-        row.prop(g, "bed_origin", text="")
-        if g.bed_origin == "CUSTOM":
-            row = col.row(align=True)
-            row.prop(g, "origin_x", text="X0 at")
-            row.prop(g, "origin_y", text="Y0 at")
-        row = lay.row(align=True)
-        row.prop(g, "nozzle_diameter")
-        row.label(text=printers.firmware(p["firmware"])["label"], icon='SETTINGS')
+                  f"Does not fit: {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm"),
+                 alert=not fits)
         st = printers.gcode_status(g.printer_slug)
-        if st["verified"]:
-            item(lay, 'CHECKMARK', "Start/end G-code: " + {
-                "sliced": "from a sliced file", "imported": "from your slicer profile",
-                "bambu_studio": "Bambu Studio's own"}.get(
-                    st["start"], "your own"))
-        elif st["start"] == "vendor":
-            r = lay.row(align=True)
-            r.label(text=f"Start G-code: {p.get('vendor', 'maker')}'s sequence", icon='INFO')
-            r.operator("gcg.printer_edit", text="Check", icon='PREFERENCES').new = False
-        else:
+        if not st["verified"]:
             r = lay.row(align=True)
             r.label(text="Generic start G-code", icon='INFO')
-            r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
-        row = lay.row(align=True)
-        row.prop(g, "units", text="")
-        row.operator("gcg.setup_scene", text="", icon='PREFERENCES')
-        row.operator("gcg.view_bed", text="", icon='VIEW_PERSPECTIVE')
+            r.operator("gcg.printer_edit", text="Set Up").new = False
+
+
+def slot_tiles(layout, g, slots, main_key, columns=4):
+    """Slots side by side, like a slicer's AMS view: the name, a colour
+    swatch (click: the colour), the filament (click: its settings)."""
+    from . import ams
+    grid = layout.grid_flow(row_major=True, columns=columns, even_columns=True,
+                            even_rows=True, align=False)
+    for s in slots:
+        c = grid.column(align=True)
+        head = c.row(align=True)
+        head.alignment = 'CENTER'
+        head.scale_y = 0.75
+        is_main = s.loaded and s.key == main_key
+        head.label(text=ams.display(g, s.key))
+        sw = c.row(align=True)
+        sw.scale_y = 2.2
+        if s.loaded:
+            sw.prop(s, "colour", text="")
+        else:
+            sw.operator("gcg.ams_slot", text="+").slot = s.key
+        b = c.row(align=True)
+        b.operator("gcg.ams_slot", text=ams.short(s) if s.loaded else "Empty",
+                   icon='SOLO_ON' if is_main else 'NONE').slot = s.key
+    for _ in range((-len(slots)) % columns):
+        grid.column()
 
 
 class GCG_PT_filament(Sub, bpy.types.Panel):
+    """The filaments: one spool per nozzle, or the slots of the AMS. Each opens to its
+    settings; the main one (star) prints wherever no Material effect says otherwise"""
     bl_label = "Filament"
     glyph = "FILAMENT"
     bl_parent_id = "GCG_PT_printer"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw(self, context):
-        g = context.scene.gcg
-        lay = self.layout
-        r = lay.row(align=True)
-        r.label(text=f"AMS slot {g.filament_slot}" if g.filament_slot else "No AMS slot",
-                icon='PACKAGE')
-        r.operator("gcg.use_slot", text="From Slot", icon='VIEWZOOM').target = "FILAMENT"
-        r = lay.row(align=True)
-        r.prop(g, "filament", text="")
-        r.prop(g, "filament_colour", text="")
-        grid = lay.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        grid.prop(g, "nozzle_temp", text="Nozzle")
-        grid.prop(g, "nozzle_temp_first", text="1st Layer")
-        grid.prop(g, "bed_temp", text="Bed")
-        grid.prop(g, "bed_temp_first", text="1st Layer")
-        grid.prop(g, "fan_speed", text="Fan")
-        grid.prop(g, "fan_first_layer", text="1st Layer")
-        if len(g.heaters):
-            col = lay.column(align=True)
-            for h in g.heaters:
-                col.prop(h, "temp", text=f"{h.label} °C (0 = off)")
-        grid = lay.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        grid.prop(g, "filament_diameter", text="Ø")
-        grid.prop(g, "filament_density", text="g/cm³")
-        lay.prop(g, "max_volumetric")
-
-
-class GCG_PT_ams(Sub, bpy.types.Panel):
-    """What is loaded in this printer's AMS units: each slot's filament, stored with the
-    printer. Materials and the filament pick a slot; the file names the slot's filament so
-    the printer's mapping finds it"""
-    bl_label = "AMS Slots"
-    glyph = "FILAMENT"
-    bl_parent_id = "GCG_PT_printer"
-    bl_options = {'DEFAULT_CLOSED'}
 
     def draw_header_preset(self, context):
+        g = context.scene.gcg
         r = self.layout.row(align=True)
+        r.prop(g, "use_ams", text="AMS")
         r.operator("gcg.ams_info", text="", icon='INFO', emboss=False)
-        r.operator("gcg.printer_duplicate", text="", icon='DUPLICATE', emboss=False)
+        r.operator("gcg.mm_options", text="", icon='OPTIONS', emboss=False)
 
     def draw(self, context):
         from . import ams
@@ -432,38 +405,37 @@ class GCG_PT_ams(Sub, bpy.types.Panel):
         if not len(g.ams_slots):
             lay.operator("gcg.ams_load", icon='ADD')
             return
-        r = lay.row(align=True)
-        r.label(text=printers.get(g.printer_slug)["label"], icon='DISK_DRIVE')
-        r.prop(g, "ams_units", text="Units")
+        m = ams.main(g)
+        mk = m.key if m is not None else ""
         nz = ams.nozzle_count(g)
         names = printers.tool_setup(g.printer_slug).get("names") or []
-        units = {}
-        for s in g.ams_slots:
-            units.setdefault("EXT" if s.key.startswith("EXT") else s.key[0], []).append(s)
-        ui = context.preferences.system.ui_scale or 1.0
-        wide = (context.region.width - 70 * ui) / 4 > 95 * ui    # room for the type's name
-        col = lay.column(align=True)
-        for unit, slots in units.items():
-            row = col.row(align=True)
-            head = row.row(align=True)
-            head.ui_units_x = 1.3
-            head.label(text="E" if unit == "EXT" else unit)
-            for s in slots:
-                cell = row.row(align=True)
-                if s.loaded:
-                    cell.prop(s, "loaded", text=ams.short(s) if wide else "", toggle=True,
-                              icon_value=mat_swatch(s.colour))
-                else:
-                    cell.prop(s, "loaded", text="—" if wide else "", toggle=True, icon='BLANK1')
-                cell.operator("gcg.ams_slot", text="", icon='PREFERENCES').slot = s.key
-            for _ in range(4 - len(slots)):
-                row.label(text="")
-            if nz > 1 and unit != "EXT":
-                u = ams.UNITS.index(unit)
-                n_ = int(g.ams_nozzle[u])
-                sub = row.row(align=True)
-                sub.ui_units_x = 1.6
-                sub.prop(g, "ams_nozzle", index=u, text=(names[n_] if n_ < len(names) else str(n_))[:1])
+        if g.use_ams:
+            r = lay.row(align=True)
+            r.label(text="AMS units")
+            r.prop(g, "ams_units", text="")
+            for u in range(g.ams_units):
+                unit = ams.UNITS[u]
+                slots = [s for s in g.ams_slots if s.key[0] == unit and not ams.is_spool(s.key)]
+                if nz > 1:
+                    r = lay.row(align=True)
+                    r.label(text=f"AMS {unit}")
+                    r.prop(g, "ams_nozzle", index=u, text="Nozzle")
+                    n_ = int(g.ams_nozzle[u])
+                    r.label(text=names[n_] if n_ < len(names) else "")
+                slot_tiles(lay, g, slots, mk)
+            lay.separator(factor=0.5)
+        spools = [s for s in g.ams_slots if ams.is_spool(s.key)]
+        slot_tiles(lay, g, spools, mk)
+        if m is None:
+            item(lay, 'ERROR', "Load a filament: click a slot", alert=True)
+        elif g.use_materials and len(g.materials) > 1:
+            st = state.MATERIAL_STATS or {}
+            txt = f"{len(g.materials)} filaments"
+            if st.get("changes") is not None and not st.get("error"):
+                txt += f" · {st['changes']} changes · +{gcode.format_duration(st['time_s'])}"
+            r = lay.row(align=True)
+            r.label(text=txt, icon='MATERIAL')
+            r.operator("gcg.mm_options", text="", icon='OPTIONS', emboss=False)
 
 
 # ------------------------------------------------------------------ 2 Analyze
@@ -544,6 +516,29 @@ class GCG_PT_analyze(Step, bpy.types.Panel):
 
 
 # ------------------------------------------------------------------ 3 Settings
+MODE_LEGEND = {
+    "SPIRAL": "One continuous line that rises around the model (vase mode). The numbered "
+              "markers are the numbered settings below",
+    "SHELL": "A cut through the walls: skirt (S) and brim (B) at the foot, outer wall orange, "
+             "inner walls yellow. The numbered markers are the numbered settings below",
+    "SOLID": "A cut through the print: outer wall orange, inner walls yellow, infill red, "
+             "solid skins purple, skirt (S) and brim (B) at the foot. The numbered markers are "
+             "the numbered settings below",
+    "WIRE_RINGS": "Rings printed flat, joined by struts printed in the air. The numbered "
+                  "markers are the numbered settings below",
+    "WIRE_LATTICE": "The chosen motif on a small grid of points: printed struts dark to bright "
+                    "in print order, travels dashed, dwells as dots, red = a strut the nozzle "
+                    "would hit. The numbered markers are the numbered settings below",
+    "CURVE": "Your own path from a curve or mesh edges, with its point attributes. The "
+             "numbered markers are the numbered settings below",
+}
+
+
+def graphs_title(mode):
+    return {"SPIRAL": "Spiral", "SHELL": "Shell", "SOLID": "Solid", "WIRE_RINGS": "Wireframe",
+            "WIRE_LATTICE": "Point Lattice", "CURVE": "Custom"}.get(mode, mode)
+
+
 def diagram_params(g):
     return {
         "layer_height": g.layer_height, "first_layer_height": g.first_layer_height,
@@ -573,7 +568,8 @@ class GCG_PT_settings(Step, bpy.types.Panel):
         dp = diagram_params(g)
         key = "mode " + m + " " + str(sorted((k, round(v, 4) if isinstance(v, float) else v)
                                              for k, v in dp.items()))
-        picture(lay, context, graphs.icon(key, lambda: graphs.mode_diagram(m, dp)), 0.9)
+        picture(lay, context, "mode", key, lambda: graphs.mode_diagram(m, dp),
+                graphs_title(m), MODE_LEGEND.get(m, ""), 0.9)
         _split(lay)
         col = lay.column(align=True)
         if m in ("SHELL", "SOLID", "SPIRAL"):
@@ -659,185 +655,6 @@ def _num3(v):
     if a >= 1000 or (0 < a < 0.01):
         return f"{v:.3g}"
     return f"{v:.3f}".rstrip("0").rstrip(".") if a < 10 else f"{v:.1f}"
-
-
-class GCG_UL_materials(bpy.types.UIList):
-    """The materials of a multi-material print."""
-
-    def draw_item(self, context, layout, data, item, icon, active_data, active_prop, index=0):
-        st = state.MATERIAL_STATS or {}
-        names = st.get("names") or []
-        row = layout.row(align=True)
-        row.label(text=f"{index}", icon_value=mat_swatch(item.colour))
-        row.prop(item, "name", text="", emboss=False)
-        sub = row.row()
-        sub.alignment = 'RIGHT'
-        info = props.FILAMENT_LABELS.get(item.type, item.type)
-        if len(names) > 1:
-            info += " · " + (names[item.tool] if item.tool < len(names) else f"T{item.tool}?")
-        sub.label(text=info)
-
-
-class GCG_PT_materials(Sub, bpy.types.Panel):
-    """Several materials in one print: the list, where each prints (Material effects, or a
-    point attribute on a lattice), in which order, and what the changes cost"""
-    bl_label = "Materials"
-    bl_parent_id = "GCG_PT_settings"
-    bl_options = {'DEFAULT_CLOSED'}
-    glyph = "FILAMENT"
-    toggle = "use_materials"
-
-    def draw(self, context):
-        g = context.scene.gcg
-        lay = self.layout
-        lay.active = g.use_materials
-        p = printers.get(g.printer_slug)
-        setup = printers.tool_setup(g.printer_slug)
-        # what this printer can do
-        kind = {"single": "one nozzle, no filament changer",
-                "filament": "one nozzle with a filament changer (AMS / MMU)",
-                "dual": f"{setup['count']} nozzles ({', '.join(setup['names'])})"
-                        + (", a filament changer on each" if setup.get("filament_changer") else ""),
-                "changer": f"tool changer, {setup['count']} tools"}[setup["kind"]]
-        col = lay.column(align=True)
-        for k, line in enumerate(_wrap_text(f"{p['label']}: {kind}", 36)):
-            r = col.row()
-            r.alert = setup["kind"] == "single"
-            r.label(text=line, icon=('ERROR' if setup["kind"] == "single" else 'TOOL_SETTINGS')
-                    if k == 0 else 'BLANK1')
-        if setup["kind"] == "single":
-            col.label(text="Set up its nozzles: Printer > Edit (cog)", icon='BLANK1')
-        row = lay.row()
-        row.template_list("GCG_UL_materials", "", g, "materials", g, "material_index", rows=3)
-        c = row.column(align=True)
-        c.operator("gcg.material_add", text="", icon='ADD')
-        c.operator("gcg.material_remove", text="", icon='REMOVE')
-        c.separator()
-        c.operator("gcg.material_move", text="", icon='TRIA_UP').direction = "UP"
-        c.operator("gcg.material_move", text="", icon='TRIA_DOWN').direction = "DOWN"
-        if not len(g.materials):
-            lay.label(text="Add materials: the first is the default,", icon='INFO')
-            lay.label(text="the others print where effects say so.", icon='BLANK1')
-            return
-        i = min(g.material_index, len(g.materials) - 1)
-        m = g.materials[i]
-        box = lay.box()
-        r = box.row(align=True)
-        r.label(text=f"AMS slot {m.slot}" if m.slot else "No AMS slot", icon='PACKAGE')
-        r.operator("gcg.use_slot", text="From Slot", icon='VIEWZOOM').target = "MATERIAL"
-        _split(box)
-        box.prop(m, "type")
-        box.prop(m, "colour")
-        if setup["count"] > 1:
-            r = box.row(align=True)
-            r.prop(m, "tool")
-            r.label(text=setup["names"][m.tool] if m.tool < setup["count"] else "no such nozzle",
-                    icon='NONE' if m.tool < setup["count"] else 'ERROR')
-        c = box.column(align=True)
-        c.prop(m, "nozzle_temp")
-        c.prop(m, "nozzle_temp_first")
-        c = box.column(align=True)
-        c.prop(m, "bed_temp")
-        c.prop(m, "bed_temp_first")
-        c = box.column(align=True)
-        c.prop(m, "flow")
-        c.prop(m, "max_volumetric")
-        c.prop(m, "density")
-        # where each material prints
-        box = lay.box()
-        box.label(text="Where it prints", icon='MOD_MASK')
-        n_eff = sum(1 for e in g.effects if e.type == "MATERIAL" and e.enabled)
-        if i == 0:
-            box.label(text=f"'{m.name}' is the default: everywhere")
-            box.label(text="no effect gives another material.")
-        r = box.row(align=True)
-        r.operator("gcg.material_effect", text="Where Painted", icon='GROUP_VERTEX').preset = "MATERIAL_GROUP"
-        r.operator("gcg.material_effect", text="By Height", icon='SORTSIZE').preset = "MATERIAL_HEIGHT"
-        box.label(text=f"{n_eff} Material effect(s) in 5 Modify Path", icon='MODIFIER')
-        r = box.row(align=True)
-        r.prop(g, "support_material", text="Support")
-        sm = g.support_material
-        if 0 <= sm < len(g.materials):
-            r.label(text=g.materials[sm].name, icon_value=mat_swatch(g.materials[sm].colour))
-        else:
-            r.label(text="as the model" if sm < 0 else "no such material")
-        # order and purge
-        _split(lay)
-        layered = g.mode in ("SHELL", "SOLID")
-        r = lay.row()
-        r.active = layered
-        r.prop(g, "material_order")
-        if not layered:
-            lay.label(text="Wireframes, lattices, spirals: along the path", icon='INFO')
-        lay.prop(g, "material_merge")
-        if setup["kind"] == "filament" or setup.get("filament_changer"):
-            lay.prop(g, "flush_volume")
-        if setup["count"] > 1 and not setup.get("dynamic_nozzles"):
-            lay.prop(g, "idle_temps")
-        box = lay.box()
-        r = box.row()
-        r.prop(g, "prime_tower")
-        if g.prime_tower:
-            _split(box)
-            c = box.column(align=True)
-            c.prop(g, "tower_size")
-            c.prop(g, "tower_prime")
-            box.prop(g, "tower_auto")
-            if not g.tower_auto:
-                c = box.column(align=True)
-                c.prop(g, "tower_x")
-                c.prop(g, "tower_y")
-            st_ = state.MATERIAL_STATS or {}
-            if st_.get("tower_xy"):
-                x_, y_ = st_["tower_xy"]
-                box.label(text=f"At X {x_:.0f} Y {y_:.0f}, {st_.get('tower_g', 0):.1f} g, "
-                               f"{st_.get('tower_h', 0):.0f} mm tall", icon='MESH_CUBE')
-        else:
-            box.label(text="Off: no tower (Bambu Lab purges through the chute)", icon='INFO')
-        # what it costs
-        st = state.MATERIAL_STATS
-        if not g.use_materials:
-            return
-        if st is None:
-            lay.label(text="Slice to see the changes", icon='INFO')
-            return
-        if st.get("error"):
-            item(lay, 'ERROR', st["error"], alert=True)
-            return
-        box = lay.box()
-        box.label(text=f"{st['changes']} material change(s)", icon='MATERIAL')
-        if st["switches"]:
-            box.label(text=f"{st['switches']} nozzle switch(es)", icon='BLANK1')
-        if st["filament_changes"]:
-            box.label(text=f"{st['filament_changes']} filament load(s)", icon='BLANK1')
-        box.label(text=f"+{gcode.format_duration(st['time_s'])}, "
-                       f"{st['purge_g']:.1f} g purged", icon='TIME')
-        for j, u in sorted(st["used"].items()):
-            if j < len(g.materials) and u["mm"] > 0:
-                box.label(text=f"{g.materials[j].name}: {u['g']:.1f} g ({u['mm'] / 1000:.2f} m)",
-                          icon_value=mat_swatch(g.materials[j].colour))
-        for k, line in enumerate(_wrap_text(f"Changes: {st['source']}", 40)):
-            box.label(text=line, icon='TEXT' if k == 0 else 'BLANK1')
-        for w in (st.get("setup_problems") or []) + (st.get("reach") or []):
-            for k, line in enumerate(_wrap_text(w, 46)):
-                item(lay, 'ERROR' if k == 0 else 'BLANK1', line, alert=True)
-        for w in st.get("adhesion") or []:
-            for k, line in enumerate(_wrap_text(w, 46)):
-                item(lay, 'INFO' if k == 0 else 'BLANK1', line)
-        if st.get("unused"):
-            item(lay, 'INFO', "Not used: " + ", ".join(st["unused"]))
-        if setup["count"] > 1 and g.mode in ("WIRE_RINGS", "WIRE_LATTICE", "CURVE"):
-            r = lay.row(align=True)
-            r.operator("gcg.idle_check", icon='MOD_PHYSICS')
-            ic = state.IDLE_CHECK
-            if ic is not None:
-                if ic["hits"]:
-                    r = lay.row()
-                    r.alert = True
-                    r.label(text=f"{ic['hits']} spot(s): an idle nozzle hits the print",
-                            icon='ERROR')
-                else:
-                    lay.label(text="Idle nozzles clear the print", icon='CHECKMARK')
 
 
 class GCG_PT_adhesion(Sub, bpy.types.Panel):
@@ -975,8 +792,10 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             lay.prop(g, "wire_pattern")
             rings_mid = g.wire_rings and g.ring_every == 1
             key = f"wire pattern {g.wire_pattern} {rings_mid} {g.wire_rings}"
-            picture(lay, context, graphs.icon(key, lambda: graphs.wire_pattern(
-                g.wire_pattern, rings_mid, g.wire_rings)), 0.45)
+            picture(lay, context, "wire", key, lambda: graphs.wire_pattern(
+                g.wire_pattern, rings_mid, g.wire_rings), "Strut pattern",
+                "The struts between two rings, seen from the side: bottom ring, the struts "
+                "up and down, top ring", 0.45, design=graphs.SIZE)
             if g.wire_pattern in ("TWISTED", "DIAMOND"):
                 lay.prop(g, "strut_twist")
             lay.row().prop(g, "strut_layout", expand=True)
@@ -1101,6 +920,15 @@ class GCG_PT_support(Sub, bpy.types.Panel):
         lay = self.layout
         lay.active = g.support
         lay.row().prop(g, "support_type", expand=True)
+        from . import ams
+        r = lay.row(align=True)
+        s = ams.find(g, g.support_slot) if g.support_slot else None
+        if s is not None and s.loaded and ams.shown(g, s):
+            r.label(text=f"Filament: {ams.label(s, g)}", icon_value=mat_swatch(s.colour))
+        else:
+            r.label(text="Filament: same as the model", icon='MATERIAL')
+        op = r.operator("gcg.pick_slot", text="", icon='DOWNARROW_HLT')
+        op.target = "SUPPORT"
         _split(lay)
         col = lay.column(align=True)
         col.prop(g, "support_angle")
@@ -1275,9 +1103,12 @@ class GCG_UL_effects(bpy.types.UIList):
         if item.mask in ("VGROUP", "ATTRIBUTE") and item.mask_name:
             row.label(text=item.mask_name, icon='GROUP_VERTEX' if item.mask == "VGROUP" else 'SPREADSHEET')
         if item.type == "MATERIAL":
-            mats = context.scene.gcg.materials
-            if item.material < len(mats):
-                row.label(text="", icon_value=mat_swatch(mats[item.material].colour))
+            from . import ams
+            s = ams.find(context.scene.gcg, item.slot)
+            if s is not None and s.loaded:
+                row.label(text="", icon_value=mat_swatch(s.colour))
+            else:
+                row.label(text="", icon='ERROR')
 
 
 class GCG_MT_add_effect(bpy.types.Menu):
@@ -1349,18 +1180,36 @@ class GCG_PT_modify(Step, bpy.types.Panel):
                 if e.mask in ("VGROUP", "ATTRIBUTE") and state.BASE is not None:
                     lay.label(text="Values not sampled yet: Refresh", icon='INFO')
                 return
-            mats = [tuple(m.colour) for m in g.materials]
-            img = graphs.where_graph(info, mats, w=256, h=128)
-            pic = [graphs.icon(key + " L", lambda: img[:, :128].copy()),
-                   graphs.icon(key + " R", lambda: img[:, 128:].copy())]
             lo, hi = info["lo"], info["hi"]
             cap = f"{info['share'] * 100:.0f}% of points"
             if e.mask == "ATTRIBUTE":
                 cap = f"{_num3(lo)} … {_num3(hi)}  ·  " + cap
-            hit = (pic, cap)
+            hit = (info, cap)
             _MASKS.clear()
             _MASKS[key] = hit
-        wide_picture(lay, context, hit[0])
+        info = hit[0]
+        mats = [tuple(m.colour) for m in g.materials]
+        if e.type == "MATERIAL":
+            legend = ("How often each value occurs (left = lowest, right = highest), each bar "
+                      "in the colour of the filament it prints in; a vertical line where the "
+                      "next filament starts (every Material effect on the same Where)")
+        else:
+            legend = ("How often each value occurs (left = lowest, right = highest), bars "
+                      "brighter where the effect is stronger; the white curve is the weight "
+                      "0..1, the vertical lines mark where it starts" +
+                      (" and the threshold" if e.type in ("PAUSE", "OPEN") else " and is full"))
+        if e.mask == "ATTRIBUTE":
+            legend += f". Values {_num3(info['lo'])} to {_num3(info['hi'])}"
+
+        def half(side, info=info, mats=mats):
+            img = graphs.where_graph(info, mats, w=256, h=128)
+            k = img.shape[1] // 2
+            return (img[:, :k] if side == 0 else img[:, k:]).copy()
+        scl = pic(lay, context, "where_l", key + " L", lambda: half(0), "Where", legend,
+                  1.0, design=128, count=2)
+        pic(lay, context, "where_r", key + " R", lambda: half(1), "Where", legend,
+            1.0, design=128, count=2)
+        show_pics(lay, context, [("where_l", scl), ("where_r", scl)])
         r = lay.row()
         r.alignment = 'CENTER'
         r.scale_y = 0.7
@@ -1427,20 +1276,20 @@ class GCG_PT_modify(Step, bpy.types.Panel):
         if t in ("DISPLACE", "ZOFFSET", "FLOW", "SPEED", "WIDTH", "PAUSE", "OPEN", "MATERIAL"):
             col.prop(e, "pattern")
         if t == "MATERIAL":
+            from . import ams
+            s = ams.find(g, e.slot)
             r = col.row(align=True)
-            mats = g.materials
-            if e.material < len(mats) and g.use_materials:
-                r.prop(e, "material", text="Material")
-                r.label(text=mats[e.material].name, icon_value=mat_swatch(mats[e.material].colour))
+            sub = r.row(align=True)
+            if s is not None and s.loaded and ams.shown(g, s):
+                sub.label(text=ams.label(s, g), icon_value=mat_swatch(s.colour))
             else:
-                r.alert = True
-                r.prop(e, "material", text="Material")
-                r.label(text="not in Materials", icon='ERROR')
+                sub.alert = True
+                sub.label(text="Pick a filament", icon='ERROR')
+            op = r.operator("gcg.pick_slot", text="", icon='DOWNARROW_HLT')
+            op.target, op.index = "EFFECT", g.effect_index
             col.prop(e, "threshold", text="Where Weight Above")
             if e.mask != "ALL":
                 col.operator("gcg.material_next", icon='ADD')
-            if not g.use_materials:
-                box.label(text="Turn on Slice Settings > Materials", icon='INFO')
         p = e.pattern
         amount_name = {"DISPLACE": "Distance (mm)", "ZOFFSET": "Height (mm)", "FLOW": "Flow at 1",
                        "SPEED": "Speed at 1", "WIDTH": "Width at 1", "PAUSE": "Dwell (ms)"}.get(t)
@@ -1518,16 +1367,16 @@ class GCG_PT_modify(Step, bpy.types.Panel):
                     r.label(text=f"{extra / 1000:.2f} m more left open: nothing below it",
                             icon='ERROR')
                     b.label(text="Raise Max Bridge, or use the Honeycomb pattern", icon='BLANK1')
-        # -- pictures
-        pics = []
+        # -- the pattern
         if t != "SMOOTH" and p != "CONSTANT":
             d = {"pattern": p, "scale": e.scale, "seed": e.seed, "octaves": e.octaves,
                  "wave_along": e.wave_along, "count": e.count, "bias": e.bias,
                  "phase": e.phase * 57.2958, "cell_angle": e.cell_angle}
             key = "pat " + str(sorted(d.items()))
-            pics.append((graphs.icon(key, lambda: graphs.pattern_curve(profile_curve(d))), "Pattern"))
-        if pics:
-            tiles(box, context, pics)
+            picture(box, context, "pattern", key,
+                    lambda: graphs.pattern_curve(profile_curve(d)), "Pattern",
+                    "The pattern along the path: up = full amount outwards, the middle line "
+                    "= none, down = inwards", 0.5, design=graphs.SIZE)
 
 
 # ------------------------------------------------------------------ 6 Preview
@@ -1685,17 +1534,25 @@ class GCG_PT_export(Step, bpy.types.Panel):
             lay.label(text=g.last_export, icon='FILE')
 
 
-CLASSES = (GCG_UL_effects, GCG_UL_materials, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_ams, GCG_PT_analyze,
+CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_analyze,
            GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
-           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density, GCG_PT_materials,
+           GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
+    for n in PIC_NAMES:
+        setattr(bpy.types.WindowManager, "gcg_pic_" + n,
+                bpy.props.EnumProperty(name=" ", items=_pic_items_for(n)))
 
 
 def unregister():
+    for n in PIC_NAMES:
+        try:
+            delattr(bpy.types.WindowManager, "gcg_pic_" + n)
+        except AttributeError:
+            pass
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

@@ -47,8 +47,18 @@ def mm_per_unit(scene):
     return us.scale_length * 1000.0
 
 
+def _sync_slots(g):
+    """The print's materials from the slots (ui/ams.py, 0.19)."""
+    try:
+        from . import ams
+        ams.sync(g)
+    except Exception as e:
+        print("GCODE_GEN: slots", e)
+
+
 def settings(scene):
     g = scene.gcg
+    _sync_slots(g)
     k = mm_per_unit(scene)
     s = {
         "mode": g.mode,
@@ -153,7 +163,9 @@ def settings(scene):
         s["material_order"] = g.material_order
         s["material_merge"] = g.material_merge
         s["flush_volume"] = g.flush_volume
-        s["support_material"] = g.support_material
+        from . import ams
+        si_ = ams.material_index(g, g.support_slot) if g.support_slot else None
+        s["support_material"] = -1 if si_ is None else si_
         s["idle_temps"] = g.idle_temps
         s["prime_tower"] = g.prime_tower
         s["tower_size"] = g.tower_size
@@ -262,9 +274,17 @@ def effect_dicts(scene, only_enabled=True):
     g = scene.gcg
     k = mm_per_unit(scene)
     out = []
+    slot_index = {m.slot: i for i, m in enumerate(g.materials)}
     for e in g.effects:
         if only_enabled and not e.enabled:
             continue
+        # 0.19: a Material effect names a slot; its number is the slot's
+        # place in the print's materials (an unloaded slot: the effect rests)
+        mat = slot_index.get(e.slot) if e.type == "MATERIAL" else e.material
+        if e.type == "MATERIAL" and mat is None:
+            if only_enabled:
+                continue
+            mat = 0
         d = {
             "type": e.type, "enabled": e.enabled, "uid": e.uid or e.name,
             "mask": e.mask, "mask_name": e.mask_name, "invert": e.invert,
@@ -283,7 +303,7 @@ def effect_dicts(scene, only_enabled=True):
             "bridge_max": e.bridge_max,
             "features": ({F[f] for f in e.features} | ({F["BOTTOM"]} if e.type == "MATERIAL"
                                                        and "SOLID" in e.features else set())),
-            "material": e.material,
+            "material": mat, "slot": e.slot,
             # 0.18: an Attribute's input range, the value at weight 0, dwell by weight
             "attr_auto": e.attr_auto, "attr_lo": e.attr_lo, "attr_hi": e.attr_hi,
             "amount_lo": e.amount_lo if e.type in ("FLOW", "SPEED", "WIDTH") else 1.0,
@@ -1063,6 +1083,7 @@ def drop_channels(prefix=None):
 def apply_effects(scene):
     if state.BASE is None:
         return None
+    _sync_slots(scene.gcg)
     eds = effect_dicts(scene)
     ensure_channels(scene, eds)
     rep = {}
@@ -1157,6 +1178,8 @@ def where_graph(scene, index):
         band = [None] * len(xs)
         for d in eds:
             if d["type"] != "MATERIAL" or not d["enabled"] and d is not e:
+                continue
+            if d.get("slot") not in {m.slot for m in g.materials}:
                 continue
             if _source_key(d) != key or d["pattern"] != "CONSTANT":
                 continue

@@ -550,16 +550,28 @@ class GCG_OT_effect_add(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _material_effect(context, e, preset, index=None):
-    """A Material effect on every kind of line, for the active material
-    (the second one when the first is active: the first is the default)."""
+def _next_slot(g, after=None):
+    """A loaded filament other than the main one (after 'after', cycling)."""
+    from . import ams
+    m = ams.main(g)
+    pool = [s.key for s in ams.loaded(g) if m is None or s.key != m.key]
+    if not pool:
+        return ""
+    if after in pool:
+        return pool[(pool.index(after) + 1) % len(pool)]
+    return pool[0]
+
+
+def _material_effect(context, e, preset, slot=None):
+    """A Material effect on every kind of line, for a filament (by default
+    the first loaded one that is not the main filament)."""
+    from . import ams
     g = _g(context)
     e.type, e.threshold = "MATERIAL", 0.5
     e.features = {it[0] for it in props.FEATURE_ITEMS}
-    if index is None:
-        index = g.material_index if g.material_index > 0 else min(1, max(len(g.materials) - 1, 0))
-    e.material = max(index, 0)
-    name = g.materials[e.material].name if e.material < len(g.materials) else f"{e.material}"
+    e.slot = slot if slot is not None else _next_slot(g)
+    s = ams.find(g, e.slot)
+    name = ams.what(s) if s is not None else "Material"
     if preset == "MATERIAL_HEIGHT":
         e.mask = "HEIGHT"
         lo, hi = 0.0, 20.0
@@ -610,43 +622,75 @@ _PRESET_ITEMS = []
 _PRESET_LIST = []
 
 
+_SLOT_TARGET = ["EFFECT"]
+
+
 def _slot_items(self, context):
     from . import ams
+    g = context.scene.gcg
     _SLOT_ITEMS.clear()
-    for s in context.scene.gcg.ams_slots:
-        if s.loaded:
-            _SLOT_ITEMS.append((s.key, ams.label(s), f"Use the filament in slot {s.key}"))
-    if not _SLOT_ITEMS:
-        _SLOT_ITEMS.append(("", "(no loaded slot)", "Set up the AMS in 1 Printer > AMS"))
+    if _SLOT_TARGET[0] == "SUPPORT":
+        _SLOT_ITEMS.append(("_MODEL", "Same as the model", "The support prints in the "
+                                                            "filament of the model next to it"))
+    for s in ams.loaded(g):
+        _SLOT_ITEMS.append((s.key, ams.label(s, g), f"The filament in {ams.display(g, s.key)}"))
+    if len(_SLOT_ITEMS) < 1:
+        _SLOT_ITEMS.append(("", "(nothing loaded)", "Load a filament in 1 Printer > Filament"))
     return _SLOT_ITEMS
 
 
-class GCG_OT_use_slot(bpy.types.Operator):
-    """Take the filament of an AMS slot: type, colour, temperatures, preset (and the nozzle the
-    slot feeds). Later changes to the slot follow"""
-    bl_idname = "gcg.use_slot"
-    bl_label = "Use AMS Slot"
+class GCG_OT_pick_slot(bpy.types.Operator):
+    """Pick a loaded filament (AMS slot or spool)"""
+    bl_idname = "gcg.pick_slot"
+    bl_label = "Pick Filament"
     bl_options = {'REGISTER', 'UNDO'}
     bl_property = "key"
-    target: StringProperty(default="MATERIAL", options={'HIDDEN'})
-    key: EnumProperty(name="Slot", items=_slot_items)
+    target: StringProperty(default="EFFECT", options={'HIDDEN'})
+    index: IntProperty(default=-1, options={'HIDDEN'})
+    key: EnumProperty(name="Filament", items=_slot_items)
+
+    @classmethod
+    def description(cls, context, properties):
+        return {"SUPPORT": "The filament the support prints in",
+                "MAIN": "The filament that prints wherever no Material effect says otherwise"
+                }.get(properties.target, "The filament this effect prints in")
 
     def invoke(self, context, event):
+        _SLOT_TARGET[0] = self.target
         context.window_manager.invoke_search_popup(self)
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
         from . import ams
         g = _g(context)
-        s = ams.find(g, self.key)
-        if s is None:
-            return {'CANCELLED'}
-        if self.target == "FILAMENT":
-            ams.to_filament(g, s)
+        key = "" if self.key == "_MODEL" else self.key
+        if self.target == "SUPPORT":
+            g.support_slot = key
+        elif self.target == "MAIN":
+            g.main_slot = key
+        elif 0 <= self.index < len(g.effects):
+            e = g.effects[self.index]
+            e.slot = key
+            s = ams.find(g, key)
+            if s is not None and (not e.name or e.name.startswith(("Effect", "Material"))):
+                e.name = f"{ams.what(s)} {e.mask_name}".strip()
         else:
-            if not len(g.materials):
-                return {'CANCELLED'}
-            ams.to_material(g, g.materials[min(g.material_index, len(g.materials) - 1)], s)
+            return {'CANCELLED'}
+        ams.sync(g)
+        live.request("effects")
+        return {'FINISHED'}
+
+
+class GCG_OT_slot_main(bpy.types.Operator):
+    """Make this the main filament: it prints wherever no Material effect says otherwise"""
+    bl_idname = "gcg.slot_main"
+    bl_label = "Main Filament"
+    bl_options = {'REGISTER', 'UNDO'}
+    slot: StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        g = _g(context)
+        g.main_slot = self.slot
         live.request("effects")
         return {'FINISHED'}
 
@@ -791,6 +835,9 @@ class GCG_OT_material_next(bpy.types.Operator):
 
     def execute(self, context):
         g = _g(context)
+        if not _next_slot(g):
+            self.report({'WARNING'}, "Load another filament first (1 Printer > Filament)")
+            return {'CANCELLED'}
         i = g.effect_index
         src = g.effects[i]
         live.SUSPEND += 1
@@ -801,11 +848,11 @@ class GCG_OT_material_next(bpy.types.Operator):
                     continue
                 setattr(e, p.identifier, getattr(src, p.identifier))
             e.uid = uuid.uuid4().hex[:8]
-            n = max(len(g.materials), 1)
-            e.material = (src.material + 1) % n
+            from . import ams
+            e.slot = _next_slot(g, src.slot)
             e.threshold = round((src.threshold + 1.0) / 2.0, 3)
-            nm = g.materials[e.material].name if e.material < len(g.materials) else str(e.material)
-            e.name = f"{nm} above {e.threshold:.2f}"
+            s = ams.find(g, e.slot)
+            e.name = f"{ams.what(s) if s else 'Material'} above {e.threshold:.2f}"
             g.effects.move(len(g.effects) - 1, i + 1)
             g.effect_index = i + 1
         finally:
@@ -815,21 +862,29 @@ class GCG_OT_material_next(bpy.types.Operator):
 
 
 class GCG_OT_ams_slot(bpy.types.Operator):
-    """The settings of this AMS slot: filament preset, type, colour, temperatures"""
+    """The filament in this slot: preset, type, colour, temperatures, fan, flow"""
     bl_idname = "gcg.ams_slot"
-    bl_label = "AMS Slot"
+    bl_label = "Filament"
     bl_options = {'REGISTER'}
     slot: StringProperty(options={'HIDDEN'})
 
     @classmethod
     def description(cls, context, properties):
         from . import ams
-        s = ams.find(_g(context), properties.slot)
-        what = ams.label(s) if s is not None and s.loaded else "empty"
-        return f"Slot {properties.slot}: {what}. Click for its settings"
+        g = _g(context)
+        s = ams.find(g, properties.slot)
+        if s is None:
+            return "A slot"
+        name = ams.display(g, s.key)
+        if not s.loaded:
+            return f"{name}: empty. Click to load a filament"
+        m = ams.main(g)
+        star = " (main)" if m is not None and m.key == s.key else ""
+        return (f"{name}{star}: {ams.what(s)}, {s.nozzle_temp} °C / bed {s.bed_temp} °C. "
+                f"Click for its settings")
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=300)
+        return context.window_manager.invoke_popup(self, width=320)
 
     def draw(self, context):
         from . import ams
@@ -839,31 +894,162 @@ class GCG_OT_ams_slot(bpy.types.Operator):
         if s is None:
             lay.label(text="No such slot", icon='ERROR')
             return
+        m = ams.main(g)
+        is_main = m is not None and m.key == s.key
         r = lay.row(align=True)
-        r.label(text=f"Slot {s.key}", icon='PACKAGE')
+        r.label(text=ams.display(g, s.key))
         r.prop(s, "loaded", text="Loaded", toggle=True)
+        sub = r.row(align=True)
+        sub.enabled = s.loaded
+        sub.operator("gcg.slot_main", text="Main", icon='SOLO_ON' if is_main else 'SOLO_OFF',
+                     depress=is_main).slot = s.key
         col = lay.column()
         col.enabled = s.loaded
+        if ams.presets(g):
+            rr = col.row(align=True)
+            rr.operator("gcg.ams_preset", text=s.preset or "Bambu Preset...",
+                        icon='PRESET').slot = s.key
+        r = col.row(align=True)
+        r.prop(s, "type", text="")
+        r.prop(s, "colour", text="")
+        col.prop(s, "name", text="", placeholder="Name (optional)")
+        col.separator()
+        grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.prop(s, "nozzle_temp", text="Nozzle")
+        grid.prop(s, "nozzle_temp_first", text="1st Layer")
+        grid.prop(s, "bed_temp", text="Bed")
+        grid.prop(s, "bed_temp_first", text="1st Layer")
+        grid.prop(s, "fan", text="Fan")
+        grid.prop(s, "fan_first_layer", text="From Layer")
+        col.separator()
+        grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.prop(s, "flow", text="Flow")
+        grid.prop(s, "max_volumetric", text="Max mm³/s")
+        grid.prop(s, "density", text="g/cm³")
+        grid.prop(s, "filament_id", text="ID")
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class GCG_OT_printer_settings(bpy.types.Operator):
+    """The printer's bed, nozzle, start G-code and scene units"""
+    bl_idname = "gcg.printer_settings"
+    bl_label = "Printer Settings"
+    bl_options = {'REGISTER'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=340)
+
+    def draw(self, context):
+        from ..core import printers as pr
+        g = _g(context)
+        lay = self.layout
+        p = pr.get(g.printer_slug)
+        rnd = g.bed_shape == "ROUND"
+        r = lay.row(align=True)
+        r.label(text=p["label"], icon='SETTINGS')
+        r.operator("gcg.printer_edit", text="Edit", icon='GREASEPENCIL').new = False
+        if p.get("user"):
+            r.operator("gcg.printer_remove", text="", icon='LOOP_BACK' if p.get("builtin") else 'TRASH')
+        r.operator("gcg.printer_duplicate", text="", icon='DUPLICATE')
+        r.operator("gcg.import_profile", text="", icon='IMPORT')
+        col = lay.column(align=True)
+        col.label(text="Bed")
+        row = col.row(align=True)
+        row.prop(g, "bed_x", text="Ø X" if rnd else "X")
+        row.prop(g, "bed_y", text="Ø Y" if rnd else "Y")
+        row.prop(g, "bed_z", text="Z")
+        row = col.row(align=True)
+        row.prop(g, "bed_shape", text="")
+        row.prop(g, "bed_origin", text="")
+        if g.bed_origin == "CUSTOM":
+            row = col.row(align=True)
+            row.prop(g, "origin_x", text="X0 at")
+            row.prop(g, "origin_y", text="Y0 at")
+        col = lay.column(align=True)
+        col.label(text="Nozzle and filament")
+        row = col.row(align=True)
+        row.prop(g, "nozzle_diameter", text="Nozzle")
+        row.prop(g, "filament_diameter", text="Filament Ø")
+        if len(g.heaters):
+            col = lay.column(align=True)
+            for h in g.heaters:
+                col.prop(h, "temp", text=f"{h.label} °C (0 = off)")
+        col = lay.column(align=True)
+        col.label(text=f"G-code: {pr.firmware(p['firmware'])['label']}")
+        st = pr.gcode_status(g.printer_slug)
+        r = col.row(align=True)
+        if st["verified"]:
+            r.label(text="Start / end: " + {"sliced": "from a sliced file",
+                                            "imported": "from your slicer profile",
+                                            "bambu_studio": "Bambu Studio's own"}.get(
+                                                st["start"], "your own"), icon='CHECKMARK')
+        else:
+            r.label(text="Start: generic", icon='INFO')
+            r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
+        col = lay.column(align=True)
+        col.label(text="Scene")
+        r = col.row(align=True)
+        r.prop(g, "units", text="")
+        r.operator("gcg.setup_scene", text="", icon='PREFERENCES')
+        r.operator("gcg.view_bed", text="", icon='VIEW_PERSPECTIVE')
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class GCG_OT_mm_options(bpy.types.Operator):
+    """Several filaments in one print: in which order they print, purging, the prime tower,
+    and what the changes cost"""
+    bl_idname = "gcg.mm_options"
+    bl_label = "Filament Changes"
+    bl_options = {'REGISTER'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=340)
+
+    def draw(self, context):
+        from ..core import printers as pr, gcode as gc
+        g = _g(context)
+        lay = self.layout
+        setup = pr.tool_setup(g.printer_slug)
+        lay.label(text="Filament changes", icon='MATERIAL')
+        col = lay.column()
         col.use_property_split = True
         col.use_property_decorate = False
-        if printers.get(g.printer_slug).get("firmware") == "bambu":
-            rr = col.row(align=True)
-            rr.label(text=s.preset or "no preset", icon='PRESET')
-            rr.operator("gcg.ams_preset", text="Preset", icon='VIEWZOOM').slot = s.key
-        col.prop(s, "name")
-        col.prop(s, "type")
-        col.prop(s, "colour")
-        c = col.column(align=True)
-        c.prop(s, "nozzle_temp")
-        c.prop(s, "nozzle_temp_first")
-        c = col.column(align=True)
-        c.prop(s, "bed_temp")
-        c.prop(s, "bed_temp_first")
-        c = col.column(align=True)
-        c.prop(s, "flow")
-        c.prop(s, "max_volumetric")
-        c.prop(s, "density")
-        col.prop(s, "filament_id")
+        r = col.row()
+        r.active = g.mode in ("SHELL", "SOLID")
+        r.prop(g, "material_order")
+        col.prop(g, "material_merge")
+        if setup["kind"] == "filament" or setup.get("filament_changer") or g.use_ams:
+            col.prop(g, "flush_volume")
+        if setup["count"] > 1 and not setup.get("dynamic_nozzles"):
+            col.prop(g, "idle_temps")
+        col.prop(g, "prime_tower")
+        if g.prime_tower:
+            c = col.column(align=True)
+            c.prop(g, "tower_size")
+            c.prop(g, "tower_prime")
+            col.prop(g, "tower_auto")
+            if not g.tower_auto:
+                c = col.column(align=True)
+                c.prop(g, "tower_x")
+                c.prop(g, "tower_y")
+        st = state.MATERIAL_STATS
+        if g.use_materials and st and not st.get("error"):
+            box = lay.box()
+            box.label(text=f"{st['changes']} change(s), +{gc.format_duration(st['time_s'])}, "
+                           f"{st['purge_g']:.1f} g purged", icon='TIME')
+            for j, u in sorted(st["used"].items()):
+                if j < len(g.materials) and u["mm"] > 0:
+                    box.label(text=f"{g.materials[j].name}: {u['g']:.1f} g")
+            for w in (st.get("setup_problems") or []) + (st.get("reach") or []):
+                box.label(text=w, icon='ERROR')
+        elif g.use_materials and st and st.get("error"):
+            lay.label(text=st["error"], icon='ERROR')
+        if setup["count"] > 1 and g.mode in ("WIRE_RINGS", "WIRE_LATTICE", "CURVE"):
+            lay.operator("gcg.idle_check", icon='MOD_PHYSICS')
 
     def execute(self, context):
         return {'FINISHED'}
@@ -878,106 +1064,10 @@ class GCG_OT_ams_info(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         from . import ams
-        return ams.explain()
+        return ams.explain(_g(context))
 
     def execute(self, context):
         return {'CANCELLED'}
-
-
-class GCG_OT_material_add(bpy.types.Operator):
-    """Add a material. The first one takes the filament of 1 Printer > Filament; a new one
-    goes on the next free nozzle of a printer with several"""
-    bl_idname = "gcg.material_add"
-    bl_label = "Add Material"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def execute(self, context):
-        from ..core.materials import DEFAULT_COLOURS
-        g = _g(context)
-        live.SUSPEND += 1
-        try:
-            n = len(g.materials)
-            m = g.materials.add()
-            if n == 0:
-                m.type = g.filament if g.filament in props.FILAMENTS else "PLA"
-                m.colour = tuple(g.filament_colour)
-            else:
-                m.type = "PETG" if n == 1 else "PLA"
-                m.colour = _hex_rgb(DEFAULT_COLOURS[n % len(DEFAULT_COLOURS)])
-            props._material_type_update(m, context)
-            m.name = props.FILAMENT_LABELS.get(m.type, m.type) + (f" {n + 1}" if n > 1 else "")
-            setup = printers.tool_setup(g.printer_slug)
-            used = {x.tool for x in g.materials if x != m}
-            free = [t for t in range(setup["count"]) if t not in used]
-            m.tool = free[0] if free and setup["count"] > 1 else 0
-            g.material_index = n
-            g.use_materials = True
-        finally:
-            live.SUSPEND -= 1
-        live.request("effects")
-        return {'FINISHED'}
-
-
-class GCG_OT_material_remove(bpy.types.Operator):
-    """Remove the active material. Material effects that point at a later material move
-    down by one"""
-    bl_idname = "gcg.material_remove"
-    bl_label = "Remove Material"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return len(_g(context).materials) > 0
-
-    def execute(self, context):
-        g = _g(context)
-        i = g.material_index
-        live.SUSPEND += 1
-        try:
-            g.materials.remove(i)
-            for e in g.effects:
-                if e.type == "MATERIAL" and e.material > i:
-                    e.material -= 1
-            if g.support_material > i:
-                g.support_material -= 1
-            elif g.support_material == i:
-                g.support_material = -1
-            g.material_index = max(min(i, len(g.materials) - 1), 0)
-        finally:
-            live.SUSPEND -= 1
-        live.request("effects")
-        return {'FINISHED'}
-
-
-class GCG_OT_material_move(bpy.types.Operator):
-    """Move the active material up or down (its number changes: Material effects follow it)"""
-    bl_idname = "gcg.material_move"
-    bl_label = "Move Material"
-    bl_options = {'REGISTER', 'UNDO'}
-    direction: EnumProperty(items=[("UP", "Up", ""), ("DOWN", "Down", "")])
-
-    def execute(self, context):
-        g = _g(context)
-        i = g.material_index
-        j = i - 1 if self.direction == "UP" else i + 1
-        if not (0 <= j < len(g.materials)):
-            return {'CANCELLED'}
-        live.SUSPEND += 1
-        try:
-            g.materials.move(i, j)
-            for e in g.effects:
-                if e.type == "MATERIAL":
-                    if e.material == i:
-                        e.material = j
-                    elif e.material == j:
-                        e.material = i
-            if g.support_material in (i, j):
-                g.support_material = j if g.support_material == i else i
-            g.material_index = j
-        finally:
-            live.SUSPEND -= 1
-        live.request("effects")
-        return {'FINISHED'}
 
 
 class GCG_OT_material_effect(bpy.types.Operator):
@@ -988,6 +1078,7 @@ class GCG_OT_material_effect(bpy.types.Operator):
     preset: EnumProperty(items=[("MATERIAL_GROUP", "Where Painted", "A vertex group (point "
                                  "cloud: an attribute) says where"),
                                 ("MATERIAL_HEIGHT", "By Height", "Above a height")])
+    slot: StringProperty(default="", options={'HIDDEN'})
 
     def execute(self, context):
         g = _g(context)
@@ -995,7 +1086,7 @@ class GCG_OT_material_effect(bpy.types.Operator):
         try:
             e = g.effects.add()
             e.uid = uuid.uuid4().hex[:8]
-            _material_effect(context, e, self.preset, g.material_index)
+            _material_effect(context, e, self.preset, self.slot or None)
             g.effect_index = len(g.effects) - 1
         finally:
             live.SUSPEND -= 1
@@ -2551,7 +2642,8 @@ class GCG_OT_texture_show(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (GCG_OT_use_slot, GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
+CLASSES = (GCG_OT_pick_slot, GCG_OT_slot_main, GCG_OT_printer_settings, GCG_OT_mm_options,
+           GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
            GCG_OT_point_attribute_pick, GCG_OT_material_next, GCG_OT_ams_slot, GCG_OT_ams_info, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,
            GCG_OT_printer_edit, GCG_OT_printer_dialog, GCG_OT_printer_take_gcode,
@@ -2565,7 +2657,6 @@ CLASSES = (GCG_OT_use_slot, GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_d
            GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_view_bed, GCG_OT_texture_new,
            GCG_OT_texture_show,
            # 0.15: several materials, nozzles of the printer
-           GCG_OT_material_add, GCG_OT_material_remove, GCG_OT_material_move,
            GCG_OT_material_effect, GCG_OT_idle_check, GCG_OT_printer_tool_add,
            GCG_OT_printer_tool_remove, GCG_OT_printer_tools_source)
 

@@ -34,6 +34,8 @@ TIPS = {
                        "the file for the printer's slot mapping",
     },
     "GCG_AmsSlot": {
+        "fan": "Part cooling fan for this filament (1 = full)",
+        "fan_first_layer": "The fan starts at this layer (0 = from the first)",
         "key": "The slot's name: AMS unit A-D and tray 1-4, or EXT for the external spool",
         "loaded": "A filament is in this slot (off: empty, materials cannot use it)",
         "name": "Your name for the filament in this slot (shown in the lists)",
@@ -69,7 +71,13 @@ TIPS = {
         "ams_nozzle": "Two-nozzle printers: which nozzle each AMS unit feeds (0 = left, "
                       "1 = right)",
         "ams_slots": "The slots of the printer's AMS units and its external spool",
-        "filament_slot": "The AMS slot the single filament comes from",
+        "filament_slot": "The slot the main filament comes from",
+        "use_ams": "This printer has an AMS (or another filament changer): its slots can each "
+                   "hold a filament, Material effects say where each prints. Off: one spool "
+                   "per nozzle. Stored with the printer",
+        "main_slot": "The filament that prints wherever no Material effect says otherwise "
+                     "(the star in the slots; empty: the first loaded slot)",
+        "support_slot": "The filament the support prints in (empty: the model's, next to it)",
         "filament_id": "Bambu's preset id of the filament (from its AMS slot), written into "
                        "the file for the printer's slot mapping",
         "use_materials": "Print with several materials: a list of materials, Material effects "
@@ -481,6 +489,7 @@ TIPS = {
         "amount_lo": "Flow, speed or width multiplier where the weight is 0 (1.0 = unchanged). "
                      "With the value at 1 below, the weight spreads between the two, e.g. "
                      "x0.6 at the lowest attribute value to x1.4 at the highest",
+        "slot": "The filament (AMS slot or spool) this Material effect prints in",
         "dwell_scaled": "The dwell grows with the weight: the full Dwell at weight 1, less "
                         "where the weight is lower (set the Threshold to 0 to dwell at every "
                         "point). Off: the same dwell wherever the weight reaches the Threshold",

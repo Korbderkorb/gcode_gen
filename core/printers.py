@@ -253,6 +253,34 @@ def set_user_file(path):
     load_user()
 
 
+def _slugify(text):
+    import re
+    return re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+
+
+def _repair_orphans():
+    """A user entry holding only an AMS for a printer that is not built in
+    (0.17 / 0.18 could store one after the printer itself was removed): a
+    duplicate 'my_<model label>_<n>' gets its model back as based_on and
+    a label; anything else stays as it is."""
+    builtin = dict(profiles.PRINTER_PROFILES)
+    builtin.update(ADDED)
+    for slug, u in USER.items():
+        if slug in builtin or u.get("label") or u.get("based_on"):
+            continue
+        stem = slug[3:] if slug.startswith("my_") else slug
+        best = None
+        for b, bp in builtin.items():
+            lab = _slugify((bp or {}).get("label", "") if isinstance(bp, dict) else "")
+            if lab and (stem == lab or stem.startswith(lab + "_")) and \
+                    (best is None or len(lab) > len(best[1])):
+                best = (b, lab)
+        if best is not None:
+            u["based_on"] = best[0]
+            u["label"] = stem.replace("_", " ").title()
+            print(f"GCODE_GEN: printer '{slug}' repaired (based on {best[0]})")
+
+
 def load_user():
     import json
     global PRINTERS
@@ -264,6 +292,7 @@ def load_user():
                 data = json.load(f)
             for slug, p in (data.get("printers") or {}).items():
                 USER[slug] = {k: p[k] for k in USER_FIELDS if k in p}
+            _repair_orphans()
             for pid, pr in (data.get("profiles") or {}).items():
                 if isinstance(pr, dict) and pr.get("name"):
                     USER_PROFILES[pid] = pr
@@ -300,8 +329,10 @@ def set_ams(slug, data):
     global PRINTERS
     if slug in USER:
         USER[slug]["ams"] = data
-    else:
+    elif slug in PRINTERS:
         USER[slug] = {"ams": data}
+    else:
+        return                  # no such printer (removed): nothing to attach it to
     save_user()
     PRINTERS = all_printers()
 
