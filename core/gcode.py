@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 
 def line_area(w, h):
@@ -797,6 +797,15 @@ def emit_standalone(tp, s, slug):
         if M.missing:
             warnings.append("The printer's templates used values GCODE GEN does not know "
                             f"(0 was used): {', '.join(sorted(M.missing)[:8])}")
+        st_ = M.setup
+        if st_.get("source") != "sliced" and any(
+                "hotend" in (st_.get(k) or "") for k in ("change_gcode", "start_gcode")):
+            # Bambu Studio 2.09+ templates: 'H' = the hotend, which Bambu Studio
+            # sets to the nozzle id or -1 by a rule its source does not show
+            warnings.append("The hotend numbers (H...) of this printer's G-code are not "
+                            "verified: compare with a file sliced in Bambu Studio before "
+                            "printing (Printer > Edit > Take from a Sliced File)")
+            info["hotend_unverified"] = True
     info["toolpath"] = tp
     return text, info
 

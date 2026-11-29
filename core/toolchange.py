@@ -103,11 +103,34 @@ BUILTIN = {
                       "areas": [[0.0, 325.0], [25.0, 350.0]], "offsets": [[0.0, 0.0], [25.0, 0.0]],
                       "idle": "lifted", "idle_lift": 5.0, "names": ["Left", "Right"],
                       "switch_time": 5.6, "change_time": 60.0},
-    "bambu_h2c": {"kind": "dual", "count": 2, "style": "bambu", "source": "bambu_studio",
+    # H2C: a left nozzle and a rack of 6 on the right extruder (Bambu Studio
+    # 2.09: extruder_max_nozzle_count 1, 6). Nozzle = tool; 'extruders' says
+    # which extruder each sits on (filament_map = extruder + 1)
+    "bambu_h2c": {"kind": "changer", "count": 7, "style": "bambu", "source": "bambu_studio",
                   "profile": "Bambu Lab H2C 0.4 nozzle", "filament_changer": True,
-                  "areas": [[0.0, 325.0], [25.0, 330.0]], "offsets": [[0.0, 0.0], [25.0, 0.0]],
-                  "idle": "lifted", "idle_lift": 5.0, "names": ["Left", "Right (nozzle rack)"],
+                  "extruders": [0, 1, 1, 1, 1, 1, 1],
+                  "areas": [[0.0, 325.0]] + [[25.0, 330.0]] * 6,
+                  "offsets": [[0.0, 0.0]] + [[25.0, 0.0]] * 6,
+                  "idle": "lifted", "idle_lift": 5.0,
+                  "names": ["Left"] + [f"Right {i}" for i in range(1, 7)],
                   "switch_time": 5.0, "change_time": 30.0},
+    # Bambu Studio 2.09 printers (model ids, sizes, times from its profiles)
+    "bambu_x2d": {"kind": "dual", "count": 2, "style": "bambu", "source": "bambu_studio",
+                  "profile": "Bambu Lab X2D 0.4 nozzle", "filament_changer": True,
+                  "areas": [[0.0, 256.0], [20.5, 256.0]], "offsets": [[0.0, 0.0], [20.5, 0.0]],
+                  "idle": "lifted", "idle_lift": 7.0, "names": ["Left", "Right"],
+                  "switch_time": 5.0, "change_time": 58.0},
+    "bambu_h3c": {"kind": "changer", "count": 9, "style": "bambu", "source": "bambu_studio",
+                  "profile": "Bambu Lab H3C 0.4 nozzle", "filament_changer": True,
+                  "extruders": [0] * 9, "idle": "parked",
+                  "names": [f"Nozzle {i}" for i in range(1, 10)],
+                  "switch_time": 4.0, "change_time": 43.0},
+    "bambu_p3c": {"kind": "changer", "count": 7, "style": "bambu", "source": "bambu_studio",
+                  "profile": "Bambu Lab P3C 0.4 nozzle", "filament_changer": True,
+                  "extruders": [0] * 7, "idle": "parked",
+                  "names": [f"Nozzle {i}" for i in range(1, 8)],
+                  "switch_time": 4.0, "change_time": 43.0},
+    "bambu_a2l": dict(_BAMBU_SINGLE, profile="Bambu Lab A2L 0.4 nozzle", change_time=23.0),
     "prusa_xl": {"kind": "changer", "count": 5, "style": "prusa", "source": "prusa_slicer",
                  "profile": "Original Prusa XL - 5T 0.4 nozzle", "idle": "parked",
                  "switch_time": 20.0},
@@ -120,7 +143,7 @@ DEFAULTS = {"kind": "single", "count": 1, "style": "tcode", "source": "generic",
             "offsets": None, "apply_offsets": False, "areas": None, "idle": "parked",
             "idle_lift": 0.0, "switch_time": 10.0, "change_time": 60.0,
             "filament_changer": False, "purge_xy": [5.0, 5.0], "profile": None,
-            "names": None, "standby_delta": 0.0}
+            "names": None, "standby_delta": 0.0, "extruders": None}
 
 
 def setup_for(printer, slug=None):
@@ -141,6 +164,12 @@ def setup_for(printer, slug=None):
     areas = list(out.get("areas") or [])
     out["areas"] = [list(map(float, areas[i])) if i < len(areas) and areas[i] else None
                     for i in range(n)]
+    ex = list(out.get("extruders") or [])
+    if len(ex) < n:
+        # by default every nozzle is its own extruder (dual), or all on one
+        ex = [i if out["kind"] == "dual" else (ex[0] if ex else 0) for i in range(n)] \
+            if not ex else ex + [ex[-1]] * (n - len(ex))
+    out["extruders"] = [int(x) for x in ex[:n]]
     names = list(out.get("names") or [])
     out["names"] = [names[i] if i < len(names) else (f"T{i}" if n > 1 else "Nozzle")
                     for i in range(n)]
@@ -570,7 +599,7 @@ def _material_lists(mats, cfg, bambu_fils):
     L["filament_density"] = [float(m.get("density", 1.24)) for m in mats]
     L["filament_diameter"] = [float(m.get("diameter", 1.75)) for m in mats]
     L["filament_colour"] = [m.get("colour", "#FFFFFF") for m in mats]
-    L["filament_map"] = [int(m.get("tool", 0)) + 1 for m in mats]
+    L["filament_map"] = [int(m.get("extruder", m.get("tool", 0))) + 1 for m in mats]
     L["filament_notes"] = ["" for _ in mats]
     L["filament_abrasive"] = [0 for _ in mats]
     L["filament_soluble"] = [1 if m["type"].upper() == "PVA" else 0 for m in mats]
@@ -647,6 +676,9 @@ def base_variables(setup, mats, s, model=""):
     tool-numbered templates), the print's own values. Per change,
     change_variables adds the rest."""
     cfg = dict(setup.get("config") or {})
+    exts = setup.get("extruders") or []
+    mats = [dict(m, extruder=exts[int(m.get("tool", 0))] if int(m.get("tool", 0)) < len(exts)
+                 else int(m.get("tool", 0))) for m in mats]
     slots, used = _slots(setup, mats)
     bambu_fils = None
     if setup.get("style") == "bambu" and setup.get("source") == "bambu_studio":
@@ -745,16 +777,41 @@ def base_variables(setup, mats, s, model=""):
     v["retraction_distance_when_cut"] = _at(v.get("retraction_distances_when_cut"), first, 18)
     # the first material each nozzle prints, by PHYSICAL nozzle (Bambu: the
     # H2D's left nozzle, filament_map 1, is physical T1; physical_extruder_map)
-    n_ext = max(int(setup.get("count", 1)), 1)
+    # per EXTRUDER (a nozzle rack sits on one): the first material and the
+    # nozzle it prints with, by physical extruder
+    exts = setup.get("extruders") or list(range(max(int(setup.get("count", 1)), 1)))
+    n_ext = max(exts) + 1 if exts else 1
     pem = cfg.get("physical_extruder_map")
     pem = [int(_num(x, i)) for i, x in enumerate(pem)] if isinstance(pem, list) else list(range(n_ext))
     ff = [-1] * max(n_ext, len(pem))
+    fh = [-1] * len(ff)
     for tool, mat in sorted((s.get("first_by_tool") or {first: first}).items()):
-        phys = pem[tool] if tool < len(pem) else tool
-        if 0 <= phys < len(ff):
+        ext = exts[tool] if tool < len(exts) else tool
+        phys = pem[ext] if ext < len(pem) else ext
+        if 0 <= phys < len(ff) and ff[phys] < 0:
             ff[phys] = int(mat)
+            fh[phys] = int(tool)
     v["first_filaments"] = ff
     v["first_non_support_filaments"] = list(ff)
+    v["first_non_support_hotend"] = fh
+    v["first_hotend"] = list(fh)
+    # Bambu Studio 2.09: filaments, nozzles and hotends have their own ids.
+    # nozzle id = the nozzle (tool) a material prints with; hotend = that
+    # nozzle (BambuStudio: the nozzle id where the printer maps nozzles
+    # dynamically, else -1: NOT verified for the H2D)
+    n_noz = max(int(setup.get("count", 1)), 1)
+    v["nozzle_diameter_at_nozzle_id"] = [float(s.get("nozzle_diameter", 0.4))] * n_noz
+    v["nozzle_volume_types"] = ["Standard"] * n_noz
+    fm = mats[first] if 0 <= first < len(mats) else mats[0]
+    v["initial_no_support_filament_id"] = first
+    v["initial_filament_id"] = first
+    v["initial_no_support_nozzle_id"] = int(fm.get("tool", 0))
+    v["initial_nozzle_id"] = int(fm.get("tool", 0))
+    v["initial_no_support_hotend"] = int(fm.get("tool", 0))
+    v["initial_no_support_extruder_id"] = int(fm.get("extruder", 0))
+    v["current_hotend"] = int(fm.get("tool", 0))
+    v["current_nozzle_id"] = int(fm.get("tool", 0))
+    v["current_filament_id"] = first
     bb = s.get("first_layer_bbox")
     if bb:
         (x0, y0), (x1, y1) = bb
@@ -800,6 +857,9 @@ def change_variables(base, setup, mats, prev, nxt, ctx):
     where they differ). ctx: layer_num, layer_z, max_layer_z, pos (x,y,z of
     the nozzle), next_pos, first_layer, count (changes so far), purge_mm3."""
     v = dict(base)
+    exts = setup.get("extruders") or []
+    mats = [dict(m, extruder=exts[int(m.get("tool", 0))] if int(m.get("tool", 0)) < len(exts)
+                 else int(m.get("tool", 0))) for m in mats]
     first = ctx.get("first_layer", False)
     mp, mn = mats[prev] if prev is not None and prev >= 0 else None, mats[nxt]
 
@@ -835,11 +895,18 @@ def change_variables(base, setup, mats, prev, nxt, ctx):
     pi = template_index(setup, mats, prev) if mp else -1
     ni = template_index(setup, mats, nxt)
     prev, nxt = (pi if mp else None), ni
+    # 2.09 names: filament ids (the materials), nozzle / hotend ids (tools)
+    v.update({
+        "current_filament_id": pi if mp else ni, "next_filament_id": ni,
+        "current_nozzle_id": old_tool, "next_nozzle_id": new_tool,
+        "current_hotend": old_tool, "next_hotend": new_tool,
+    })
     v.update({
         "previous_extruder": pi,
         "next_extruder": ni,
         "current_extruder": pi if mp else ni,
-        "current_extruder_id": old_tool, "next_extruder_id": new_tool,
+        "current_extruder_id": int(mp.get("extruder", old_tool)) if mp else 0,
+        "next_extruder_id": int(mn.get("extruder", new_tool)),
         "layer_num": int(ctx.get("layer_num", 0)), "layer_z": float(ctx.get("layer_z", 0.0)),
         "toolchange_z": float(ctx.get("layer_z", 0.0)),
         "max_layer_z": float(ctx.get("max_layer_z", 0.0)),

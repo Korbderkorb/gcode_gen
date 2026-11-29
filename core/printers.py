@@ -94,6 +94,10 @@ EXTRAS = {
     "bambu_h2s": {"model_id": "O1S"},         # best known
     "bambu_h2d_pro": {"model_id": "O1E"},
     "bambu_h2c": {"model_id": "O1C2"},
+    "bambu_x2d": {"model_id": "N6"},
+    "bambu_h3c": {"model_id": "N10"},
+    "bambu_p3c": {"model_id": "N11"},
+    "bambu_a2l": {"model_id": "N9"},
 }
 
 # Printers missing from the shared registry. Kept here (not in the vendored
@@ -109,6 +113,15 @@ ADDED = {
     "bambu_h2c": {"label": "Bambu Lab H2C", "vendor": "Bambu Lab",
                   "bed": (330, 320), "height": 325, "firmware": "bambu",
                   "aliases": ["Bambu Lab H2C", "H2C"]},
+    # Bambu Studio 2.09 printers
+    "bambu_x2d": {"label": "Bambu Lab X2D", "vendor": "Bambu Lab", "bed": (256, 256),
+                  "height": 261, "firmware": "bambu", "aliases": ["Bambu Lab X2D", "X2D"]},
+    "bambu_h3c": {"label": "Bambu Lab H3C", "vendor": "Bambu Lab", "bed": (330, 320),
+                  "height": 325, "firmware": "bambu", "aliases": ["Bambu Lab H3C", "H3C"]},
+    "bambu_p3c": {"label": "Bambu Lab P3C", "vendor": "Bambu Lab", "bed": (256, 256),
+                  "height": 260, "firmware": "bambu", "aliases": ["Bambu Lab P3C", "P3C"]},
+    "bambu_a2l": {"label": "Bambu Lab A2L", "vendor": "Bambu Lab", "bed": (330, 320),
+                  "height": 325, "firmware": "bambu", "aliases": ["Bambu Lab A2L", "A2L"]},
     "generic_dual": {"label": "Generic dual-nozzle printer", "vendor": "Generic",
                      "bed": (300, 300), "height": 300, "firmware": "marlin",
                      "aliases": [],
