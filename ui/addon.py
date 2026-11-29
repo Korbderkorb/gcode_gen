@@ -110,11 +110,13 @@ def _migrate(scene):
 
 def _restore():
     try:
+        # 0.17's hidden point-map curves are no longer used (0.18: effects)
+        for t in [t for t in bpy.data.textures if t.name.startswith(".GCG ")
+                  and t.name.endswith(" Curve") and t.use_fake_user and t.users <= 1]:
+            bpy.data.textures.remove(t)
         for sc in bpy.data.scenes:
             if getattr(sc, "gcg", None) is not None:
                 _migrate(sc)
-                if sc.gcg.mode == "WIRE_LATTICE":
-                    bridge.ensure_point_maps(sc.gcg)
                 if not len(sc.gcg.ams_slots):
                     from . import ams
                     ams.load(sc.gcg)

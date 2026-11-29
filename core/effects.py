@@ -151,55 +151,100 @@ def _falloff(t, kind):
     return 1 - t * t * (3 - 2 * t)    # SMOOTH
 
 
-def mask(e, base, ch):
-    """0..1 per point: where the effect acts."""
+def source_values(e, base, ch):
+    """The raw value of the effect's Where per point, before Low / High: a
+    weight 0..1, or an Attribute's own values (any range)."""
     n = len(base.pos)
     src = e.get("mask", "ALL")
-    if src == "ALL":
-        m = np.ones(n)
-    elif src in ("VGROUP", "ATTRIBUTE"):
+    if src in ("VGROUP", "ATTRIBUTE"):
         key = ("vg:" if src == "VGROUP" else "at:") + e.get("mask_name", "")
         arr = ch.get(key)
-        m = np.zeros(n) if arr is None else np.asarray(arr, float).reshape(n)
-    elif src == "HEIGHT":
+        return np.zeros(n) if arr is None else np.asarray(arr, float).reshape(n)
+    if src == "HEIGHT":
         z = base.pos[:, 2]
         lo, hi = e.get("z_from", 0.0), e.get("z_to", 100.0)
-        m = np.clip((z - lo) / max(hi - lo, 1e-6), 0, 1)
-    elif src == "LAYERS":
+        return np.clip((z - lo) / max(hi - lo, 1e-6), 0, 1)
+    if src == "LAYERS":
         lo, hi = int(e.get("layer_from", 0)), int(e.get("layer_to", 10 ** 9))
-        m = ((base.layer >= lo) & (base.layer <= hi)).astype(float)
-    elif src == "ATTRACTOR":
+        return ((base.layer >= lo) & (base.layer <= hi)).astype(float)
+    if src == "ATTRACTOR":
         a = np.asarray(e.get("attractor", (0, 0, 0)), float)
         r = max(float(e.get("radius", 20.0)), 1e-6)
         d = np.linalg.norm(base.pos - a[None, :], axis=1) if e.get("attractor_3d", True) \
             else np.linalg.norm(base.pos[:, :2] - a[None, :2], axis=1)
-        m = _falloff(d / r, e.get("falloff", "SMOOTH"))
-    elif src == "TEXTURE":
+        return _falloff(d / r, e.get("falloff", "SMOOTH"))
+    if src == "TEXTURE":
         arr = ch.get(f"texture:{e.get('uid', '')}")
-        m = np.zeros(n) if arr is None else np.asarray(arr, float).reshape(n)
-    elif src == "PATTERN_ONLY":
-        m = np.ones(n)
-    else:
-        m = np.ones(n)
-    # remap: values between lo..hi spread to 0..1
-    lo, hi = float(e.get("remap_lo", 0.0)), float(e.get("remap_hi", 1.0))
-    if (lo, hi) != (0.0, 1.0):
-        m = np.clip((m - lo) / max(hi - lo, 1e-6), 0, 1)
-    g = float(e.get("gamma", 1.0))
-    if g != 1.0:
-        m = np.clip(m, 0, 1) ** max(g, 1e-3)
-    if e.get("invert", False):
-        m = 1.0 - m
-    # which kinds of path it touches
+        return np.zeros(n) if arr is None else np.asarray(arr, float).reshape(n)
+    return np.ones(n)
+
+
+def scope(e, base):
+    """The points the effect may touch: the kinds of path it acts on, no
+    travel hops (landing points of a run do count)."""
     feats = e.get("features")
     if feats is None:
         feats = WALL_FEATURES
     ok = np.isin(base.feature, list(feats))
-    m = np.where(ok, m, 0.0)
     if not e.get("affect_travel", False):
-        # hop points of a travel (not landing points of a run) stay put
-        m = np.where((base.feature == F["TRAVEL"]), 0.0, m)
-    return m * float(e.get("strength", 1.0))
+        ok &= base.feature != F["TRAVEL"]
+    return ok
+
+
+def source_range(e, base, raw):
+    """(lo, hi) of the values that count as 0 and 1 before Low / High (0.18).
+    An Attribute holds values in any range: Auto Range takes the lowest and
+    highest value of the points the effect can act on (on a Point Lattice
+    only the lattice points themselves), else From / To. Every other Where
+    is a weight already: 0..1."""
+    if e.get("mask") != "ATTRIBUTE":
+        return 0.0, 1.0
+    if not e.get("attr_auto", True):
+        return float(e.get("attr_lo", 0.0)), float(e.get("attr_hi", 1.0))
+    ok = scope(e, base) & np.isfinite(raw)
+    si = base.meta.get("source_index") if base.meta else None
+    if si is not None and len(si) == len(raw):
+        ok &= np.asarray(si) >= 0
+    if not ok.any():
+        ok = np.isfinite(raw)
+    if not ok.any():
+        return 0.0, 1.0
+    return float(raw[ok].min()), float(raw[ok].max())
+
+
+def shape(e, t):
+    """Low / High / Contrast / Invert on inputs 0..1 (no strength)."""
+    t = np.asarray(t, float)
+    lo, hi = float(e.get("remap_lo", 0.0)), float(e.get("remap_hi", 1.0))
+    if (lo, hi) != (0.0, 1.0):
+        t = np.clip((t - lo) / max(hi - lo, 1e-6), 0, 1)
+    g = float(e.get("gamma", 1.0))
+    if g != 1.0:
+        t = np.clip(t, 0, 1) ** max(g, 1e-3)
+    if e.get("invert", False):
+        t = 1.0 - t
+    return t
+
+
+def where(e, base, ch):
+    """(raw, t, w, ok): the Where's raw values, them spread to 0..1, the
+    weight after Low / High / Contrast / Invert (0 outside the scope, no
+    strength) and the scope."""
+    raw = source_values(e, base, ch)
+    if e.get("mask") == "ATTRIBUTE":
+        from .remap import normalise
+        lo, hi = source_range(e, base, raw)
+        t = normalise(raw, lo, hi)
+    else:
+        t = raw
+    ok = scope(e, base)
+    return raw, t, np.where(ok, shape(e, t), 0.0), ok
+
+
+def mask(e, base, ch):
+    """0..1 per point: where the effect acts (x strength)."""
+    _raw, _t, w, _ok = where(e, base, ch)
+    return w * float(e.get("strength", 1.0))
 
 
 def pattern(e, base, ch, signed=True):
@@ -407,14 +452,28 @@ def apply(base, effects, ch, report=None, zhop=None):
         if not e.get("enabled", True):
             continue
         kind = e.get("type", "DISPLACE")
-        if kind == "POINTMAP":
-            point_map(tp, base, e, ch, report)
-            continue
         cur = tp       # masks see the path as it is now (stacking works)
         m = mask(e, cur, ch)
+        amt = float(e.get("amount", 0.0))
+        lo_amt = float(e.get("amount_lo", 1.0))
+        if kind in ("FLOW", "SPEED", "WIDTH") and e.get("mask", "ALL") != "ALL" \
+                and abs(lo_amt - 1.0) > 1e-9:
+            # 0.18: weight 0 gives 'at 0', weight 1 'at 1' (both x strength)
+            st = float(e.get("strength", 1.0))
+            w = m / st if st > 1e-9 else m * 0.0
+            v = pattern(e, cur, ch, signed=False) if e.get("pattern", "CONSTANT") != "CONSTANT" \
+                else np.ones(len(m))
+            full = lo_amt + (amt - lo_amt) * np.clip(w, 0.0, None) * v
+            fac = np.where(scope(e, cur), 1.0 + (full - 1.0) * st, 1.0)
+            if kind == "FLOW":
+                tp.flow = tp.flow * fac
+            elif kind == "SPEED":
+                tp.speed = tp.speed * np.maximum(fac, 1e-3)
+            else:
+                tp.width = tp.width * fac
+            continue
         if not np.any(m):
             continue
-        amt = float(e.get("amount", 0.0))
         if kind == "DISPLACE":
             v = pattern(e, cur, ch, signed=True)
             d = direction(e, cur, ch)
@@ -446,6 +505,9 @@ def apply(base, effects, ch, report=None, zhop=None):
             v = pattern(e, cur, ch, signed=False) if e.get("pattern", "CONSTANT") != "CONSTANT" \
                 else np.ones(len(m))
             hit = (m * v) >= float(e.get("threshold", 0.5))
+            si_ = cur.meta.get("source_index") if cur.meta else None
+            if si_ is not None and len(si_) == len(hit):
+                hit &= (np.asarray(si_) >= 0) & ~cur.travel   # lattice: arrivals only
             gap = float(e.get("min_gap", 5.0))
             if gap > 0 and hit.any():
                 s = np.cumsum(np.concatenate([[0.0], np.linalg.norm(np.diff(cur.pos, axis=0), axis=1)]))
@@ -456,8 +518,15 @@ def apply(base, effects, ch, report=None, zhop=None):
                         keep[i] = True
                         last = s[i]
                 hit = keep
-            ms = -1.0 if e.get("confirm", False) else max(amt, 0.0)
-            tp.pause = np.where(hit, ms, tp.pause)
+            src_i, dst_i = _lattice_dwell_points(tp, cur, hit)
+            if e.get("confirm", False):
+                tp.pause[dst_i] = -1.0
+            else:
+                # 0.18 Scale by Weight: the dwell grows with the weight
+                ms = max(amt, 0.0) * (np.clip(m * v, 0.0, 1.0)[src_i]
+                                      if e.get("dwell_scaled", False) else 1.0)
+                keep = tp.pause[dst_i] >= 0      # a confirmation pause (-1) stays
+                tp.pause[dst_i[keep]] = np.broadcast_to(ms, src_i.shape)[keep]
         elif kind == "MATERIAL":
             # where the weight (x pattern) reaches the threshold, the path
             # prints in this material (0.15); later effects win
@@ -494,73 +563,23 @@ SUPPORT_F = (F["SUPPORT"], F["INTERFACE"])
 _EPS_DUP = 0.0005
 
 
-def point_map(tp, base, e, ch, report=None):
-    """A Point Lattice's point attribute mapped onto a print setting (0.17,
-    core/remap.py): e = {target FLOW|SPEED|PAUSE|MATERIAL, mask_name (the
-    attribute), auto (range = the printed points' own min..max) or lo / hi,
-    lut (the curve, 0..1), out_lo / out_hi; MATERIAL: positions / labels of
-    the ramp's markers, or direct (values are material numbers)}.
-    Every path point standing on a lattice point (meta source_index) takes
-    that point's value; flow and speed multiply, a dwell is placed where a
-    strut arrives at the point (or on the motif's duplicate dwell point right
-    after), a material carries on over lift points."""
-    from . import remap
-    si = base.meta.get("source_index")
+def _lattice_dwell_points(tp, base, hit):
+    """On a Point Lattice a dwell belongs where a strut arrives at a lattice
+    point (or on the motif's duplicate dwell point right after it): hits
+    elsewhere (lift points, strut middles) are dropped."""
+    si = base.meta.get("source_index") if base.meta else None
     n = len(tp.pos)
-    if si is None or len(si) != n or not n:
-        return
+    if si is None or len(si) != n:
+        return np.arange(n)[hit], np.arange(n)[hit]
     si = np.asarray(si, np.int64)
-    on = si >= 0
-    v = ch.get("at:" + e.get("mask_name", ""))
-    target = e.get("target", "FLOW")
-    rep = None
-    if report is not None:
-        rep = report.setdefault("point_maps", {})
-    if v is None:
-        if rep is not None:
-            rep[target] = {"missing": True}
-        return
-    v = np.asarray(v, float).reshape(n)
-    vmin, vmax, cnt = remap.value_range(v, on)
-    if e.get("auto", True):
-        lo, hi = vmin, vmax
-    else:
-        lo, hi = float(e.get("lo", 0.0)), float(e.get("hi", 1.0))
-    if rep is not None:
-        rep[target] = {"min": vmin, "max": vmax, "lo": lo, "hi": hi, "n": cnt,
-                       "values": v[on].astype(np.float32)}
-    if target == "MATERIAL":
-        if e.get("direct", False):
-            per = np.rint(np.where(np.isfinite(v), v, 0)).astype(np.int64)
-        else:
-            t = remap.normalise(v, lo, hi)
-            per = remap.bands(t, e.get("positions") or [0.0], e.get("labels") or [0]).astype(np.int64)
-        per = np.where(on, per, -1)
-        first = per[per >= 0]
-        last = int(first[0]) if len(first) else 0
-        out = np.empty(n, np.int64)
-        for i in range(n):
-            if per[i] >= 0:
-                last = per[i]
-            out[i] = last
-        tp.material = np.maximum(out, 0).astype(tp.material.dtype)
-        return
-    val = remap.map_values(v, lo, hi, e.get("lut"), float(e.get("out_lo", 0.0)),
-                           float(e.get("out_hi", 1.0)))
-    printed = on & ~tp.travel
-    if target == "FLOW":
-        tp.flow = np.where(on, tp.flow * val, tp.flow)
-    elif target == "SPEED":
-        tp.speed = np.where(printed, tp.speed * np.maximum(val, 1e-3), tp.speed)
-    elif target == "PAUSE":
-        P = tp.pos
-        for i in np.nonzero(printed & (val > 0))[0]:
-            t_ = i
-            if (i + 1 < n and tp.travel[i + 1] and abs(P[i + 1, 2] - P[i, 2] - _EPS_DUP) < 2.5e-4
-                    and abs(P[i + 1, 0] - P[i, 0]) < 1e-5 and abs(P[i + 1, 1] - P[i, 1]) < 1e-5):
-                t_ = i + 1              # the motif dwells on the duplicate point
-            if tp.pause[t_] >= 0:       # a confirmation pause (-1) stays
-                tp.pause[t_] = max(float(tp.pause[t_]), float(val[i]))
+    src = np.nonzero(hit & (si >= 0) & ~tp.travel)[0]
+    P = tp.pos
+    dst = src.copy()
+    for k, i in enumerate(src):
+        if (i + 1 < n and tp.travel[i + 1] and abs(P[i + 1, 2] - P[i, 2] - _EPS_DUP) < 2.5e-4
+                and abs(P[i + 1, 0] - P[i, 0]) < 1e-5 and abs(P[i + 1, 1] - P[i, 1]) < 1e-5):
+            dst[k] = i + 1              # the motif dwells on the duplicate point
+    return src, dst
 
 
 def adapt_support(base, tp):

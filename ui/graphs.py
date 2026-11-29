@@ -496,6 +496,59 @@ def mask_hist(m, colour=COLOURS["MODIFY"]):
     return img
 
 
+def where_graph(info, mats=(), colour=COLOURS["MODIFY"], w=256, h=112):
+    """The Where of an effect (0.18), wide and low: a histogram of the
+    source values over the input range; bars in the material each value
+    prints in (Material effects on the same source; unchanged = material 0) or
+    shaded by the weight, the weight curve on top, vertical lines where a
+    material starts or the weight starts / is full / reaches the threshold."""
+    img = np.empty((h, w, 4), np.float32)
+    img[:] = PANEL
+    for at in (0.25, 0.5, 0.75):
+        img[:, int(at * (w - 1))] = GRID
+    img[int(0.5 * (h - 1)), :] = GRID
+    vals = np.asarray(info.get("values", ()), float)
+    a, b = info.get("span", (0.0, 1.0))
+    bins = 64
+    if len(vals) and b > a:
+        hist, _ = np.histogram(np.clip(vals, a, b), bins=bins, range=(a, b))
+        top = max(float(hist.max()), 1.0)
+        tall = np.sqrt(hist / top) * (h - 4)
+        cols = np.minimum(np.arange(w) * bins // w, bins - 1)
+        centre = (cols + 0.5) / bins
+        bands = info.get("bands")
+        cv = np.asarray(info.get("curve", ()), float)
+        if bands is not None:
+            k = np.minimum((centre * len(bands)).astype(int), len(bands) - 1)
+            cc = []
+            for i in k:
+                mi = bands[i] if bands[i] is not None else 0   # unchanged: the default
+                if mi >= len(mats):
+                    cc.append((0.42, 0.42, 0.45))
+                else:
+                    cc.append(tuple(mats[mi])[:3])
+            cc = np.asarray(cc, np.float32)
+        else:
+            wt = np.interp(centre, np.linspace(0, 1, len(cv)), np.clip(cv, 0, 1)) if len(cv)                 else np.ones(w)
+            base = np.asarray(colour[:3], np.float32)
+            cc = (0.3 + 0.7 * wt)[:, None] * base[None, :]
+        rows = np.arange(h)[:, None]
+        fill = rows <= tall[cols][None, :]
+        for x in range(w):
+            img[fill[:, x], x, :3] = cc[x]
+        if bands is None and len(cv) > 1:
+            ys = np.interp(np.arange(w) / (w - 1), np.linspace(0, 1, len(cv)), np.clip(cv, 0, 1))
+            yy = np.clip(np.round(ys * (h - 3)).astype(int) + 1, 0, h - 1)
+            for x in range(w):
+                img[yy[x], x] = WHITE
+                if yy[x] + 1 < h:
+                    img[yy[x] + 1, x] = WHITE
+    for x, c in info.get("lines", ()):
+        cx = int(np.clip(x, 0, 1) * (w - 1))
+        img[:, max(cx - 1, 0):cx + 1] = c
+    return img
+
+
 # --------------------------------------------------------------------------
 # Line drawings (pixel coordinates, y up)
 # --------------------------------------------------------------------------

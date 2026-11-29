@@ -570,8 +570,11 @@ def _material_effect(context, e, preset, index=None):
         e.name = f"{name} above {lo:.0f} mm"
     else:
         src = g.source
-        if src is not None and src.type == 'POINTCLOUD':
-            e.mask, e.mask_name = "ATTRIBUTE", g.attr_material
+        if (src is not None and src.type == 'POINTCLOUD') or g.mode == "WIRE_LATTICE":
+            names = state.POINT_ATTRS or []
+            e.mask = "ATTRIBUTE"
+            e.mask_name = g.attr_material if g.attr_material in names or not names else names[0]
+            e.threshold = 0.5
         else:
             e.mask, e.mask_name = "VGROUP", _first_group(context)
         e.name = f"{name} where painted"
@@ -644,7 +647,6 @@ class GCG_OT_use_slot(bpy.types.Operator):
             if not len(g.materials):
                 return {'CANCELLED'}
             ams.to_material(g, g.materials[min(g.material_index, len(g.materials) - 1)], s)
-            bridge.recolour_material_markers(g)
         live.request("effects")
         return {'FINISHED'}
 
@@ -751,13 +753,13 @@ def _pick_items(self, context):
 
 
 class GCG_OT_point_attribute_pick(bpy.types.Operator):
-    """Pick one of the model's point attributes (point cloud, Geometry Nodes points or the
-    mesh's vertices) for this setting"""
+    """Pick one of the model's attributes (point cloud, Geometry Nodes points or the mesh's
+    vertices) as this effect's Where"""
     bl_idname = "gcg.point_attribute_pick"
-    bl_label = "Pick Point Attribute"
+    bl_label = "Pick Attribute"
     bl_options = {'REGISTER', 'UNDO'}
     bl_property = "name"
-    target: StringProperty(options={'HIDDEN'})
+    index: IntProperty(default=-1, options={'HIDDEN'})
     name: EnumProperty(name="Attribute", items=_pick_items)
 
     def invoke(self, context, event):
@@ -765,29 +767,121 @@ class GCG_OT_point_attribute_pick(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        if not self.name:
-            return {'CANCELLED'}
-        akey = {t: a for t, _k, a, _l in bridge.MAP_TARGETS}.get(self.target)
-        if akey is None:
-            return {'CANCELLED'}
         g = _g(context)
-        setattr(g, akey, self.name)
-        getattr(g, {t: k for t, k, _a, _l in bridge.MAP_TARGETS}[self.target]).use = True
+        if not self.name or not (0 <= self.index < len(g.effects)):
+            return {'CANCELLED'}
+        e = g.effects[self.index]
+        e.mask = "ATTRIBUTE"
+        e.mask_name = self.name
         return {'FINISHED'}
 
 
-class GCG_OT_point_map_reset(bpy.types.Operator):
-    """Back to the default curve: straight from black to white, or one marker per material
-    in their colours, evenly spread"""
-    bl_idname = "gcg.point_map_reset"
-    bl_label = "Reset Curve"
+class GCG_OT_material_next(bpy.types.Operator):
+    """Another Material effect on the same Where right after this one: the next material
+    where the weight is higher (half way between this threshold and 1). Layered effects
+    split the values into bands, the later one wins"""
+    bl_idname = "gcg.material_next"
+    bl_label = "Next Material Above"
     bl_options = {'REGISTER', 'UNDO'}
-    target: StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        g = _g(context)
+        return len(g.effects) > 0 and g.effects[g.effect_index].type == "MATERIAL"
 
     def execute(self, context):
-        bridge.ensure_point_maps(_g(context), reset=self.target)
+        g = _g(context)
+        i = g.effect_index
+        src = g.effects[i]
+        live.SUSPEND += 1
+        try:
+            e = g.effects.add()
+            for p in src.bl_rna.properties:
+                if p.identifier in ("rna_type",) or p.is_readonly:
+                    continue
+                setattr(e, p.identifier, getattr(src, p.identifier))
+            e.uid = uuid.uuid4().hex[:8]
+            n = max(len(g.materials), 1)
+            e.material = (src.material + 1) % n
+            e.threshold = round((src.threshold + 1.0) / 2.0, 3)
+            nm = g.materials[e.material].name if e.material < len(g.materials) else str(e.material)
+            e.name = f"{nm} above {e.threshold:.2f}"
+            g.effects.move(len(g.effects) - 1, i + 1)
+            g.effect_index = i + 1
+        finally:
+            live.SUSPEND -= 1
         live.request("effects")
         return {'FINISHED'}
+
+
+class GCG_OT_ams_slot(bpy.types.Operator):
+    """The settings of this AMS slot: filament preset, type, colour, temperatures"""
+    bl_idname = "gcg.ams_slot"
+    bl_label = "AMS Slot"
+    bl_options = {'REGISTER'}
+    slot: StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        from . import ams
+        s = ams.find(_g(context), properties.slot)
+        what = ams.label(s) if s is not None and s.loaded else "empty"
+        return f"Slot {properties.slot}: {what}. Click for its settings"
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=300)
+
+    def draw(self, context):
+        from . import ams
+        g = _g(context)
+        s = ams.find(g, self.slot)
+        lay = self.layout
+        if s is None:
+            lay.label(text="No such slot", icon='ERROR')
+            return
+        r = lay.row(align=True)
+        r.label(text=f"Slot {s.key}", icon='PACKAGE')
+        r.prop(s, "loaded", text="Loaded", toggle=True)
+        col = lay.column()
+        col.enabled = s.loaded
+        col.use_property_split = True
+        col.use_property_decorate = False
+        if printers.get(g.printer_slug).get("firmware") == "bambu":
+            rr = col.row(align=True)
+            rr.label(text=s.preset or "no preset", icon='PRESET')
+            rr.operator("gcg.ams_preset", text="Preset", icon='VIEWZOOM').slot = s.key
+        col.prop(s, "name")
+        col.prop(s, "type")
+        col.prop(s, "colour")
+        c = col.column(align=True)
+        c.prop(s, "nozzle_temp")
+        c.prop(s, "nozzle_temp_first")
+        c = col.column(align=True)
+        c.prop(s, "bed_temp")
+        c.prop(s, "bed_temp_first")
+        c = col.column(align=True)
+        c.prop(s, "flow")
+        c.prop(s, "max_volumetric")
+        c.prop(s, "density")
+        col.prop(s, "filament_id")
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class GCG_OT_ams_info(bpy.types.Operator):
+    """How the printer knows the slot"""
+    bl_idname = "gcg.ams_info"
+    bl_label = "How the Printer Finds the Slot"
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def description(cls, context, properties):
+        from . import ams
+        return ams.explain()
+
+    def execute(self, context):
+        return {'CANCELLED'}
 
 
 class GCG_OT_material_add(bpy.types.Operator):
@@ -818,7 +912,6 @@ class GCG_OT_material_add(bpy.types.Operator):
             m.tool = free[0] if free and setup["count"] > 1 else 0
             g.material_index = n
             g.use_materials = True
-            bridge.sync_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -850,7 +943,6 @@ class GCG_OT_material_remove(bpy.types.Operator):
             elif g.support_material == i:
                 g.support_material = -1
             g.material_index = max(min(i, len(g.materials) - 1), 0)
-            bridge.sync_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -882,7 +974,6 @@ class GCG_OT_material_move(bpy.types.Operator):
             if g.support_material in (i, j):
                 g.support_material = j if g.support_material == i else i
             g.material_index = j
-            bridge.recolour_material_markers(g)
         finally:
             live.SUSPEND -= 1
         live.request("effects")
@@ -2461,7 +2552,7 @@ class GCG_OT_texture_show(bpy.types.Operator):
 
 
 CLASSES = (GCG_OT_use_slot, GCG_OT_ams_preset, GCG_OT_ams_load, GCG_OT_printer_duplicate,
-           GCG_OT_point_attribute_pick, GCG_OT_point_map_reset, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
+           GCG_OT_point_attribute_pick, GCG_OT_material_next, GCG_OT_ams_slot, GCG_OT_ams_info, GCG_OT_setup_scene, GCG_OT_place_on_bed, GCG_OT_use_selected, GCG_OT_analyze,
            GCG_OT_slice, GCG_OT_slice_cancel, GCG_OT_layer_step, GCG_OT_layer_jump, GCG_OT_play,
            GCG_OT_printer_edit, GCG_OT_printer_dialog, GCG_OT_printer_take_gcode,
            GCG_OT_printer_open_text, GCG_OT_printer_remove,

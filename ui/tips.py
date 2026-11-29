@@ -33,25 +33,6 @@ TIPS = {
         "filament_id": "Bambu's preset id of this material (from its AMS slot), written into "
                        "the file for the printer's slot mapping",
     },
-    "GCG_PointMap": {
-        "use": "Use this attribute for this setting (off: the setting stays as in Slice "
-               "Settings everywhere)",
-        "auto": "Spread the attribute's own lowest..highest value (over the points the lattice "
-                "prints) to the whole curve. Off: set From / To yourself, e.g. to keep the same "
-                "mapping across several models",
-        "lo": "The attribute value that maps to the left end of the curve (lower values too)",
-        "hi": "The attribute value that maps to the right end of the curve (higher values too). "
-              "From above To turns the mapping round",
-        "out_lo": "What the left (black) end of the curve gives: a flow or speed multiplier "
-                  "(1.0 = as set in Slice Settings) or a dwell in ms",
-        "out_hi": "What the right (white) end of the curve gives: a flow or speed multiplier "
-                  "(1.0 = as set in Slice Settings) or a dwell in ms",
-        "ramp": "The curve from attribute to setting: a colour ramp, black = Lowest, white = "
-                "Highest, grey in between; add stops to bend it. For materials each marker "
-                "starts a material (left to right: material 0, 1, 2...)",
-        "direct": "The attribute already holds material numbers (0, 1, 2...): use them as they "
-                  "are, no ramp",
-    },
     "GCG_AmsSlot": {
         "key": "The slot's name: AMS unit A-D and tray 1-4, or EXT for the external spool",
         "loaded": "A filament is in this slot (off: empty, materials cannot use it)",
@@ -91,12 +72,8 @@ TIPS = {
         "filament_slot": "The AMS slot the single filament comes from",
         "filament_id": "Bambu's preset id of the filament (from its AMS slot), written into "
                        "the file for the printer's slot mapping",
-        "map_flow": "Point Lattice: how the Flow attribute maps onto the struts' flow",
-        "map_speed": "Point Lattice: how the Speed attribute maps onto the struts' speed",
-        "map_pause": "Point Lattice: how the Pause attribute maps onto a dwell at the points",
-        "map_material": "Point Lattice: how the Material attribute picks each strut's material",
-        "use_materials": "Print with several materials: a list of materials, a Material effect "
-                         "(or a point attribute on a lattice) says where each one goes, and the "
+        "use_materials": "Print with several materials: a list of materials, Material effects "
+                         "(painted groups, heights, point attributes...) say where each one goes, and the "
                          "export writes the printer's own material changes",
         "attr_material": "Point Lattice: the point attribute that holds each point's material "
                          "number (0 = the first material; rounded). A strut prints in the "
@@ -493,7 +470,20 @@ TIPS = {
         "mask": "Where the effect works: everywhere, or only where a painted group, an "
                 "attribute, an object's distance, a height range or some layers say so",
         "mask_name": "The vertex group or attribute of the model that says where the effect "
-                     "works (1 = full effect, 0 = none)",
+                     "works (a group: 1 = full effect, 0 = none; an attribute: its highest "
+                     "value = full, its lowest = none, see Auto Range)",
+        "attr_auto": "Spread the attribute's own lowest..highest value (over the points the "
+                     "effect acts on; on a Point Lattice the lattice points) to weight 0..1. "
+                     "Off: set From / To yourself, e.g. the same mapping for several models",
+        "attr_lo": "The attribute value that counts as weight 0 (lower values too)",
+        "attr_hi": "The attribute value that counts as weight 1 (higher values too). From above "
+                   "To turns the mapping round",
+        "amount_lo": "Flow, speed or width multiplier where the weight is 0 (1.0 = unchanged). "
+                     "With the value at 1 below, the weight spreads between the two, e.g. "
+                     "x0.6 at the lowest attribute value to x1.4 at the highest",
+        "dwell_scaled": "The dwell grows with the weight: the full Dwell at weight 1, less "
+                        "where the weight is lower (set the Threshold to 0 to dwell at every "
+                        "point). Off: the same dwell wherever the weight reaches the Threshold",
         "invert": "Swap where and where not: the effect works where the weight is low",
         "strength": "How strongly the effect works overall (1.0 = fully, 0 = off)",
         "remap_lo": "Weights at or below this count as 0 (no effect): cuts off faint painting",

@@ -152,6 +152,11 @@ def label(s):
     return f"{s.key}  {what}" if s.loaded else f"{s.key}  (empty)"
 
 
+def short(s):
+    """A few letters for the slot table: the type (PLA, PETG-CF...)."""
+    return (s.type or s.name or "?").replace("_", "-")[:6]
+
+
 def filament_id(g, s):
     """The slot's Bambu preset id, or the generic one of its type."""
     if s.filament_id:

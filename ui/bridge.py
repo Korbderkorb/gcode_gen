@@ -229,127 +229,6 @@ def _floats(text):
     return out
 
 
-# Point Lattice: attribute -> setting mappings (0.17, core/remap.py)
-MAP_TARGETS = (("FLOW", "map_flow", "attr_flow", "Flow"),
-               ("SPEED", "map_speed", "attr_speed", "Speed"),
-               ("PAUSE", "map_pause", "attr_pause", "Dwell"),
-               ("MATERIAL", "map_material", "attr_material", "Material"))
-OUT_DEFAULTS = {"FLOW": (0.6, 1.4), "SPEED": (0.6, 1.4), "PAUSE": (0.0, 1500.0)}
-
-
-def _value_ramp(r):
-    """Black (lowest) to white (highest), straight."""
-    r.color_mode = 'RGB'
-    r.interpolation = 'LINEAR'
-    els = r.elements
-    while len(els) > 2:
-        els.remove(els[len(els) - 1])
-    els[0].position, els[0].color = 0.0, (0.0, 0.0, 0.0, 1.0)
-    els[1].position, els[1].color = 1.0, (1.0, 1.0, 1.0, 1.0)
-
-
-def _material_ramp(g, r, force=False):
-    """One marker per material, evenly spread, in the materials' colours
-    (left to right = material 0, 1, 2...). Only when the count differs,
-    unless force. Returns True when it changed the ramp."""
-    n = max(len(g.materials), 1)
-    els = r.elements
-    if not force and len(els) == n:
-        return False
-    r.interpolation = 'CONSTANT'
-    while len(els) > 1:
-        els.remove(els[len(els) - 1])
-    els[0].position = 0.0
-    for k in range(1, n):
-        els.new(k / n)
-    recolour_ramp(g, r)
-    return True
-
-
-def recolour_ramp(g, r):
-    mats = list(g.materials)
-    if not mats:
-        return
-    for k, el in enumerate(sorted(r.elements, key=lambda e: e.position)):
-        c = tuple(mats[k % len(mats)].colour) + (1.0,)
-        if any(abs(a - b) > 1e-4 for a, b in zip(el.color, c)):
-            el.color = c
-
-
-def recolour_material_markers(g):
-    mp = g.map_material
-    if mp.ramp is not None and mp.ramp.color_ramp is not None:
-        recolour_ramp(g, mp.ramp.color_ramp)
-
-
-def ensure_point_maps(g, reset=None):
-    """Every mapping has its ramp (a hidden texture) and its output range.
-    reset = a target: back to the default curve / markers."""
-    for target, key, _a, label in MAP_TARGETS:
-        mp = getattr(g, key)
-        if mp.ramp is None or reset == target:
-            tex = mp.ramp or bpy.data.textures.new(f".GCG {label} Curve", 'BLEND')
-            tex.use_color_ramp = True
-            tex.use_fake_user = True
-            if mp.ramp is None:
-                mp.ramp = tex
-            if target == "MATERIAL":
-                _material_ramp(g, tex.color_ramp, True)
-            else:
-                _value_ramp(tex.color_ramp)
-        if not mp.ready:
-            if target in OUT_DEFAULTS:
-                mp.out_lo, mp.out_hi = OUT_DEFAULTS[target]
-            mp.ready = True
-
-
-def sync_material_markers(g):
-    """After materials were added or removed: one marker per material."""
-    mp = g.map_material
-    if mp.ramp is None:
-        ensure_point_maps(g)
-    elif mp.ramp.color_ramp is not None:
-        _material_ramp(g, mp.ramp.color_ramp)
-        recolour_ramp(g, mp.ramp.color_ramp)
-
-
-def ramp_lut(r, n=256):
-    """The ramp sampled into a lookup table, grey value (mean of R, G, B)."""
-    if r is None:
-        return None
-    return [sum(r.evaluate(i / (n - 1))[:3]) / 3.0 for i in range(n)]
-
-
-def point_map_dicts(scene):
-    """The Point Lattice's attribute mappings as effect dicts (type
-    POINTMAP), run before the effect stack (core.effects.point_map)."""
-    g = scene.gcg
-    if g.mode != "WIRE_LATTICE":
-        return []
-    out = []
-    for target, key, akey, _label in MAP_TARGETS:
-        mp, name = getattr(g, key), getattr(g, akey)
-        if target == "MATERIAL" and not (g.use_materials and len(g.materials) > 1):
-            continue
-        if not mp.use or not name:
-            continue
-        d = {"type": "POINTMAP", "enabled": True, "uid": "map:" + target, "target": target,
-             "mask": "ATTRIBUTE", "mask_name": name, "pattern": "CONSTANT", "direction": "",
-             "auto": mp.auto, "lo": mp.lo, "hi": mp.hi, "out_lo": mp.out_lo,
-             "out_hi": mp.out_hi, "direct": mp.direct}
-        r = mp.ramp.color_ramp if mp.ramp is not None else None
-        if target == "MATERIAL":
-            n = len(g.materials)
-            pos = sorted(el.position for el in r.elements) if r is not None \
-                else [k / n for k in range(n)]
-            d["positions"] = pos
-            d["labels"] = [k % n for k in range(len(pos))]
-        else:
-            d["lut"] = ramp_lut(r)
-        out.append(d)
-    return out
-
-
 def point_attribute_names(obj, dg=None):
     """Numeric point attributes of a point cloud, of Geometry Nodes points
     on a mesh, or of a mesh's vertices (for the pickers)."""
@@ -405,6 +284,10 @@ def effect_dicts(scene, only_enabled=True):
             "features": ({F[f] for f in e.features} | ({F["BOTTOM"]} if e.type == "MATERIAL"
                                                        and "SOLID" in e.features else set())),
             "material": e.material,
+            # 0.18: an Attribute's input range, the value at weight 0, dwell by weight
+            "attr_auto": e.attr_auto, "attr_lo": e.attr_lo, "attr_hi": e.attr_hi,
+            "amount_lo": e.amount_lo if e.type in ("FLOW", "SPEED", "WIDTH") else 1.0,
+            "dwell_scaled": e.dwell_scaled,
         }
         if e.attractor is not None:
             d["attractor"] = tuple(np.array(e.attractor.matrix_world.translation) * k)
@@ -1098,18 +981,25 @@ def _sample_into(ch, src, sample, need_vg, need_at, need_n, need_img, scene):
 
 def _sample_by_index(ch, scene, si, need_vg, need_at, need_n, need_img):
     """Channels for a lattice path: each path point takes the value of the
-    source point it stands on (si; -1 = a lift or duplicate point: 0)."""
+    source point it stands on (si; -1 = a lift or duplicate point: the value
+    of the lattice point before it)."""
     n = len(si)
     obj = scene.gcg.source
     msgs = []
+    # the lattice point each path point belongs to (carried over lift points)
+    idx = np.where(si >= 0, np.arange(n), -1)
+    np.maximum.accumulate(idx, out=idx)
+    first = int(np.argmax(si >= 0)) if (si >= 0).any() else -1
+    idx = np.where(idx < 0, first, idx)
+    held = si[np.maximum(idx, 0)] if first >= 0 else si
 
     def take(arr):
         arr = np.asarray(arr, float)
-        ok = (si >= 0) & (si < len(arr))
-        if (si >= len(arr)).any():
+        ok = (held >= 0) & (held < len(arr))
+        if (held >= len(arr)).any():
             msgs.append("The source has fewer points than when it was sliced: slice again")
         out = np.zeros((n,) + arr.shape[1:])
-        out[ok] = arr[si[ok]]
+        out[ok] = arr[held[ok]]
         return out
 
     if obj is None:
@@ -1173,13 +1063,12 @@ def drop_channels(prefix=None):
 def apply_effects(scene):
     if state.BASE is None:
         return None
-    eds = point_map_dicts(scene) + effect_dicts(scene)
+    eds = effect_dicts(scene)
     ensure_channels(scene, eds)
     rep = {}
     # openings move dry at travel speed (also after reopening a file)
     state.BASE.meta["travel_speed"] = float(scene.gcg.travel_speed)
     state.RESULT = fx.apply(state.BASE, eds, state.CHANNELS, rep, zhop=scene.gcg.zhop)
-    state.POINT_MAPS = rep.get("point_maps", {})
     state.SLICE_INFO["moved"] = rep.get("moved", 0.0)
     state.SLICE_INFO["openings"] = {k: rep[k] for k in ("opened_mm", "bridged_mm",
                                                         "support_opened_mm") if k in rep}
@@ -1205,6 +1094,100 @@ def active_mask(scene, sample=True):
             return None
     m = fx.mask(e, state.BASE, state.CHANNELS)
     return np.clip(m, 0, 1)
+
+
+def _source_key(e):
+    """Effects with the same key read the same values (their graphs share an axis)."""
+    m = e["mask"]
+    if m in ("VGROUP", "ATTRIBUTE"):
+        return (m, e["mask_name"])
+    if m == "HEIGHT":
+        return (m, round(e["z_from"], 4), round(e["z_to"], 4))
+    if m == "ATTRACTOR":
+        return (m, e.get("attractor"), e["radius"], e["falloff"], e["attractor_3d"])
+    if m == "LAYERS":
+        return (m, e["layer_from"], e["layer_to"])
+    return (m, e["uid"])
+
+
+def where_graph(scene, index):
+    """What the Where graph of effect `index` shows (0.18), or None when its
+    values are not sampled yet. Never reads the source (panel draw).
+    {values: raw values of the points in scope, lo / hi: the input range
+    (the x axis), share: part of the points with weight > 0.01,
+    curve: weight (x strength) over 128 steps of lo..hi, bands: material per
+    step from every Material effect on the same source (stack order, later
+    wins; None = not changed), lines: [(x 0..1, rgba)]}."""
+    g = scene.gcg
+    if state.BASE is None or not (0 <= index < len(g.effects)):
+        return None
+    eds = effect_dicts(scene, only_enabled=False)
+    e = eds[index]
+    if e["mask"] == "ALL":
+        return None
+    if e["mask"] in ("VGROUP", "ATTRIBUTE"):
+        key = ("vg:" if e["mask"] == "VGROUP" else "at:") + e["mask_name"]
+        if key not in state.CHANNELS:
+            return None
+    base, ch = state.BASE, state.CHANNELS
+    raw, _t, w, ok = fx.where(e, base, ch)
+    lo, hi = fx.source_range(e, base, raw)
+    sel = ok & np.isfinite(raw)
+    si = base.meta.get("source_index") if base.meta else None
+    if si is not None and len(si) == len(raw):
+        sel &= np.asarray(si) >= 0
+    vals = raw[sel]
+    st = float(e["strength"])
+    share = float(((w * st) > 0.01)[sel].mean()) if sel.any() else 0.0
+    a, b = (lo, hi) if hi > lo else (lo - 0.5, lo + 0.5)
+    xs = np.linspace(a, b, 128)
+    from ..core.remap import normalise
+
+    def weight(d, x):
+        lo_, hi_ = fx.source_range(d, base, raw) if d["mask"] == "ATTRIBUTE" else (0.0, 1.0)
+        t = normalise(x, lo_, hi_) if d["mask"] == "ATTRIBUTE" else np.clip(x, 0, 1)
+        return fx.shape(d, t) * float(d["strength"])
+
+    out = {"values": vals, "lo": lo, "hi": hi, "share": share, "lines": [],
+           "curve": weight(e, xs), "bands": None, "x": xs}
+    mats = list(g.materials)
+    span = max(b - a, 1e-12)
+    if e["type"] == "MATERIAL":
+        key = _source_key(e)
+        band = [None] * len(xs)
+        for d in eds:
+            if d["type"] != "MATERIAL" or not d["enabled"] and d is not e:
+                continue
+            if _source_key(d) != key or d["pattern"] != "CONSTANT":
+                continue
+            hit = weight(d, xs) >= float(d["threshold"]) - 1e-9
+            for k in np.nonzero(hit)[0]:
+                band[k] = int(d["material"])
+        out["bands"] = band
+        for k in range(1, len(xs)):
+            if band[k] != band[k - 1]:
+                mi = band[k] if band[k] is not None else band[k - 1]
+                c = tuple(mats[mi].colour) + (1.0,) if mi is not None and mi < len(mats) \
+                    else (0.9, 0.9, 0.9, 1.0)
+                out["lines"].append(((k - 0.5) / (len(xs) - 1), c))
+    else:
+        c = (0.92, 0.92, 0.92, 1.0)
+        if e["type"] in ("PAUSE", "OPEN"):
+            thr = float(e["threshold"])
+            hit = out["curve"] >= thr
+            for k in range(1, len(xs)):
+                if hit[k] != hit[k - 1]:
+                    out["lines"].append(((k - 0.5) / (len(xs) - 1), c))
+        else:
+            # where the weight starts to rise and where it is full
+            cv = out["curve"]
+            top = float(cv.max()) if len(cv) else 0.0
+            for k in range(1, len(xs)):
+                for level in (1e-3, top - 1e-3):
+                    if (cv[k - 1] < level) != (cv[k] < level) and 0 < level < top:
+                        out["lines"].append(((k - 0.5) / (len(xs) - 1), (0.6, 0.6, 0.62, 1.0)))
+    out["span"] = (a, a + span)
+    return out
 
 
 def _collection(scene):

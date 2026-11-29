@@ -91,6 +91,17 @@ def picture(layout, context, pic, fraction=1.0):
     row.template_icon(icon_value=pic, scale=max(room / (20 * ui) - 0.35, 3.0))
 
 
+def wide_picture(layout, context, pics):
+    """Pictures side by side across the sidebar, touching: one wide picture
+    cut into square pieces (a single icon is always drawn square)."""
+    ui = context.preferences.system.ui_scale or 1.0
+    room = context.region.width - 44 * ui
+    row = layout.row(align=True)
+    row.alignment = 'CENTER'
+    for pic in pics:
+        row.template_icon(icon_value=pic, scale=max(room / len(pics) / (20 * ui) - 0.1, 2.0))
+
+
 def num(n):
     """Icon: the numbered marker n (as drawn in the mode sketch)."""
     return graphs.icon(f"num {n}", lambda: graphs.badge(str(n), graphs.MARK))
@@ -380,27 +391,24 @@ class GCG_PT_filament(Sub, bpy.types.Panel):
         r.label(text=f"AMS slot {g.filament_slot}" if g.filament_slot else "No AMS slot",
                 icon='PACKAGE')
         r.operator("gcg.use_slot", text="From Slot", icon='VIEWZOOM').target = "FILAMENT"
-        _split(lay)
-        lay.prop(g, "filament")
-        col = lay.column(align=True)
-        col.prop(g, "nozzle_temp", text="Nozzle °C")
-        col.prop(g, "nozzle_temp_first", text="First Layer")
-        col = lay.column(align=True)
-        col.prop(g, "bed_temp", text="Bed °C")
-        col.prop(g, "bed_temp_first", text="First Layer")
+        r = lay.row(align=True)
+        r.prop(g, "filament", text="")
+        r.prop(g, "filament_colour", text="")
+        grid = lay.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.prop(g, "nozzle_temp", text="Nozzle")
+        grid.prop(g, "nozzle_temp_first", text="1st Layer")
+        grid.prop(g, "bed_temp", text="Bed")
+        grid.prop(g, "bed_temp_first", text="1st Layer")
+        grid.prop(g, "fan_speed", text="Fan")
+        grid.prop(g, "fan_first_layer", text="1st Layer")
         if len(g.heaters):
             col = lay.column(align=True)
             for h in g.heaters:
-                col.prop(h, "temp", text=f"{h.label} °C")
-            col.label(text="0 °C = not heated", icon='INFO')
-        col = lay.column(align=True)
-        col.prop(g, "fan_speed")
-        col.prop(g, "fan_first_layer")
-        col = lay.column(align=True)
-        col.prop(g, "filament_diameter")
-        col.prop(g, "filament_density")
-        col.prop(g, "max_volumetric")
-        lay.prop(g, "filament_colour")
+                col.prop(h, "temp", text=f"{h.label} °C (0 = off)")
+        grid = lay.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.prop(g, "filament_diameter", text="Ø")
+        grid.prop(g, "filament_density", text="g/cm³")
+        lay.prop(g, "max_volumetric")
 
 
 class GCG_PT_ams(Sub, bpy.types.Panel):
@@ -412,6 +420,11 @@ class GCG_PT_ams(Sub, bpy.types.Panel):
     bl_parent_id = "GCG_PT_printer"
     bl_options = {'DEFAULT_CLOSED'}
 
+    def draw_header_preset(self, context):
+        r = self.layout.row(align=True)
+        r.operator("gcg.ams_info", text="", icon='INFO', emboss=False)
+        r.operator("gcg.printer_duplicate", text="", icon='DUPLICATE', emboss=False)
+
     def draw(self, context):
         from . import ams
         g = context.scene.gcg
@@ -419,66 +432,38 @@ class GCG_PT_ams(Sub, bpy.types.Panel):
         if not len(g.ams_slots):
             lay.operator("gcg.ams_load", icon='ADD')
             return
-        p = printers.get(g.printer_slug)
-        lay.label(text=f"Loaded in: {p['label']}", icon='DISK_DRIVE')
-        lay.prop(g, "ams_units")
+        r = lay.row(align=True)
+        r.label(text=printers.get(g.printer_slug)["label"], icon='DISK_DRIVE')
+        r.prop(g, "ams_units", text="Units")
         nz = ams.nozzle_count(g)
         names = printers.tool_setup(g.printer_slug).get("names") or []
-        bambu = p.get("firmware") == "bambu"
-        cur, col = None, None
+        units = {}
         for s in g.ams_slots:
-            unit = "EXT" if s.key.startswith("EXT") else s.key[0]
-            if unit != cur:
-                cur = unit
-                box = lay.box()
-                hr = box.row(align=True)
-                if unit == "EXT":
-                    hr.label(text="External spool" + ("s" if nz > 1 else ""), icon='DOT')
+            units.setdefault("EXT" if s.key.startswith("EXT") else s.key[0], []).append(s)
+        ui = context.preferences.system.ui_scale or 1.0
+        wide = (context.region.width - 70 * ui) / 4 > 95 * ui    # room for the type's name
+        col = lay.column(align=True)
+        for unit, slots in units.items():
+            row = col.row(align=True)
+            head = row.row(align=True)
+            head.ui_units_x = 1.3
+            head.label(text="E" if unit == "EXT" else unit)
+            for s in slots:
+                cell = row.row(align=True)
+                if s.loaded:
+                    cell.prop(s, "loaded", text=ams.short(s) if wide else "", toggle=True,
+                              icon_value=mat_swatch(s.colour))
                 else:
-                    hr.label(text=f"AMS {unit}", icon='PACKAGE')
-                    if nz > 1:
-                        u = ams.UNITS.index(unit)
-                        hr.prop(g, "ams_nozzle", index=u, text="Nozzle")
-                        n_ = int(g.ams_nozzle[u])
-                        hr.label(text=names[n_] if n_ < len(names) else "")
-                col = box.column(align=True)
-            r = col.row(align=True)
-            r.prop(s, "show", text="", icon='TRIA_DOWN' if s.show else 'TRIA_RIGHT', emboss=False)
-            if s.loaded:
-                r.label(text=s.key, icon_value=mat_swatch(s.colour))
-                r.label(text=s.name or s.preset or props.FILAMENT_LABELS.get(s.type, s.type))
-            else:
-                r.label(text=s.key, icon='BLANK1')
-                r.label(text="empty")
-            r.prop(s, "loaded", text="")
-            if not s.show:
-                continue
-            b = col.box()
-            _split(b)
-            if bambu:
-                rr = b.row(align=True)
-                rr.label(text=s.preset or "no preset", icon='PRESET')
-                rr.operator("gcg.ams_preset", text="Preset", icon='VIEWZOOM').slot = s.key
-            b.prop(s, "name")
-            b.prop(s, "type")
-            b.prop(s, "colour")
-            c = b.column(align=True)
-            c.prop(s, "nozzle_temp")
-            c.prop(s, "nozzle_temp_first")
-            c = b.column(align=True)
-            c.prop(s, "bed_temp")
-            c.prop(s, "bed_temp_first")
-            c = b.column(align=True)
-            c.prop(s, "flow")
-            c.prop(s, "max_volumetric")
-            c.prop(s, "density")
-            if bambu:
-                b.prop(s, "filament_id")
-        if bambu:
-            col = lay.column(align=True)
-            for j, line in enumerate(_wrap_text(ams.explain(), 36)):
-                col.label(text=line, icon='INFO' if j == 0 else 'BLANK1')
-        lay.operator("gcg.printer_duplicate", text="Same Model, Other AMS: Duplicate", icon='DUPLICATE')
+                    cell.prop(s, "loaded", text="—" if wide else "", toggle=True, icon='BLANK1')
+                cell.operator("gcg.ams_slot", text="", icon='PREFERENCES').slot = s.key
+            for _ in range(4 - len(slots)):
+                row.label(text="")
+            if nz > 1 and unit != "EXT":
+                u = ams.UNITS.index(unit)
+                n_ = int(g.ams_nozzle[u])
+                sub = row.row(align=True)
+                sub.ui_units_x = 1.6
+                sub.prop(g, "ams_nozzle", index=u, text=(names[n_] if n_ < len(names) else str(n_))[:1])
 
 
 # ------------------------------------------------------------------ 2 Analyze
@@ -650,7 +635,7 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             marked(col, 3, g, "clearance")
             marked(col, 4, g, "dwell_ms")
             col.prop(g, "strand_width")
-            col.label(text="Attributes: Point Attributes below",
+            col.label(text="Point attributes: 5 Modify Path, Where",
                       icon='OUTLINER_DATA_POINTCLOUD')
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
@@ -674,101 +659,6 @@ def _num3(v):
     if a >= 1000 or (0 < a < 0.01):
         return f"{v:.3g}"
     return f"{v:.3f}".rstrip("0").rstrip(".") if a < 10 else f"{v:.1f}"
-
-
-class GCG_PT_points(Sub, bpy.types.Panel):
-    """Point Lattice: the model's point attributes drive the print. Each setting reads one
-    attribute, spreads its values over a curve (black = lowest, white = highest) and maps
-    them to a range of flow, speed or dwell; materials by the ramp's markers"""
-    bl_label = "Point Attributes"
-    bl_parent_id = "GCG_PT_settings"
-    glyph = "DENSITY"
-
-    @classmethod
-    def poll(cls, context):
-        return context.scene.gcg.mode == "WIRE_LATTICE"
-
-    def draw(self, context):
-        from ..core import remap
-        g = context.scene.gcg
-        lay = self.layout
-        names = state.POINT_ATTRS or []
-        if names:
-            lay.label(text="On the points: " + ", ".join(names[:6]) + (" ..." if len(names) > 6 else ""),
-                      icon='OUTLINER_DATA_POINTCLOUD')
-        else:
-            lay.label(text="No point attributes found (slice first)", icon='INFO')
-        units = {"FLOW": "×", "SPEED": "×", "PAUSE": "ms"}
-        for target, key, akey, label in bridge.MAP_TARGETS:
-            mp = getattr(g, key)
-            name = getattr(g, akey)
-            box = lay.box()
-            head = box.row(align=True)
-            if target == "MATERIAL" and not (g.use_materials and len(g.materials) > 1):
-                head.label(text="Material", icon='MATERIAL')
-                box.label(text="Turn on Materials with 2 or more to pick them here",
-                          icon='INFO')
-                continue
-            head.prop(mp, "use", text="")
-            head.label(text=label)
-            sub = head.row(align=True)
-            sub.active = mp.use
-            sub.prop(g, akey, text="")
-            sub.operator("gcg.point_attribute_pick", text="", icon='VIEWZOOM').target = target
-            if not mp.use:
-                continue
-            if not name:
-                box.label(text="Name an attribute", icon='INFO')
-                continue
-            info = state.POINT_MAPS.get(target)
-            lo = hi = None
-            if info is None:
-                box.label(text="Slice to read the values", icon='INFO')
-            elif info.get("missing"):
-                box.label(text=f"'{name}' is not on the points", icon='ERROR')
-            else:
-                lo, hi = info["lo"], info["hi"]
-                box.label(text=f"{_num3(info['min'])} to {_num3(info['max'])} on "
-                               f"{info['n']:,} points")
-                vals = info.get("values")
-                if vals is not None and len(vals):
-                    span = (min(lo, hi), max(lo, hi))
-                    k_ = f"pmap {target} {name} {info['n']} {info['min']:.6g} {info['max']:.6g} {lo:.6g} {hi:.6g}"
-                    picture(box, context, graphs.icon(k_, lambda v=vals, s_=span: graphs.histogram(
-                        v, s_[0] - 1e-9, s_[1] + 1e-9, graphs.COLOURS["SETTINGS"], bins=40)), 0.6)
-            r = box.row(align=True)
-            r.prop(mp, "auto")
-            if not mp.auto:
-                r = box.row(align=True)
-                r.prop(mp, "lo")
-                r.prop(mp, "hi")
-                lo, hi = mp.lo, mp.hi
-            if target == "MATERIAL":
-                box.prop(mp, "direct")
-                if mp.direct:
-                    continue
-            if mp.ramp is not None:
-                box.template_color_ramp(mp.ramp, "color_ramp", expand=False)
-            box.operator("gcg.point_map_reset", text="Reset Curve" if target != "MATERIAL"
-                         else f"One Marker per Material ({len(g.materials)})",
-                         icon='LOOP_BACK').target = target
-            if target != "MATERIAL":
-                r = box.row(align=True)
-                r.prop(mp, "out_lo", text=f"Black {units[target]}")
-                r.prop(mp, "out_hi", text=f"White {units[target]}")
-                continue
-            # which values print in which material
-            if mp.ramp is not None and lo is not None:
-                els = sorted(mp.ramp.color_ramp.elements, key=lambda e: e.position)
-                pos = [e.position for e in els]
-                n = len(g.materials)
-                labels = [k % n for k in range(len(pos))]
-                col = box.column(align=True)
-                for va, vb, mi, nm in remap.describe(pos, labels, lo, hi, [m.name for m in g.materials]):
-                    row = col.row(align=True)
-                    row.label(text=f"{_num3(va)} to {_num3(vb)}",
-                              icon_value=mat_swatch(g.materials[mi].colour))
-                    row.label(text=f"{mi}  {nm}")
 
 
 class GCG_UL_materials(bpy.types.UIList):
@@ -864,9 +754,6 @@ class GCG_PT_materials(Sub, bpy.types.Panel):
         r.operator("gcg.material_effect", text="Where Painted", icon='GROUP_VERTEX').preset = "MATERIAL_GROUP"
         r.operator("gcg.material_effect", text="By Height", icon='SORTSIZE').preset = "MATERIAL_HEIGHT"
         box.label(text=f"{n_eff} Material effect(s) in 5 Modify Path", icon='MODIFIER')
-        if g.mode == "WIRE_LATTICE":
-            box.label(text=f"Lattice: attribute '{g.attr_material}' (Point Attributes)",
-                      icon='OUTLINER_DATA_POINTCLOUD')
         r = box.row(align=True)
         r.prop(g, "support_material", text="Support")
         sm = g.support_material
@@ -1387,6 +1274,10 @@ class GCG_UL_effects(bpy.types.UIList):
         row.prop(item, "name", text="", emboss=False, icon=ic)
         if item.mask in ("VGROUP", "ATTRIBUTE") and item.mask_name:
             row.label(text=item.mask_name, icon='GROUP_VERTEX' if item.mask == "VGROUP" else 'SPREADSHEET')
+        if item.type == "MATERIAL":
+            mats = context.scene.gcg.materials
+            if item.material < len(mats):
+                row.label(text="", icon_value=mat_swatch(mats[item.material].colour))
 
 
 class GCG_MT_add_effect(bpy.types.Menu):
@@ -1436,6 +1327,45 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             box.label(text=f"{len(obj.modifiers)} modifier(s) on the toolpath are exported",
                       icon='CHECKMARK')
 
+    def _where_graph(self, context, lay, g, e):
+        """The Where's values (histogram over the input range) with the weight curve, or
+        for Material effects the material each value prints in (0.18)."""
+        key = ("where", state.VERSION, len(state.CHANNELS), g.effect_index,
+               str(sorted((k, str(v)) for k, v in bridge.effect_dicts(context.scene, False)[
+                   g.effect_index].items())),
+               tuple(tuple(round(c, 3) for c in m.colour) for m in g.materials),
+               tuple((x.type, x.enabled, x.material, round(x.threshold, 4), x.mask, x.mask_name)
+                     for x in g.effects))
+        key = "where " + str(hash(key))
+        hit = _MASKS.get(key)
+        if hit is None:
+            try:
+                info = bridge.where_graph(context.scene, g.effect_index)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                info = None
+            if info is None:
+                if e.mask in ("VGROUP", "ATTRIBUTE") and state.BASE is not None:
+                    lay.label(text="Values not sampled yet: Refresh", icon='INFO')
+                return
+            mats = [tuple(m.colour) for m in g.materials]
+            img = graphs.where_graph(info, mats, w=256, h=128)
+            pic = [graphs.icon(key + " L", lambda: img[:, :128].copy()),
+                   graphs.icon(key + " R", lambda: img[:, 128:].copy())]
+            lo, hi = info["lo"], info["hi"]
+            cap = f"{info['share'] * 100:.0f}% of points"
+            if e.mask == "ATTRIBUTE":
+                cap = f"{_num3(lo)} … {_num3(hi)}  ·  " + cap
+            hit = (pic, cap)
+            _MASKS.clear()
+            _MASKS[key] = hit
+        wide_picture(lay, context, hit[0])
+        r = lay.row()
+        r.alignment = 'CENTER'
+        r.scale_y = 0.7
+        r.label(text=hit[1])
+
     def _effect(self, context, lay, g, e):
         box = lay.box()
         _split(box)
@@ -1453,10 +1383,17 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             op = row.operator("gcg.paint_group", text="", icon='BRUSH_DATA')
             op.index = g.effect_index
         elif e.mask == "ATTRIBUTE":
-            if src is not None and src.type in ('MESH', 'POINTCLOUD'):
-                col.prop_search(e, "mask_name", src.data, "attributes", text="Attribute")
+            row = col.row(align=True)
+            if src is not None and src.type in ('MESH', 'POINTCLOUD') and g.mode != "WIRE_LATTICE":
+                row.prop_search(e, "mask_name", src.data, "attributes", text="Attribute")
             else:
-                col.prop(e, "mask_name", text="Attribute")
+                row.prop(e, "mask_name", text="Attribute")
+            row.operator("gcg.point_attribute_pick", text="", icon='VIEWZOOM').index = g.effect_index
+            r = col.row(align=True)
+            r.prop(e, "attr_auto", toggle=True)
+            if not e.attr_auto:
+                r.prop(e, "attr_lo")
+                r.prop(e, "attr_hi")
         elif e.mask == "ATTRACTOR":
             col.prop(e, "attractor")
             col.prop(e, "radius")
@@ -1472,13 +1409,18 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             _texture_ui(col, e)
         if e.mask != "ALL":
             sub = box.column(align=True)
-            sub.prop(e, "remap_lo")
-            sub.prop(e, "remap_hi")
-            sub.prop(e, "gamma")
-            sub.prop(e, "invert")
+            r = sub.row(align=True)
+            r.prop(e, "remap_lo")
+            r.prop(e, "remap_hi")
+            r = sub.row(align=True)
+            r.prop(e, "gamma")
+            r.prop(e, "invert", toggle=True)
+            self._where_graph(context, box, g, e)
         box.prop(e, "strength")
-        hd = box.column(heading="Acts On")
-        hd.prop(e, "features")
+        box.label(text="Acts On")
+        grid = box.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.use_property_split = False
+        grid.prop(e, "features", expand=True)
         # -- what
         col = box.column(align=True)
         t = e.type
@@ -1495,12 +1437,19 @@ class GCG_PT_modify(Step, bpy.types.Panel):
                 r.prop(e, "material", text="Material")
                 r.label(text="not in Materials", icon='ERROR')
             col.prop(e, "threshold", text="Where Weight Above")
+            if e.mask != "ALL":
+                col.operator("gcg.material_next", icon='ADD')
             if not g.use_materials:
                 box.label(text="Turn on Slice Settings > Materials", icon='INFO')
         p = e.pattern
         amount_name = {"DISPLACE": "Distance (mm)", "ZOFFSET": "Height (mm)", "FLOW": "Flow at 1",
                        "SPEED": "Speed at 1", "WIDTH": "Width at 1", "PAUSE": "Dwell (ms)"}.get(t)
-        if amount_name:
+        if amount_name and t in ("FLOW", "SPEED", "WIDTH") and e.mask != "ALL":
+            r = col.row(align=True)
+            r.use_property_split = False
+            r.prop(e, "amount_lo", text=amount_name.replace(" at 1", " at 0"))
+            r.prop(e, "amount", text="at 1")
+        elif amount_name:
             col.prop(e, "amount", text=amount_name)
         if t == "DISPLACE":
             col.prop(e, "direction")
@@ -1544,6 +1493,7 @@ class GCG_PT_modify(Step, bpy.types.Panel):
             _texture_ui(col, e)
         if t == "PAUSE":
             col.prop(e, "threshold")
+            col.prop(e, "dwell_scaled")
             col.prop(e, "min_gap")
             col.prop(e, "confirm")
         if t == "SMOOTH":
@@ -1576,25 +1526,6 @@ class GCG_PT_modify(Step, bpy.types.Panel):
                  "phase": e.phase * 57.2958, "cell_angle": e.cell_angle}
             key = "pat " + str(sorted(d.items()))
             pics.append((graphs.icon(key, lambda: graphs.pattern_curve(profile_curve(d))), "Pattern"))
-        if state.BASE is not None and e.mask != "ALL":
-            key = (f"mask {state.VERSION} {e.uid} {e.mask} {e.mask_name} {e.remap_lo} "
-                   f"{e.remap_hi} {e.gamma} {e.invert} {e.radius} {e.strength}")
-            hit = _MASKS.get(key)
-            if hit is None:
-                try:
-                    m = bridge.active_mask(context.scene, sample=False)
-                except Exception:
-                    m = None
-                if m is not None:
-                    sel = m[m > 0] if (m > 0).any() else m
-                    hit = (sel, float((m > 0.01).mean()))
-                    _MASKS.clear()
-                    _MASKS[key] = hit
-            if hit is not None:
-                pics.append((graphs.icon(key, lambda: graphs.mask_hist(hit[0])),
-                             f"{hit[1] * 100:.0f}% of points"))
-            elif e.mask in ("VGROUP", "ATTRIBUTE"):
-                box.label(text="Weights not sampled yet: Refresh", icon='INFO')
         if pics:
             tiles(box, context, pics)
 
@@ -1755,7 +1686,7 @@ class GCG_PT_export(Step, bpy.types.Panel):
 
 
 CLASSES = (GCG_UL_effects, GCG_UL_materials, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament, GCG_PT_ams, GCG_PT_analyze,
-           GCG_PT_settings, GCG_PT_points, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
+           GCG_PT_settings, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
            GCG_PT_wire, GCG_PT_mix, GCG_PT_wire_density, GCG_PT_materials,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 

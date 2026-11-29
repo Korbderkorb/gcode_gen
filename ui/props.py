@@ -272,13 +272,19 @@ class GCG_Effect(bpy.types.PropertyGroup):
     mask: EnumProperty(name="Where", update=EFFECTS, items=[
         ("ALL", "Everywhere", "The whole path", "WORLD", 0),
         ("VGROUP", "Vertex Group", "Weights painted on the source mesh", "GROUP_VERTEX", 1),
-        ("ATTRIBUTE", "Attribute", "A float/color attribute of the source mesh (Geometry Nodes!)", "SPREADSHEET", 2),
+        ("ATTRIBUTE", "Attribute", "A point attribute of the model (point cloud, Geometry Nodes "
+                                   "points, mesh vertices) or a mesh attribute, in any range",
+         "SPREADSHEET", 2),
         ("ATTRACTOR", "Attractor", "Distance to an object", "FORCE_FORCE", 3),
         ("HEIGHT", "Height", "Ramp between two heights", "SORTSIZE", 4),
         ("LAYERS", "Layer Range", "Only some layers", "ALIGN_JUSTIFY", 5),
         ("TEXTURE", "Texture", "A Blender texture at each point", "TEXTURE", 6),
     ])
     mask_name: StringProperty(name="Name", update=EFFECTS)
+    # 0.18: an attribute's values in any range -> 0..1
+    attr_auto: BoolProperty(name="Auto Range", default=True, update=EFFECTS)
+    attr_lo: FloatProperty(name="From", default=0.0, update=EFFECTS)
+    attr_hi: FloatProperty(name="To", default=1.0, update=EFFECTS)
     invert: BoolProperty(name="Invert", update=EFFECTS)
     strength: FloatProperty(name="Strength", default=1.0, min=0.0, soft_max=1.0, update=EFFECTS)
     remap_lo: FloatProperty(name="Low", default=0.0, min=0.0, max=1.0, update=EFFECTS,
@@ -362,6 +368,8 @@ class GCG_Effect(bpy.types.PropertyGroup):
     tex_scale: FloatProperty(name="Texture Scale", default=0.05, min=1e-5, update=EFFECTS,
                              description="Texture coordinates per millimetre")
     threshold: FloatProperty(name="Threshold", default=0.5, min=0.0, max=1.0, update=EFFECTS)
+    amount_lo: FloatProperty(name="At 0", default=1.0, update=EFFECTS)
+    dwell_scaled: BoolProperty(name="Scale by Weight", default=False, update=EFFECTS)
     material: IntProperty(name="Material", default=1, min=0, max=63, update=EFFECTS)
     min_gap: FloatProperty(name="Min Gap", default=5.0, min=0.0, update=EFFECTS,
                            description="Minimum path length between two pauses (mm)")
@@ -379,44 +387,16 @@ def _material_type_update(self, context):
 
 
 def _material_update(self, context):
-    try:
-        from . import bridge
-        bridge.recolour_material_markers(context.scene.gcg)
-    except Exception:
-        pass
     live.request("stats")
 
 
 def _attr_update(self, context):
-    """A point attribute's name: Custom mode builds its path from it (slice
-    again); a Point Lattice only maps it onto the printed path (effects)."""
+    """A path attribute's name (Custom mode builds its path from it)."""
     live.request("slice" if self.mode == "CURVE" else "effects")
 
 
 def _mode_update(self, context):
-    if self.mode == "WIRE_LATTICE":
-        try:
-            from . import bridge
-            bridge.ensure_point_maps(self)
-        except Exception as e:  # never block a mode change
-            print("GCODE_GEN: point maps", e)
     live.request("slice")
-
-
-class GCG_PointMap(bpy.types.PropertyGroup):
-    """How one point attribute drives one print setting of a Point Lattice
-    (0.17): its input range, a curve (a colour ramp, black = lowest, white =
-    highest) and the output range; for materials the ramp's markers mark
-    where each material begins."""
-    use: BoolProperty(name="Use", default=True, update=EFFECTS)
-    auto: BoolProperty(name="Auto Range", default=True, update=EFFECTS)
-    lo: FloatProperty(name="From", default=0.0, update=EFFECTS)
-    hi: FloatProperty(name="To", default=1.0, update=EFFECTS)
-    out_lo: FloatProperty(name="Lowest", default=0.6, update=EFFECTS)
-    out_hi: FloatProperty(name="Highest", default=1.4, update=EFFECTS)
-    ramp: PointerProperty(name="Curve", type=bpy.types.Texture)
-    direct: BoolProperty(name="Values Are Material Numbers", default=False, update=EFFECTS)
-    ready: BoolProperty(default=False)
 
 
 class GCG_Material(bpy.types.PropertyGroup):
@@ -830,11 +810,6 @@ class GCG_Settings(bpy.types.PropertyGroup):
     ams_slots: CollectionProperty(type=GCG_AmsSlot)
     filament_slot: StringProperty(name="AMS Slot", default="")
     filament_id: StringProperty(name="Preset ID", default="", update=STATS)
-    # Point Lattice: attribute -> setting mappings (0.17)
-    map_flow: PointerProperty(type=GCG_PointMap)
-    map_speed: PointerProperty(type=GCG_PointMap)
-    map_pause: PointerProperty(type=GCG_PointMap)
-    map_material: PointerProperty(type=GCG_PointMap)
     material_order: EnumProperty(name="Order", update=STATS, items=[
         ("LAYER", "Per Layer", "Every layer prints material by material, the loaded one first: "
                                "the fewest changes (Shell and Solid)", "SORTSIZE", 0),
@@ -999,7 +974,7 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     standby_delta: FloatProperty(name="Standby", default=0.0, min=-300.0, max=0.0)
 
 
-CLASSES = (GCG_PointMap, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
+CLASSES = (GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
            GCG_PrinterEdit)
 
 

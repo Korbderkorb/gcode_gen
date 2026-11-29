@@ -39,9 +39,7 @@ ANALYSIS_MESH = None    # (verts in Blender units, tris, per-face overhang) for 
 # and the last idle-nozzle collision check (count, first point, points)
 MATERIAL_STATS = None
 IDLE_CHECK = None
-# Point Lattice attribute mappings (0.17): per target {min, max, lo, hi, n, values}
-POINT_MAPS = {}
-POINT_ATTRS = []    # the numeric point attributes of the lattice's source
+POINT_ATTRS = []    # the numeric point attributes of the lattice's source (pickers)
 
 
 def bump():
@@ -51,7 +49,7 @@ def bump():
 
 def clear():
     global BASE, CHANNELS, SAMPLE, RESULT, FINAL, SEG, EST, SLICE_INFO, SOURCE_SIG
-    global MATERIAL_STATS, IDLE_CHECK, POINT_MAPS
+    global MATERIAL_STATS, IDLE_CHECK
     BASE = None
     CHANNELS = {}
     SAMPLE = None
@@ -63,5 +61,4 @@ def clear():
     SOURCE_SIG = None
     MATERIAL_STATS = None
     IDLE_CHECK = None
-    POINT_MAPS = {}
     bump()
