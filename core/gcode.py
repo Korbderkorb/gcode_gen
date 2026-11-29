@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.15.1"
+VERSION = "0.15.2"
 
 
 def line_area(w, h):
@@ -446,6 +446,9 @@ class MultiMaterial:
             first_by_tool.setdefault(int(mats[j].get("tool", 0)), j)
         sx = dict(s, first_material=self.first, layer_count=nl,
                   first_layer_bbox=first_layer_bbox(tp, ox, oy), first_by_tool=first_by_tool,
+                  print_bbox=((float(tp.pos[pr, 0].min() - ox), float(tp.pos[pr, 1].min() - oy)),
+                              (float(tp.pos[pr, 0].max() - ox), float(tp.pos[pr, 1].max() - oy)))
+                  if pr.any() else None,
                   max_print_z=float(tp.pos[pr, 2].max()) if pr.any() else 0.0)
         self.base = toolchange.base_variables(self.setup, mats, sx,
                                               self.setup.get("model") or p["label"])
@@ -456,6 +459,7 @@ class MultiMaterial:
         self.retract = float(s.get("retract_length", 0.8))
         self.toolchange = toolchange
         self.started_from_template = False
+        self.used_tools = set()
 
     def start(self, fallback, bambu, sliced):
         """Start lines: the printer's multi-material start template where
@@ -485,9 +489,20 @@ class MultiMaterial:
 
     def change(self, prev, nxt, ctx):
         tool = int(self.mats[nxt].get("tool", 0))
-        ctx = dict(ctx, count=self.count,
+        old_tool = int(self.mats[prev].get("tool", 0)) if prev is not None else tool
+        # a nozzle switched away from stays retracted by the toolchange
+        # retraction (BambuStudio: R0 on its first use, then
+        # retract_length_toolchange; checked on a real H2D file)
+        back = tool != old_tool and tool in self.used_tools
+        rl = self.base.get("retract_length_toolchange")
+        ext = (self.setup.get("extruders") or list(range(self.setup["count"])))
+        e_ = ext[tool] if tool < len(ext) else tool
+        rlv = rl[e_] if isinstance(rl, list) and e_ < len(rl) else (rl[0] if isinstance(rl, list) and rl else rl)
+        ctx = dict(ctx, count=self.count, new_retracted=float(rlv or 0.0) if back else 0.0,
                    purge_mm3=self.toolchange.purge_volume(self.setup, self.mats, self.loaded,
                                                           prev, nxt, self.flush))
+        self.used_tools.add(old_tool)
+        self.used_tools.add(tool)
         lines, miss = self.toolchange.render_change(self.setup, self.base, self.mats, prev, nxt, ctx)
         self.missing |= {f"change: {m}" for m in miss}
         self.count += 1
@@ -798,7 +813,7 @@ def emit_standalone(tp, s, slug):
             warnings.append("The printer's templates used values GCODE GEN does not know "
                             f"(0 was used): {', '.join(sorted(M.missing)[:8])}")
         st_ = M.setup
-        if st_.get("source") != "sliced" and any(
+        if st_.get("source") != "sliced" and st_.get("dynamic_nozzles") and any(
                 "hotend" in (st_.get(k) or "") for k in ("change_gcode", "start_gcode")):
             # Bambu Studio 2.09+ templates: 'H' = the hotend, which Bambu Studio
             # sets to the nozzle id or -1 by a rule its source does not show

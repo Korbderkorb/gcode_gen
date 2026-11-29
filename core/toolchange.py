@@ -113,6 +113,7 @@ BUILTIN = {
                   "offsets": [[0.0, 0.0]] + [[25.0, 0.0]] * 6,
                   "idle": "lifted", "idle_lift": 5.0,
                   "names": ["Left"] + [f"Right {i}" for i in range(1, 7)],
+                  "dynamic_nozzles": True,
                   "switch_time": 5.0, "change_time": 30.0},
     # Bambu Studio 2.09 printers (model ids, sizes, times from its profiles)
     "bambu_x2d": {"kind": "dual", "count": 2, "style": "bambu", "source": "bambu_studio",
@@ -123,12 +124,12 @@ BUILTIN = {
     "bambu_h3c": {"kind": "changer", "count": 9, "style": "bambu", "source": "bambu_studio",
                   "profile": "Bambu Lab H3C 0.4 nozzle", "filament_changer": True,
                   "extruders": [0] * 9, "idle": "parked",
-                  "names": [f"Nozzle {i}" for i in range(1, 10)],
+                  "names": [f"Nozzle {i}" for i in range(1, 10)], "dynamic_nozzles": True,
                   "switch_time": 4.0, "change_time": 43.0},
     "bambu_p3c": {"kind": "changer", "count": 7, "style": "bambu", "source": "bambu_studio",
                   "profile": "Bambu Lab P3C 0.4 nozzle", "filament_changer": True,
                   "extruders": [0] * 7, "idle": "parked",
-                  "names": [f"Nozzle {i}" for i in range(1, 8)],
+                  "names": [f"Nozzle {i}" for i in range(1, 8)], "dynamic_nozzles": True,
                   "switch_time": 4.0, "change_time": 43.0},
     "bambu_a2l": dict(_BAMBU_SINGLE, profile="Bambu Lab A2L 0.4 nozzle", change_time=23.0),
     "prusa_xl": {"kind": "changer", "count": 5, "style": "prusa", "source": "prusa_slicer",
@@ -413,7 +414,8 @@ def extract_from_file(lines, project_json=None):
         if isinstance(ar, list) and len(ar) >= n_ext:
             areas = []
             for a in ar[:n_ext]:
-                xs = [float(p.split("x")[0]) for p in str(a).split(",") if "x" in p]
+                pts = a if isinstance(a, list) else str(a).split(",")
+                xs = [float(str(p).split("x")[0]) for p in pts if "x" in str(p)]
                 areas.append([min(xs), max(xs)] if xs else None)
             out["areas"] = areas
     elif change and out.get("style") == "bambu":
@@ -790,7 +792,7 @@ def base_variables(setup, mats, s, model=""):
         phys = pem[ext] if ext < len(pem) else ext
         if 0 <= phys < len(ff) and ff[phys] < 0:
             ff[phys] = int(mat)
-            fh[phys] = int(tool)
+            fh[phys] = hotend(setup, int(tool))
     v["first_filaments"] = ff
     v["first_non_support_filaments"] = list(ff)
     v["first_non_support_hotend"] = fh
@@ -807,11 +809,14 @@ def base_variables(setup, mats, s, model=""):
     v["initial_filament_id"] = first
     v["initial_no_support_nozzle_id"] = int(fm.get("tool", 0))
     v["initial_nozzle_id"] = int(fm.get("tool", 0))
-    v["initial_no_support_hotend"] = int(fm.get("tool", 0))
+    v["initial_no_support_hotend"] = hotend(setup, int(fm.get("tool", 0)))
     v["initial_no_support_extruder_id"] = int(fm.get("extruder", 0))
-    v["current_hotend"] = int(fm.get("tool", 0))
+    v["current_hotend"] = hotend(setup, int(fm.get("tool", 0)))
     v["current_nozzle_id"] = int(fm.get("tool", 0))
     v["current_filament_id"] = first
+    for i, (px, py) in enumerate(change_path(cfg, s.get("print_bbox")), 1):
+        v[f"travel_point_{i}_x"] = px
+        v[f"travel_point_{i}_y"] = py
     bb = s.get("first_layer_bbox")
     if bb:
         (x0, y0), (x1, y1) = bb
@@ -823,6 +828,62 @@ def base_variables(setup, mats, s, model=""):
     v["layer_z"] = 0.0
     v["layer_num"] = -1
     return v
+
+
+def change_path(cfg, bbox):
+    """The three travel points of a filament change (M620.1 in Bambu Lab's
+    templates): BambuStudio's get_path_of_change_filament (GCode.cpp),
+    with the whole print as one object (bbox: ((x0, y0), (x1, y1)), machine
+    coordinates): from the start point along the cutter's edge to a free X
+    beside the print, then back to the end point's Y."""
+    fallback = [(54.0, 0.0), (54.0, 0.0), (54.0, 245.0)]
+
+    def pt(p):
+        x, _, y = str(p).partition("x")
+        return float(x), float(y)
+    try:
+        se = cfg.get("start_end_points")
+        ex = cfg.get("bed_exclude_area")
+        if not isinstance(se, list) or len(se) != 2 or not isinstance(ex, list) or len(ex) != 4:
+            return fallback
+        (sx, _sy), (ex_, ey) = pt(se[0]), pt(se[1])
+        cutter_y = pt(ex[2])[1] + 2
+    except (TypeError, ValueError):
+        return fallback
+    if not bbox:
+        return fallback
+    (x0, y0), (x1, _y1) = bbox
+    from_left = not (x0 < sx and y0 < cutter_y)
+    intervals = [(x0 - 2, x1 + 2)]
+    avail, start = [], 0.0
+    for a, b in intervals:
+        if a > start:
+            avail.append((start, a))
+        start = b
+    avail.append((start, 255.0))
+    new = 255.0
+    for a, b in avail:
+        if a > ex_:
+            dist = a - ex_
+            new = new if abs(ex_ - new) < dist else a
+            break
+        if b >= ex_:
+            new = ex_
+            break
+        if not from_left and b < sx:
+            continue
+        new = b
+    if new < sx:
+        return [(sx, cutter_y), (new, cutter_y), (new, ey)]
+    return [(new, 0.0), (new, 0.0), (new, ey)]
+
+
+def hotend(setup, tool):
+    """The hotend number Bambu Lab's templates write (H...): BambuStudio
+    gives the nozzle id only where the printer maps nozzles dynamically (the
+    nozzle racks), else -1. Checked with a file BambuStudio 02.09 sliced for
+    the H2D: 'M620 S2A H-1', 'T2 H-1'."""
+    return int(tool) if setup.get("dynamic_nozzles") else -1
 
 
 def _at(lst, i, default):
@@ -899,7 +960,7 @@ def change_variables(base, setup, mats, prev, nxt, ctx):
     v.update({
         "current_filament_id": pi if mp else ni, "next_filament_id": ni,
         "current_nozzle_id": old_tool, "next_nozzle_id": new_tool,
-        "current_hotend": old_tool, "next_hotend": new_tool,
+        "current_hotend": hotend(setup, old_tool), "next_hotend": hotend(setup, new_tool),
     })
     v.update({
         "previous_extruder": pi,
@@ -919,7 +980,13 @@ def change_variables(base, setup, mats, prev, nxt, ctx):
         "old_retract_length_toolchange": float(at(rl, prev, rl[0])) if mp else 0.0,
         "new_retract_length_toolchange": float(at(rl, nxt, rl[0])),
         "retract_length_toolchange": float(at(rl, nxt, rl[0])),
-        "new_extruder_retracted_length": 0.0,
+        "new_extruder_retracted_length": float(ctx.get("new_retracted", 0.0)),
+        # no cooling before the tower on the first layer (a real H2D file:
+        # C255 on its first change, then C245; that change is also the first
+        # use of the nozzle, so the file cannot tell the two rules apart)
+        "filament_cooling_before_tower": ([0] * len(v["filament_cooling_before_tower"])
+                                          if first and isinstance(v.get("filament_cooling_before_tower"), list)
+                                          else v.get("filament_cooling_before_tower", 0)),
         "x_after_toolchange": float(nxt_pos[0]), "y_after_toolchange": float(nxt_pos[1]),
         "z_after_toolchange": float(pos[2]),
         "position": [float(pos[0]), float(pos[1]), float(pos[2])],
@@ -930,9 +997,6 @@ def change_variables(base, setup, mats, prev, nxt, ctx):
         "long_retraction_when_ec": at(v.get("long_retractions_when_ec"), prev if mp else nxt, 0),
         "retraction_distance_when_ec": at(v.get("retraction_distances_when_ec"), prev if mp else nxt, 0),
     })
-    for i in (1, 2, 3):
-        v[f"travel_point_{i}_x"] = float(pos[0])
-        v[f"travel_point_{i}_y"] = float(pos[1])
     return v
 
 
