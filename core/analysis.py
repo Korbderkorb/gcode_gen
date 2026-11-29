@@ -121,3 +121,41 @@ def analyze(verts, tris, s=None, profile_samples=64):
     out["est_solid_g"] = out["volume"] * rho / 1000.0
     out["est_filament_vase_m"] = shell_vol / fa_ / 1000.0
     return out
+
+
+def analyze_points(points, s=None, sample=2000):
+    """A point cloud (a Point Lattice's input, 0.20.2): no faces to check, so
+    its count, size, spacing (nearest neighbour, on a sample) and the points
+    it stands on."""
+    s = s or {}
+    p = np.asarray(points, float).reshape(-1, 3)
+    out = {"points": True, "count": len(p), "verts": len(p), "tris": 0}
+    if len(p) == 0:
+        out["empty"] = True
+        return out
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    out["bbox_min"] = lo.tolist()
+    out["bbox_max"] = hi.tolist()
+    out["size"] = (hi - lo).tolist()
+    u = np.unique(np.round(p, 4), axis=0)
+    out["duplicates"] = len(p) - len(u)
+    if len(u) > 1:
+        rng = np.random.default_rng(0)
+        q = u if len(u) <= sample else u[rng.choice(len(u), sample, replace=False)]
+        nn = np.empty(len(q))
+        step = max(1, 2_000_000 // len(u))
+        for i in range(0, len(q), step):
+            d = np.linalg.norm(q[i:i + step, None, :] - u[None, :, :], axis=2)
+            d[d < 1e-9] = np.inf                    # itself
+            nn[i:i + step] = d.min(axis=1)
+        out["spacing"] = float(np.median(nn))
+        out["spacing_min"] = float(nn.min())
+    else:
+        out["spacing"] = out["spacing_min"] = 0.0
+    tol = max(0.5 * float(s.get("layer_height", 0.2)), 0.05)
+    out["bottom"] = int((u[:, 2] <= lo[2] + tol).sum())
+    out["levels"] = int(len(np.unique(np.round(u[:, 2], 2))))
+    w = float(s.get("line_width", s.get("nozzle_diameter", 0.4)))
+    out["too_close"] = bool(out["spacing_min"] < 2 * w) if len(u) > 1 else False
+    out["line_width"] = w
+    return out

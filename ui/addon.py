@@ -144,6 +144,7 @@ def _on_load(_dummy):
     live.cancel()
     state.clear()
     state.ANALYSIS = None
+    state.ANALYSIS_POINTS = None
     state.MESSAGES = []
     draw.invalidate()
     bpy.app.timers.register(_restore, first_interval=0.2)

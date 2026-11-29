@@ -15,7 +15,7 @@ from ..core import gcode, printers
 from ..core.effects import profile_curve
 from ..core.toolpath import F, FEATURES
 from . import bridge, graphs, props, state
-from .operators import PRESETS, _wrap as _wrap_text
+from .operators import PRESETS, MENU, _wrap as _wrap_text
 
 
 _MASKS = {}
@@ -333,6 +333,14 @@ def model_cloud(context):
             pts = a[pick] * (1 - r1) + b[pick] * (r1 * (1 - r2)) + c[pick] * (r1 * r2)
             return pts, n[pick]
         return key, make
+    ap = state.ANALYSIS_POINTS
+    if ap is not None and g.source is not None and g.source.name == ap.get("name"):
+        P = ap["mm"]
+
+        def make():
+            sel = P[:: max(len(P) // 40000, 1)]
+            return sel, np.tile([0.0, 0.0, 1.0], (len(sel), 1))
+        return ("points", ap["name"], len(P), id(ap)), make
     return None, None
 
 
@@ -476,9 +484,15 @@ class GCG_PT_printer(Step, bpy.types.Panel):
             caption(lay, "bed", f"{g.bed_x:g} x {g.bed_y:g} x {g.bed_z:g} mm")
         # the analysis, in one line (0.20)
         a = state.ANALYSIS
-        if g.source is not None and g.source.type == 'MESH':
+        if g.source is not None and g.source.type in ('MESH', 'POINTCLOUD'):
             r = lay.row(align=True)
-            if a and not a.get("empty"):
+            if a and a.get("points") and not a.get("empty"):
+                bits = [f"{a['count']:,} points", f"spacing {a['spacing']:.1f} mm",
+                        f"{a['bottom']} on the bed"]
+                warn = a.get("too_close") or a.get("duplicates")
+                r.operator("gcg.analysis_detail", text=" · ".join(bits),
+                           icon='ERROR' if warn else 'POINTCLOUD_DATA', emboss=False)
+            elif a and not a.get("empty"):
                 bad = (not a["watertight"]) or a["inside_out"]
                 bits = ["Closed" if not bad else "Not closed"]
                 bits.append(f"{a['overhang_share'] * 100:.0f}% overhang")
@@ -638,6 +652,9 @@ def draw_analysis(lay, context):
     if not a or a.get("empty"):
         lay.label(text="Pick a model and press Analyze", icon='INFO')
         return
+    if a.get("points"):
+        _draw_point_analysis(lay, g, a)
+        return
     sx, sy, sz = a["size"]
     col = lay.column(align=True)
     lo, hi = np.array(a["bbox_min"]), np.array(a["bbox_max"])
@@ -695,6 +712,44 @@ def draw_analysis(lay, context):
     item(col, 'SORTTIME', f"~{a['est_layers']} layers")
     item(col, 'MOD_FLUIDSIM', f"Shell {a['est_shell_g']:.0f} g, solid {a['est_solid_g']:.0f} g")
 
+
+
+def _draw_point_analysis(lay, g, a):
+    """A point cloud (0.20.2): what a Point Lattice is built from."""
+    from ..core import wireframe
+    sx, sy, sz = a["size"]
+    lo, hi = np.array(a["bbox_min"]), np.array(a["bbox_max"])
+    shape = "round" if g.bed_shape == "ROUND" else "rect"
+    col = lay.column(align=True)
+    item(col, 'POINTCLOUD_DATA', f"Point cloud: {a['count']:,} points")
+    item(col, 'CUBE', f"{sx:.1f} x {sy:.1f} x {sz:.1f} mm")
+    c = np.array([g.bed_x / 2, g.bed_y / 2, 0.0])
+    half = np.array([sx / 2, sy / 2, 0.0])
+    fits = printers.bbox_fits(c - half, c + half + np.array([0, 0, sz]),
+                              g.bed_x, g.bed_y, g.bed_z, shape)
+    placed = printers.bbox_fits(np.array([lo[0], lo[1], 0.0]), np.array([hi[0], hi[1], 0.0]),
+                                g.bed_x, g.bed_y, g.bed_z, shape)
+    if not fits:
+        item(col, 'ERROR', "Larger than the print volume", alert=True)
+    elif not placed or abs(lo[2]) > 0.01:
+        item(col, 'INFO', "Fits, but is not on the bed: Place on Bed")
+    else:
+        item(col, 'CHECKMARK', "Fits the print volume and stands on the bed")
+    col = lay.column(align=True)
+    item(col, 'DRIVER_DISTANCE', f"Spacing {a['spacing']:.2f} mm (closest {a['spacing_min']:.2f} mm)")
+    if a.get("too_close"):
+        item(col, 'ERROR', f"Points closer than 2 line widths ({2 * a['line_width']:.1f} mm): "
+                           "struts there will merge", alert=True)
+    if a.get("duplicates"):
+        item(col, 'ERROR', f"{a['duplicates']:,} duplicate points (printed once)", alert=True)
+    item(col, 'TRIA_DOWN_BAR', f"{a['bottom']} point(s) on the lowest level")
+    if a["bottom"] < 3:
+        item(col, 'ERROR', "Stands on fewer than 3 points: it may tip over", alert=True)
+    item(col, 'SORTTIME', f"{a['levels']:,} heights")
+    if a["count"] > wireframe.LATTICE_CONFIRM:
+        item(col, 'INFO', "Large lattice: slicing asks first (it takes a while)")
+    if g.mode != "WIRE_LATTICE":
+        item(col, 'ERROR', "A point cloud prints as a Point Lattice (Slice Settings)", alert=True)
 
 
 # ------------------------------------------------------------------ 3 Settings
@@ -1399,7 +1454,12 @@ class GCG_MT_add_effect(bpy.types.Menu):
     bl_idname = "GCG_MT_add_effect"
 
     def draw(self, context):
-        for ident, label, desc, icon in PRESETS:
+        by = {p[0]: p for p in PRESETS}
+        for ident in MENU:
+            if ident is None:
+                self.layout.separator()
+                continue
+            _i, label, _d, icon = by[ident]
             self.layout.operator("gcg.effect_add", text=label, icon=icon).preset = ident
 
 

@@ -34,6 +34,7 @@ LAST_EXPORT = {}
 # a slice running in the background: shown as the progress bar in the
 # Slice button. frac 0..1, text, cancel asks the worker to stop.
 PROGRESS = {"active": False, "frac": 0.0, "text": "", "cancel": False, "started": 0.0}
+ANALYSIS_POINTS = None  # a point-cloud source's points (Blender units), 0.20.2
 ANALYSIS_MESH = None    # (verts in Blender units, tris, per-face overhang) for the overlay
 # several materials (0.15): what the Materials panel shows (bridge.material_stats)
 # and the last idle-nozzle collision check (count, first point, points)

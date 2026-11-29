@@ -64,6 +64,11 @@ class GCG_OT_setup_scene(bpy.types.Operator):
 
 
 def _world_bbox(obj, depsgraph):
+    # a point cloud: its real points (bound_box of a Geometry Nodes object
+    # is the mesh's, not the points', 0.20.2)
+    pts = bridge.source_points(obj, depsgraph, bpy.context.scene.gcg.mode)
+    if pts is not None:
+        return (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
     ev = obj.evaluated_get(depsgraph)
     M = np.array(ev.matrix_world)
     if obj.type == 'MESH':
@@ -128,13 +133,16 @@ class GCG_OT_analyze(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         s = _g(context).source
-        return s is not None and s.type == 'MESH'
+        return s is not None and s.type in ('MESH', 'POINTCLOUD')
 
     def execute(self, context):
         a = bridge.analyze(context.scene)
         if a.get("empty"):
-            self.report({'WARNING'}, "The model has no faces")
+            self.report({'WARNING'}, "The model has no faces or points")
             return {'CANCELLED'}
+        if a.get("points"):
+            state.bump()
+            return {'FINISHED'}
         if not a["watertight"]:
             self.report({'WARNING'}, f"Not watertight: {a['boundary_edges']} open and "
                                      f"{a['nonmanifold_edges']} non-manifold edges")
@@ -438,24 +446,33 @@ PRESETS = [
     ("TWIST", "Twisted Ribs", "Ribs that turn with height", "MOD_SCREW"),
     ("KNIT", "Knit / Chain Stitch", "Waves that flip on every layer and rise and fall: the "
              "layers interlock like knitting", "MOD_CLOTH"),
-    ("HONEYCOMB", "Honeycomb Openings", "Leave the wall open in honeycomb cells that print "
-                  "without support", "MOD_WIREFRAME"),
+    ("HONEYCOMB", "Openings", "Leave the wall open: honeycomb cells that print without "
+                  "support (pattern and Where choose the openings)", "MOD_WIREFRAME"),
     ("OPEN_GROUP", "Openings where Painted", "Leave the wall open where a vertex group is "
                    "painted", "GROUP_VERTEX"),
     ("NOISE", "Organic Noise", "Smooth 3D noise displacement", "FORCE_TURBULENCE"),
     ("IMAGE", "Image Texture (UV)", "Displace by an image on the source's UVs", "IMAGE_DATA"),
     ("TEXTURE", "Procedural Texture", "Displace by a Blender texture", "TEXTURE"),
-    ("FLOW_GROUP", "Flow by Vertex Group", "Extrude more (or less) where painted", "MOD_FLUIDSIM"),
-    ("SPEED_GROUP", "Speed by Vertex Group", "Slow down where painted", "SORTTIME"),
+    ("FLOW_GROUP", "Flow", "Extrude more (or less) where painted", "MOD_FLUIDSIM"),
+    ("SPEED_GROUP", "Speed", "Slow down where painted", "SORTTIME"),
     ("ATTRACTOR", "Attractor Bulge", "Push the wall out near an object (Path Manipulator)", "FORCE_FORCE"),
-    ("PAUSE_GROUP", "Pauses by Vertex Group", "Dwell where painted", "PAUSE"),
+    ("PAUSE_GROUP", "Pauses", "Dwell where painted", "PAUSE"),
     ("ZWAVE", "Wavy Layers (Z)", "Non-planar: layers go up and down", "EMPTY_SINGLE_ARROW"),
     ("SMOOTH", "Smooth", "Relax a jagged path", "MOD_SMOOTH"),
     ("MATERIAL_GROUP", "Material where Painted", "Print in another material where a vertex "
                        "group (or, on a point cloud, an attribute) is painted", "MATERIAL"),
     ("MATERIAL_HEIGHT", "Material by Height", "Print in another material above a height",
      "SORTSIZE"),
+    ("MATERIAL", "Material", "Print in another filament where painted (a vertex group or a "
+                 "point attribute) or above a height", "MATERIAL"),
 ]
+
+# The + menu shows each kind of effect once (0.20.2); variants (fuzzy where
+# painted, twisted ribs, knit, openings where painted, material by height)
+# are settings of the effect: Where, Shift / Layer, Alternate. The other
+# preset ids stay for scripts and gcg.material_effect. None = a separator.
+MENU = ["FUZZY", "RIBS", "NOISE", "IMAGE", "TEXTURE", "ATTRACTOR", "ZWAVE", "SMOOTH", None,
+        "HONEYCOMB", None, "FLOW_GROUP", "SPEED_GROUP", "PAUSE_GROUP", None, "MATERIAL"]
 
 
 def _first_group(context):
@@ -526,6 +543,12 @@ class GCG_OT_effect_add(bpy.types.Operator):
                 e.type, e.pattern, e.amount, e.wave_along, e.count = "ZOFFSET", "WAVE", 0.15, "ANGLE", 6
             elif p == "SMOOTH":
                 e.type, e.amount = "SMOOTH", 0.0
+            elif p == "MATERIAL":
+                src = g.source
+                painted = src is not None and (
+                    src.type == 'POINTCLOUD' or g.mode == "WIRE_LATTICE"
+                    or (src.type == 'MESH' and len(src.vertex_groups)))
+                _material_effect(context, e, "MATERIAL_GROUP" if painted else "MATERIAL_HEIGHT")
             elif p in ("MATERIAL_GROUP", "MATERIAL_HEIGHT"):
                 _material_effect(context, e, p)
             g.effect_index = len(g.effects) - 1

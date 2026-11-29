@@ -47,15 +47,57 @@ def mm_per_unit(scene):
     return us.scale_length * 1000.0
 
 
+def source_points(obj, dg=None, mode=None):
+    """World positions (Blender units) of a point-cloud source, or None for
+    a model with faces: a POINTCLOUD object, the points Geometry Nodes make
+    on a mesh object (when it has no faces, or in Point Lattice mode), or
+    the vertices of a mesh without faces (0.20.2)."""
+    if obj is None:
+        return None
+    dg = dg or depsgraph()
+    ev = obj.evaluated_get(dg)
+    M = np.array(ev.matrix_world)
+    co = None
+    if obj.type == 'POINTCLOUD':
+        pc = ev.data
+        co = np.empty(len(pc.points) * 3, np.float32)
+        pc.points.foreach_get("co", co)
+    elif obj.type == 'MESH':
+        me = ev.data
+        faces = len(me.polygons) > 0
+        holder, pc = _evaluated_points(obj, dg)
+        if pc is not None and (not faces or mode == "WIRE_LATTICE"):
+            co = np.empty(len(pc.points) * 3, np.float32)
+            pc.points.foreach_get("co", co)
+        elif not faces and len(me.vertices):
+            co = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+        del holder
+    if co is None:
+        return None
+    co = co.reshape(-1, 3).astype(np.float64)
+    return co @ M[:3, :3].T + M[:3, 3]
+
+
 def analyze(scene):
     """Measure the source mesh (size, health, overhangs, sections) into
-    state.ANALYSIS (0.20: also runs by itself when a model is picked)."""
+    state.ANALYSIS (0.20: also runs by itself when a model is picked; 0.20.2:
+    a point cloud gets its own numbers)."""
     from ..core import analysis
     g = scene.gcg
-    if g.source is None or g.source.type != 'MESH':
+    state.ANALYSIS_POINTS = None
+    if g.source is None or g.source.type not in ('MESH', 'POINTCLOUD'):
         state.ANALYSIS = None
         return {"empty": True}
     k = mm_per_unit(scene)
+    pts = source_points(g.source, depsgraph(), g.mode)
+    if pts is not None:
+        state.ANALYSIS = analysis.analyze_points(pts * k, settings(scene))
+        state.ANALYSIS_MESH = None
+        if not state.ANALYSIS.get("empty"):
+            state.ANALYSIS_POINTS = {"mm": pts * k, "name": g.source.name}
+        state.ANALYSIS_KEY = (g.source.name, state.VERSION)
+        return state.ANALYSIS
     src = SourceMesh(g.source, depsgraph(), k)
     try:
         state.ANALYSIS = analysis.analyze(src.verts, src.tris, settings(scene))

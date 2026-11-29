@@ -40,6 +40,34 @@ class GCG_OT_hud_slice(bpy.types.Operator):
         return bpy.ops.gcg.slice('INVOKE_DEFAULT')
 
 
+class GCG_OT_hud_view(bpy.types.Operator):
+    """Preview settings: what the viewport shows"""
+    bl_idname = "gcg.hud_view"
+    bl_label = "Preview Settings"
+    bl_options = {'INTERNAL'}
+
+    # The gizmo runs this on the mouse PRESS. A panel opened while the button
+    # is held closes again on the release (Blender treats it like a drag
+    # menu), so it opens only once the button is up (0.20.2): one click
+    # opens it, it stays (keep_open), a click outside closes it.
+    def invoke(self, context, event):
+        if event.value != 'PRESS':
+            return self.execute(context)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'ESC'} and event.value == 'RELEASE':
+            return self.execute(context)
+        if event.type == 'ESC':
+            return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        bpy.ops.wm.call_panel('INVOKE_DEFAULT', name="GCG_PT_view_quick", keep_open=True)
+        return {'FINISHED'}
+
+
 def _inside(rect, loc):
     x0, y0, x1, y1 = rect
     return x0 <= loc[0] <= x1 and y0 <= loc[1] <= y1
@@ -128,12 +156,10 @@ class GCG_GGT_hud(bpy.types.GizmoGroup):
             if part == "slice":
                 gz.target_set_operator("gcg.hud_slice")
             elif part == "switch":
-                op = gz.target_set_operator("wm.call_panel")
-                op.name = "GCG_PT_view_quick"
-                op.keep_open = True
+                gz.target_set_operator("gcg.hud_view")
 
 
-CLASSES = (GCG_OT_hud_slice, GCG_GT_hud, GCG_GGT_hud)
+CLASSES = (GCG_OT_hud_slice, GCG_OT_hud_view, GCG_GT_hud, GCG_GGT_hud)
 
 
 def register():
