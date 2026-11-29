@@ -152,6 +152,11 @@ def settings(scene):
         s["material_merge"] = g.material_merge
         s["flush_volume"] = g.flush_volume
         s["support_material"] = g.support_material
+        s["idle_temps"] = g.idle_temps
+        s["prime_tower"] = g.prime_tower
+        s["tower_size"] = g.tower_size
+        s["tower_prime"] = g.tower_prime
+        s["tower_xy"] = None if g.tower_auto else (g.tower_x, g.tower_y)
         m0 = mats[0]
         s.update({"nozzle_temp": m0["nozzle_temp"], "nozzle_temp_first": m0["nozzle_temp_first"],
                   "bed_temp": max(m["bed_temp"] for m in mats),
@@ -1252,12 +1257,12 @@ def update_stats(scene):
             state.PROBLEMS = list(state.PROBLEMS) + ms["reach"]
             # the estimate everyone sees includes the changes and the purge
             est = dict(state.EST)
-            est["material_s"] = ms["time_s"]
-            est["time_s"] = est["time_s"] + ms["time_s"]
+            est["time_s"] = est["time_s"] + ms["time_s"] + ms.get("tower_s", 0.0)
+            est["material_s"] = ms["time_s"] + ms.get("tower_s", 0.0)
             est["purge_g"] = ms["purge_g"]
             used_g = sum(u["g"] for u in ms["used"].values())
             if used_g > 0:
-                est["filament_g"] = used_g + ms["purge_g"]
+                est["filament_g"] = used_g + ms["purge_g"] + ms.get("tower_g", 0.0)
             state.EST = est
         except Exception as e:          # never let the panel die on it
             import traceback
@@ -1275,10 +1280,40 @@ def material_stats(scene, s):
     tp, mats = materials.prepare(state.FINAL, s)
     seg = gcode.segments(tp, s)
     st = materials.stats(tp, mats, setup, s["flush_volume"], seg, s)
-    st.pop("plan", None)
+    plan = st.pop("plan", [])
+    st["tower_xy"] = None
+    if s.get("prime_tower") and plan:
+        from ..core import tower as tw
+        pr = tp.printing()
+        bb = ((float(tp.pos[pr, 0].min()), float(tp.pos[pr, 1].min())),
+              (float(tp.pos[pr, 0].max()), float(tp.pos[pr, 1].max())))
+        tools = sorted(set(int(mats[j].get("tool", 0)) for j in np.unique(tp.material[pr])))
+        areas = [setup["areas"][t] for t in tools if t < len(setup["areas"])]
+        centre = s.get("tower_xy") or tw.place(s.get("bed") or (g.bed_x, g.bed_y), bb,
+                                               s["tower_size"], areas=areas,
+                                               exclude=printers.get(g.printer_slug).get("exclude"))
+        st["tower_xy"] = centre
+        if centre is None:
+            st["setup_problems"] = ["No room for the prime tower beside the print: make it "
+                                    "smaller, place it yourself or turn it off"]
+        else:
+            t_ = tw.PrimeTower(centre, s["tower_size"], s["layer_height"],
+                               s.get("first_layer_height", 0.2), s["line_width"],
+                               s["tower_prime"], 60.0, s["travel_speed"])
+            mm = 0.0
+            for k, a, b in plan:
+                mv = t_.build(float(tp.pos[k - 1, 2]))
+                mm += sum(np.linalg.norm(np.subtract(mv[i][:3], mv[i - 1][:3]))
+                          for i in range(1, len(mv)) if mv[i][3])
+            area = float(gcode.line_area(s["line_width"], s["layer_height"]))
+            st["tower_g"] = mm * area * float(mats[0].get("density", 1.24)) / 1000.0
+            st["tower_s"] = mm / 60.0
+            st["tower_h"] = t_.top
+            st["tower_size"] = s["tower_size"]
+    if "setup_problems" not in st or not st["setup_problems"]:
+        st["setup_problems"] = materials.setup_problems(mats, setup)
     used = [j for j, u in st["used"].items() if u["mm"] > 0]
     st["reach"] = materials.reach_problems(tp, mats, setup)
-    st["setup_problems"] = materials.setup_problems(mats, setup)
     st["adhesion"] = toolchange.adhesion_warnings([mats[j]["type"] for j in used])
     st["source"] = note
     st["kind"] = setup["kind"]

@@ -699,6 +699,28 @@ class GCG_PT_materials(Sub, bpy.types.Panel):
         lay.prop(g, "material_merge")
         if setup["kind"] == "filament" or setup.get("filament_changer"):
             lay.prop(g, "flush_volume")
+        if setup["count"] > 1 and not setup.get("dynamic_nozzles"):
+            lay.prop(g, "idle_temps")
+        box = lay.box()
+        r = box.row()
+        r.prop(g, "prime_tower")
+        if g.prime_tower:
+            _split(box)
+            c = box.column(align=True)
+            c.prop(g, "tower_size")
+            c.prop(g, "tower_prime")
+            box.prop(g, "tower_auto")
+            if not g.tower_auto:
+                c = box.column(align=True)
+                c.prop(g, "tower_x")
+                c.prop(g, "tower_y")
+            st_ = state.MATERIAL_STATS or {}
+            if st_.get("tower_xy"):
+                x_, y_ = st_["tower_xy"]
+                box.label(text=f"At X {x_:.0f} Y {y_:.0f}, {st_.get('tower_g', 0):.1f} g, "
+                               f"{st_.get('tower_h', 0):.0f} mm tall", icon='MESH_CUBE')
+        else:
+            box.label(text="Off: no tower (Bambu Lab purges through the chute)", icon='INFO')
         # what it costs
         st = state.MATERIAL_STATS
         if not g.use_materials:

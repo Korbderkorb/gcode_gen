@@ -579,6 +579,25 @@ def _draw_tubes(scene, g):
     return True
 
 
+def _draw_tower(scene, ms):
+    """The prime tower's outline on the bed (Materials > Prime Tower)."""
+    from .bridge import mm_per_unit
+    k = mm_per_unit(scene)
+    x, y = ms["tower_xy"]
+    r = ms.get("tower_size", 20.0) / 2
+    h = max(ms.get("tower_h", 0.0), 0.2)
+    c = [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
+    pts = []
+    for z in (0.05, h):
+        for a, b in zip(c, c[1:] + c[:1]):
+            pts += [(a[0] / k, a[1] / k, z / k), (b[0] / k, b[1] / k, z / k)]
+    for a in c:
+        pts += [(a[0] / k, a[1] / k, 0.05 / k), (a[0] / k, a[1] / k, h / k)]
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    gpu.state.depth_test_set('LESS_EQUAL')
+    _polyline(sh, batch_for_shader(sh, 'LINES', {"pos": pts}), 2.0, (0.95, 0.62, 0.18, 0.9))
+
+
 def draw_view():
     scene = bpy.context.scene
     g = getattr(scene, "gcg", None)
@@ -613,6 +632,9 @@ def draw_view():
                 _polyline(sh_tag(), bt, 1.4 if big else 1.0,
                           (0.72, 0.75, 0.82, 0.55) if big else (0.62, 0.65, 0.72, 0.45))
             gpu.state.depth_mask_set(True)
+        ms = state.MATERIAL_STATS
+        if g.use_materials and g.prime_tower and ms and ms.get("tower_xy"):
+            _draw_tower(scene, ms)
         am = state.ANALYSIS_MESH
         if g.show_overhang_mesh and am is not None and g.source is not None \
                 and g.source.name == am.get("name") \

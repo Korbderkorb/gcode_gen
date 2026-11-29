@@ -52,6 +52,19 @@ TIPS = {
         "flush_volume": "Plastic purged at every change of filament in a nozzle, mm³ (Bambu "
                         "Lab: at least 100). Switching to another nozzle that already holds the "
                         "material purges nothing",
+        "idle_temps": "Two-nozzle printers (H2D, X2D): the nozzle that waits cools down after "
+                      "a switch and heats up again in time for its next use, as Bambu Studio "
+                      "does it (only for waits over 30 s): less oozing, no waiting at the switch",
+        "prime_tower": "A small tower beside the print: after every change the new nozzle "
+                       "primes and wipes on it before it prints on the part. Off: no tower "
+                       "(Bambu Lab printers purge through the chute)",
+        "tower_size": "Width of the square prime tower, mm",
+        "tower_prime": "Plastic primed on the tower after each change, mm³ (about 30 for a "
+                       "nozzle switch)",
+        "tower_auto": "Put the tower beside the print, 25 mm away, where every nozzle reaches "
+                      "it. Off: at X / Y below",
+        "tower_x": "X of the tower's centre, mm from the bed's front-left corner",
+        "tower_y": "Y of the tower's centre, mm from the bed's front-left corner",
         "support_material": "The material support prints in (-1 = the material of the model "
                             "around it, from the effects; e.g. PVA for soluble support)",
         # ---- 1 printer

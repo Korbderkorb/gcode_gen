@@ -140,7 +140,8 @@ BUILTIN = {
 }
 
 DEFAULTS = {"kind": "single", "count": 1, "style": "tcode", "source": "generic",
-            "change_gcode": None, "start_gcode": None, "end_gcode": None, "config": {},
+            "change_gcode": None, "start_gcode": None, "end_gcode": None, "layer_gcode": None,
+            "config": {},
             "offsets": None, "apply_offsets": False, "areas": None, "idle": "parked",
             "idle_lift": 0.0, "switch_time": 10.0, "change_time": 60.0,
             "filament_changer": False, "purge_xy": [5.0, 5.0], "profile": None,
@@ -387,6 +388,9 @@ def extract_from_file(lines, project_json=None):
                 out["end_gcode"] = cfg[k]
                 out["found"].append(k)
                 break
+        if isinstance(cfg.get("layer_change_gcode"), str) and cfg["layer_change_gcode"].strip():
+            out["layer_gcode"] = cfg["layer_change_gcode"]
+            out["found"].append("layer_change_gcode")
     else:
         blk = _change_block_from_gcode(lines)
         if blk:
@@ -513,6 +517,7 @@ def resolve_templates(setup, printer_label=""):
         st["change_gcode"] = d.get("change_filament_gcode")
         st["start_gcode"] = d.get("machine_start_gcode")
         st["end_gcode"] = d.get("machine_end_gcode")
+        st["layer_gcode"] = d.get("layer_change_gcode")
         # the printer's standard process profile underneath: process values
         # some templates read (accelerations, chamber options...)
         cfg = {}
@@ -719,6 +724,11 @@ def base_variables(setup, mats, s, model=""):
     v.setdefault("spiral_mode", s.get("mode") == "SPIRAL")
     # BambuStudio fills this at slicing time: the strongest auxiliary fan
     # any of the materials asks for (P2S chamber auto-cooling)
+    # A2L per-layer G-code: Bambu Studio computes a Y acceleration limit per
+    # layer (not in its profiles): the machine's own maximum is used, never
+    # more than the printer allows anyway
+    may = cfg.get("machine_max_acceleration_y")
+    v.setdefault("curr_y_acceleration_limit", int(_num(may, 8000)))
     acf = v.get("additional_cooling_fan_speed")
     acf = acf if isinstance(acf, list) else [acf if acf is not None else 0]
     v.setdefault("max_additional_fan", max(_num(x, 0) for x in acf))
@@ -745,7 +755,10 @@ def base_variables(setup, mats, s, model=""):
         "purge_x": float((setup.get("purge_xy") or [5, 5])[0]),
         "purge_y": float((setup.get("purge_xy") or [5, 5])[1]),
         "curr_bed_type": s.get("bed_type", "Textured PEI Plate"),
-        "bed_temperature_initial_layer_single": int(round(max(m.get("bed_temp_first", 60) for m in mats))),
+        # the bed: the hottest of the first material of each extruder (real
+        # files, BambuStudio 02.09: P1S PLA first -> 55; H2D PLA left,
+        # PETG right -> 70)
+        "bed_temperature_initial_layer_single": _first_bed(s, mats, setup),
         "bed_temperature_initial_layer_vector": ",".join(str(int(round(m.get("bed_temp_first", 60)))) for m in mats),
         "z_offset": 0.0, "zhop": float(s.get("zhop", 0.4)),
         "has_wipe_tower": False, "is_prime_tower_interface": False, "wipe_avoid_perimeter": False,
@@ -755,7 +768,9 @@ def base_variables(setup, mats, s, model=""):
         "has_tpu_in_first_layer": any(m["type"].upper() == "TPU" for m in mats),
         "is_all_bbl_filament": False, "total_layer_count": int(s.get("layer_count", 1)),
         "plate_name": s.get("name", "toolpath"),
-        "outer_wall_volumetric_speed": float(s.get("outer_wall_volumetric", 10.0)),
+        # outer wall speed x width x layer height, at most the first
+        # material's flow limit (BambuStudio: F4800 = 12 mm³/s on a P1S)
+        "outer_wall_volumetric_speed": _outer_wall_vol(cfg, s, mats),
         "min_vitrification_temperature": min(float(x) for x in v.get("temperature_vitrification", [45])) if mats else 45,
         "overall_chamber_temperature": max([float(x) for x in v.get("chamber_temperatures", [0])] + [0]),
         "default_acceleration": _num(cfg.get("default_acceleration"), 10000),
@@ -884,6 +899,48 @@ def hotend(setup, tool):
     nozzle racks), else -1. Checked with a file BambuStudio 02.09 sliced for
     the H2D: 'M620 S2A H-1', 'T2 H-1'."""
     return int(tool) if setup.get("dynamic_nozzles") else -1
+
+
+def _first_bed(s, mats, setup):
+    exts = setup.get("extruders") or list(range(max(int(setup.get("count", 1)), 1)))
+    firsts = {}
+    for tool, mat in (s.get("first_by_tool") or {}).items():
+        e = exts[tool] if tool < len(exts) else tool
+        firsts.setdefault(e, mat)
+    if not firsts:
+        firsts = {0: int(s.get("first_material", 0))}
+    temps = [mats[min(max(m, 0), len(mats) - 1)].get("bed_temp_first", 60) for m in firsts.values()]
+    return int(round(max(temps)))
+
+
+def _outer_wall_vol(cfg, s, mats):
+    sp = _num(cfg.get("outer_wall_speed"), float(s.get("speed_outer", 40.0)))
+    w = _num(cfg.get("outer_wall_line_width"), float(s.get("line_width", 0.42)))
+    h = _num(cfg.get("layer_height"), float(s.get("layer_height", 0.2)))
+    m0 = mats[min(max(int(s.get("first_material", 0)), 0), len(mats) - 1)]
+    mv = float(m0.get("max_volumetric") or 0) or 1e9
+    return round(min(sp * w * h, mv), 4)
+
+
+def machine_limits(cfg):
+    """The machine limits BambuStudio writes before its start G-code
+    (M201 / M203 / M204 / M205, from the machine profile)."""
+    def f(k, d):
+        return _num(cfg.get(k), d)
+    if cfg.get("machine_max_acceleration_x") is None:
+        return []
+    return [f"M201 X{f('machine_max_acceleration_x', 20000):.0f} Y{f('machine_max_acceleration_y', 20000):.0f} "
+            f"Z{f('machine_max_acceleration_z', 500):.0f} E{f('machine_max_acceleration_e', 5000):.0f}",
+            f"M203 X{f('machine_max_speed_x', 500):.0f} Y{f('machine_max_speed_y', 500):.0f} "
+            f"Z{f('machine_max_speed_z', 20):.0f} E{f('machine_max_speed_e', 30):.0f}",
+            f"M204 P{f('machine_max_acceleration_extruding', 20000):.0f} "
+            f"R{f('machine_max_acceleration_retracting', 5000):.0f} "
+            # BambuStudio writes T with the extruding value (real P1S / H2D files:
+            # T20000 while machine_max_acceleration_travel is 9000)
+            f"T{f('machine_max_acceleration_extruding', 20000):.0f}",
+            f"M205 X{f('machine_max_jerk_x', 9):.2f} Y{f('machine_max_jerk_y', 9):.2f} "
+            f"Z{f('machine_max_jerk_z', 3):.2f} E{f('machine_max_jerk_e', 2.5):.2f}",
+            "M106 S0", "M106 P2 S0"]
 
 
 def _at(lst, i, default):

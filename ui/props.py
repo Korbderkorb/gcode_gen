@@ -725,6 +725,14 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                 update=STATS)
     support_material: IntProperty(name="Support Material", default=-1, min=-1, max=63,
                                   update=STATS)
+    idle_temps: BoolProperty(name="Cool Idle Nozzles", default=True, update=STATS)
+    prime_tower: BoolProperty(name="Prime Tower", default=False, update=STATS)
+    tower_size: FloatProperty(name="Size", default=20.0, min=8.0, max=80.0, update=STATS)
+    tower_prime: FloatProperty(name="Prime Volume", default=30.0, min=0.0, max=500.0,
+                               update=STATS)
+    tower_auto: BoolProperty(name="Place Automatically", default=True, update=STATS)
+    tower_x: FloatProperty(name="X", default=20.0, update=STATS)
+    tower_y: FloatProperty(name="Y", default=20.0, update=STATS)
     # ---------------------------------------------------------------- effects
     effects: CollectionProperty(type=GCG_Effect)
     effect_index: IntProperty(default=0)

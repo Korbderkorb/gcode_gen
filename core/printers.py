@@ -91,7 +91,7 @@ EXTRAS = {
     # H2D: the bed both nozzles share (BambuStudio printable_area 0..350);
     # each nozzle reaches only part of it (toolchange.BUILTIN areas)
     "bambu_h2d": {"model_id": "O1D", "bed": (350, 320), "height": 325},
-    "bambu_h2s": {"model_id": "O1S"},         # best known
+    "bambu_h2s": {"model_id": "O1S", "bed": (340, 320), "height": 340},   # Bambu Studio 02.09
     "bambu_h2d_pro": {"model_id": "O1E"},
     "bambu_h2c": {"model_id": "O1C2"},
     "bambu_x2d": {"model_id": "N6"},
@@ -334,6 +334,24 @@ def firmware(key):
 
 def is_bambu(slug):
     return get(slug)["firmware"] == "bambu"
+
+
+def bambu_profile(slug):
+    """The Bambu Studio machine profile this printer's start, end and layer
+    G-code come from, when Bambu Studio is installed and the printer has no
+    start G-code of its own; else None."""
+    from . import toolchange
+    p = get(slug)
+    if p.get("firmware") != "bambu" or p.get("start_gcode"):
+        return None
+    st = tool_setup(slug)
+    if st.get("source") != "bambu_studio" or not st.get("profile"):
+        return None
+    try:
+        toolchange.bambu_machine(st["profile"])
+    except (FileNotFoundError, TypeError):
+        return None
+    return st["profile"]
 
 
 def tool_setup(slug):
@@ -698,6 +716,11 @@ def gcode_status(slug):
         return {"verified": True, "start": src,
                 "text": f"Start/end G-code: {how}."}
     if p["firmware"] == "bambu":
+        prof = bambu_profile(slug)
+        if prof:
+            return {"verified": True, "start": "bambu_studio",
+                    "text": f"Start/end G-code: Bambu Studio's own (profile '{prof}'), with its "
+                            "calibration, filament load and per-layer G-code."}
         return {"verified": False, "start": "generic",
                 "text": "Generic start G-code: heat, home, level, purge. It does NOT run Bambu's "
                         "own calibration (nozzle wipe, flow and vibration calibration)."}

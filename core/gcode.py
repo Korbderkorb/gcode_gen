@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.15.2"
+VERSION = "0.16.0"
 
 
 def line_area(w, h):
@@ -470,6 +470,9 @@ class MultiMaterial:
             lines, miss = self.toolchange.render_start_end(st, self.base, "start")
             self.missing |= {f"start: {m}" for m in miss}
             self.started_from_template = True
+            if bambu:
+                # BambuStudio writes the machine limits and fans off first
+                lines = self.toolchange.machine_limits(self.base) + list(lines)
             return lines
         out = list(fallback)
         f = self.first
@@ -519,6 +522,25 @@ class MultiMaterial:
         return fallback
 
 
+def single_material(s):
+    """The print's one material (Filament settings) as a material dict."""
+    return {"name": s.get("filament_type", "PLA"), "type": s.get("filament_type", "PLA"),
+            "colour": s.get("filament_colour", "#FFFFFF"),
+            "nozzle_temp": s.get("nozzle_temp", 215), "nozzle_temp_first": s.get("nozzle_temp_first", 220),
+            "bed_temp": s.get("bed_temp", 60), "bed_temp_first": s.get("bed_temp_first", 65),
+            "density": s.get("filament_density", 1.24), "max_volumetric": s.get("max_volumetric", 21.0),
+            "diameter": s.get("filament_diameter", 1.75), "flow": 1.0, "tool": 0}
+
+
+def _times(tp, seg, plan, setup):
+    """Time (s) at every point, the changes' own time added."""
+    t = seg["t"] + np.where(tp.pause > 0, tp.pause / 1000.0, 0.0)
+    times = np.cumsum(t)
+    for k, a, b in plan:
+        times[k:] += float(setup.get("switch_time", 10.0))
+    return times
+
+
 def emit_standalone(tp, s, slug):
     """Complete G-code for printer 'slug'. Returns (text, info). With two or
     more s['materials'] the path is prepared for them (core.materials) and
@@ -529,6 +551,10 @@ def emit_standalone(tp, s, slug):
     bambu = fw == "bambu"
     tp, mats = mm.prepare(tp, s)
     multi = mats is not None and len(mats) > 1
+    if not multi and len(tp.pos) and tp.material.any():
+        # one material: Material effects left in the stack do not count
+        tp = tp.copy()
+        tp.material = np.zeros(len(tp.pos), np.int16)
     seg = segments(tp, s)
     est = estimate(tp, s, seg)
     n = len(tp.pos)
@@ -538,6 +564,38 @@ def emit_standalone(tp, s, slug):
     max_z = float(tp.pos[:, 2].max()) if n else 0.0
     nl = int(tp.layer.max()) + 1 if n else 0
     M = MultiMaterial(tp, s, slug, mats, nl) if multi else None
+    # Bambu Lab: the printer's own start, end and per-layer G-code from its
+    # Bambu Studio profile (or sliced file), also with one material
+    T = M
+    if T is None and bambu and not p.get("start_gcode"):
+        T = MultiMaterial(tp, s, slug, [single_material(s)], nl)
+        if T.setup.get("source") not in ("bambu_studio", "sliced") or not (
+                T.setup.get("start_gcode") or T.setup.get("layer_gcode")):
+            T = None
+    # idle nozzles (pre-cooling / pre-heating) and the prime tower
+    from . import tower as tw
+    idle_cool, idle_heat, prime = {}, {}, None
+    tower_e = tower_t = 0.0
+    if M is not None:
+        times = _times(tp, seg, M.plan, M.setup)
+        if s.get("idle_temps", True):
+            M.setup["idle_temps"] = True
+            idle_cool, idle_heat = tw.idle_plan(times, M.plan, mats, M.setup, M.base, M.first)
+        if s.get("prime_tower"):
+            pr_ = tp.printing()
+            bb = ((float(tp.pos[pr_, 0].min()), float(tp.pos[pr_, 1].min())),
+                  (float(tp.pos[pr_, 0].max()), float(tp.pos[pr_, 1].max())))
+            used_tools = sorted(set(int(mats[j].get("tool", 0)) for j in np.unique(tp.material[pr_])))
+            areas = [M.setup["areas"][t_] for t_ in used_tools if t_ < len(M.setup["areas"])]
+            size = float(s.get("tower_size", 20.0))
+            centre = s.get("tower_xy") or tw.place(s.get("bed") or p["bed"], bb, size,
+                                                   areas=areas, exclude=p.get("exclude"))
+            if centre is None:
+                raise ValueError("No room for the prime tower beside the print: make it smaller, "
+                                 "place it yourself, or turn it off")
+            prime = tw.PrimeTower(centre, size, s["layer_height"], s.get("first_layer_height", 0.2),
+                                  s["line_width"], float(s.get("tower_prime", 30.0)),
+                                  min(float(s.get("speed_wall", 60.0)), 80.0), s["travel_speed"])
     mstats = None
     if M is not None:
         mstats = mm.stats(tp, mats, M.setup, M.flush, seg, s)
@@ -607,6 +665,8 @@ def emit_standalone(tp, s, slug):
         base_start = start.splitlines() if start else printers.start_gcode(slug, s)
         sliced = p.get("start_source") == "sliced" and not start
         w("\n".join(M.start(base_start, bambu, sliced)))
+    elif T is not None and not start and T.setup.get("start_gcode"):
+        w("\n".join(T.start([], bambu, False)))
     else:
         w(start if start else "\n".join(printers.start_gcode(slug, s)))
     w("M83 ; relative extrusion for the toolpath")
@@ -677,19 +737,24 @@ def emit_standalone(tp, s, slug):
         w(f"G0 X{x0:.3f} Y{y0:.3f} F{s['travel_speed'] * 60:.0f}")
         w(f"G1 Z{z0:.3f} F1200")
         if (s.get("purge", True) and not start and not p.get("start_gcode")
-                and not (M is not None and M.started_from_template)
+                and not (T is not None and T.started_from_template)
                 and printers.prime_style(slug, s) != "none"):
             # the built-in start sequence ends 0.5 mm retracted after the purge
             w(f"G1 E0.5 F{ds * 60:.0f} ; prime back the purge retraction")
     active = M.first if M is not None else 0
     max_done = 0.0          # the highest point printed so far (safe travels)
+    multi_noz = M is not None and M.setup["count"] > 1 and not M.setup.get("dynamic_nozzles")
     for i in range(n):
+        for ln in idle_heat.get(i, ()):
+            w(ln)
         if M is not None and i in M.at:
             prev, nxt = M.at[i]
             x, y, z = pos[i - 1]
             w(f"; ---- material change: {mats[prev]['name']} -> {mats[nxt]['name']} ----")
             if rl > 0:
                 w(f"G1 E-{rl:.5f} F{rs * 60:.0f}")
+            for ln in idle_cool.get(i, ()):
+                w(ln)
             nxt_print = i
             while nxt_print < n - 1 and travel[nxt_print]:
                 nxt_print += 1
@@ -700,15 +765,33 @@ def emit_standalone(tp, s, slug):
                     "pos": (x, y, z), "next_pos": tuple(pos[max(nxt_print - 1, 0)])}):
                 w(ln)
             safe = max(max_done, z) + max(float(s.get("zhop", 0.4)), 1.0)
+            first_l = int(tp.layer[i]) == int(tp.layer.min())
+            t_ = int(round(mats[nxt]["nozzle_temp_first" if first_l else "nozzle_temp"]))
+            if multi_noz and t_ > 0:
+                # the new nozzle back to its print temperature (it was cooled
+                # or pre-heated 10 °C below while idle)
+                e_new = (M.setup.get("extruders") or list(range(M.setup["count"])))[
+                    int(mats[nxt].get("tool", 0))]
+                w(f"M104 T{tw.physical(M.base, e_new)} S{t_} N0 W ;reheat after the switch")
+            if prime is not None:
+                e_mm = float(line_area(s["line_width"], s["layer_height"])) / \
+                    filament_area(s["filament_diameter"]) * s.get("global_flow", 1.0)
+                tl, te, tt = tw.tower_gcode(prime.build(float(tp.pos[i - 1, 2])), e_mm, prime.speed,
+                                            s["travel_speed"], float(s.get("zhop", 0.4)), rl, rs, ds,
+                                            safe)
+                for ln in tl:
+                    w(ln)
+                tower_e += te
+                tower_t += tt
+            if multi_noz and t_ > 0 and prime is None:
+                w(f"M109 S{t_} ; {mats[nxt]['name']}: wait for print temperature")
             w(f"G0 Z{safe:.3f} F1200 ; [CHANGE] back above the print")
             w(f"G0 X{x:.3f} Y{y:.3f} F{s['travel_speed'] * 60:.0f}")
             w(f"G1 Z{z:.3f} F1200")
             if rl > 0:
                 w(f"G1 E{rl:.5f} F{ds * 60:.0f}")
-            if cur_layer >= 1:
-                t_ = int(round(mats[nxt]["nozzle_temp"]))
-                if t_ > 0:
-                    w(f"M104 S{t_} ; {mats[nxt]['name']}")
+            if cur_layer >= 1 and t_ > 0 and not multi_noz:
+                w(f"M104 S{t_} ; {mats[nxt]['name']}")
             active = nxt
             last_feat = None
         L_i = tp.layer[i]
@@ -719,8 +802,23 @@ def emit_standalone(tp, s, slug):
                 w("; CHANGE_LAYER")
                 w(f"; Z_HEIGHT: {z:.3f}")
                 w(f"; LAYER_HEIGHT: {tp.height[i]:.3f}")
-                w(f"M73 L{cur_layer + 1}")
-                w("M991 S0 P{} ;notify layer change".format(cur_layer))
+                lg = T.setup.get("layer_gcode") if T is not None else None
+                if lg:
+                    # the printer's own per-layer G-code (progress, fans: P2S)
+                    from . import macro as _macro
+                    tool_a = int((mats or [single_material(s)])[active].get("tool", 0))
+                    v_ = dict(T.base, layer_num=cur_layer, total_layer_count=nl,
+                              current_extruder=active, current_filament_id=active,
+                              current_nozzle_id=tool_a, max_layer_z=float(max(max_done, z)),
+                              layer_z=float(z))
+                    txt, miss_ = _macro.render(lg, v_)
+                    T.missing |= {f"layer: {m_}" for m_ in miss_}
+                    for ln in txt.splitlines():
+                        if ln.strip():
+                            w(ln)
+                else:
+                    w(f"M73 L{cur_layer + 1}")
+                    w("M991 S0 P{} ;notify layer change".format(cur_layer))
             else:
                 w(";LAYER_CHANGE")
                 w(f";Z:{z:.3f}")
@@ -790,6 +888,8 @@ def emit_standalone(tp, s, slug):
     end = s.get("end_gcode_override")
     if M is not None and not end:
         w("\n".join(M.end(printers.end_gcode(slug, s, max_z), max_z)))
+    elif T is not None and not end and T.setup.get("end_gcode"):
+        w("\n".join(T.end(printers.end_gcode(slug, s, max_z), max_z)))
     else:
         w(end if end else "\n".join(printers.end_gcode(slug, s, max_z)))
     if bambu:
@@ -821,6 +921,19 @@ def emit_standalone(tp, s, slug):
                             "verified: compare with a file sliced in Bambu Studio before "
                             "printing (Printer > Edit > Take from a Sliced File)")
             info["hotend_unverified"] = True
+    if T is not None and M is None:
+        info["start_source"] = T.source_note
+        if T.missing:
+            warnings.append("The printer's templates used values GCODE GEN does not know "
+                            f"(0 was used): {', '.join(sorted(T.missing)[:8])}")
+    if prime is not None:
+        fa = filament_area(s["filament_diameter"])
+        info["tower"] = {"centre": prime.c, "size": prime.size, "layers": prime.n,
+                         "mm": tower_e, "g": tower_e * fa * s.get("filament_density", 1.24) / 1000,
+                         "time_s": tower_t}
+        info["time_s"] = info.get("time_s", 0.0) + tower_t
+        info["filament_g"] = info.get("filament_g", 0.0) + info["tower"]["g"]
+    info["idle"] = {"cool": len(idle_cool), "heat": sum(len(v) for v in idle_heat.values())}
     info["toolpath"] = tp
     return text, info
 
