@@ -919,10 +919,19 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             r.prop(g, "wire_mode", expand=True)
             col.separator()
             col.prop(g, "neighbors")
+            col.prop(g, "lat_diagonals")
             col.prop(g, "tol")
             col.prop(g, "strand_width")
             marked(col, 1, g, "dwell_ms")
             col.prop(g, "clearance")
+            warn = (state.BASE.meta.get("lattice_grid_warning") if state.BASE is not None
+                    else "") or ""
+            if warn:
+                b = lay.box()
+                for j, line in enumerate(_wrap_text(warn, 46)):
+                    r = b.row()
+                    r.alert = True
+                    r.label(text=line, icon='ERROR' if j == 0 else 'BLANK1')
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")
@@ -1248,6 +1257,7 @@ class _Wire:
         col.prop(g, "speed_strut", text="Speed")
         col.prop(g, "strut_flow", text="Flow")
         col.prop(g, "speed_down")
+        col.prop(g, "lat_down_angle")
         col.prop(g, "foot_dwell_ms")
         col.prop(g, "apex_sag")
         col.prop(g, "apex_knot")
@@ -1271,6 +1281,14 @@ class _Wire:
         col.prop(g, "cant_sag", text="Sag Compensation")
         col.prop(g, "cant_dwell")
         col.prop(g, "fan_cant", text="Fan")
+        _head(lay, "Ooze")
+        col = lay.column(align=True)
+        col.prop(g, "lat_ooze")
+        sub = col.column(align=True)
+        sub.active = g.lat_ooze
+        sub.prop(g, "lat_ooze_length")
+        sub.prop(g, "lat_ooze_ms")
+        col.prop(g, "lat_coast", text="Coast (cantilevers)")
         _head(lay, "Bed Lines")
         col = lay.column(align=True)
         col.prop(g, "ring_flow", text="Flow")

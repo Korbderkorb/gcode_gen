@@ -1091,6 +1091,16 @@ class GCG_Settings(bpy.types.PropertyGroup):
     lat_from_bed: BoolProperty(name="Columns from the Bed", default=True, update=SLICE)
     lat_pillar_angle: FloatProperty(name="Pillar Angle", default=75.0, min=30.0, max=90.0,
                                     update=SLICE)
+    # 0.24: printable order (from the first calibration print)
+    lat_down_angle: FloatProperty(name="Max Down Angle", default=45.0, min=5.0, max=85.0,
+                                  update=SLICE)
+    lat_diagonals: EnumProperty(name="Vertical Faces", update=SLICE, items=[
+        ("ALT", "Alternating", "", 0), ("SAME", "Same Direction", "", 1)])
+    lat_coast: FloatProperty(name="Coast", default=0.0, min=0.0, max=5.0, subtype='DISTANCE',
+                             update=SLICE)
+    lat_ooze: BoolProperty(name="Retract at Pauses", default=True, update=STATS)
+    lat_ooze_length: FloatProperty(name="Length", default=0.4, min=0.0, max=5.0, update=STATS)
+    lat_ooze_ms: FloatProperty(name="From (ms)", default=300.0, min=0.0, update=STATS)
     bridge_speed: FloatProperty(name="Bridge Speed", default=6.0, min=0.5, update=SLICE)
     bridge_flow: FloatProperty(name="Bridge Flow", default=1.0, min=0.0, update=SLICE)
     bridge_sag: FloatProperty(name="Bridge Sag Compensation", default=0.0, min=0.0, max=10.0,

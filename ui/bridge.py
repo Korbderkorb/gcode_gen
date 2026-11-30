@@ -203,6 +203,8 @@ def settings(scene):
         "lat_chain": g.lat_chain, "lat_unsupported": g.lat_unsupported,
         "lat_support_angle": g.lat_support_angle, "lat_from_bed": g.lat_from_bed,
         "lat_pillar_angle": g.lat_pillar_angle,
+        "lat_down_angle": g.lat_down_angle, "lat_diagonals": g.lat_diagonals,
+        "lat_coast": g.lat_coast,
         "bridge_speed": g.bridge_speed, "bridge_flow": g.bridge_flow, "bridge_sag": g.bridge_sag,
         "cant_speed": g.cant_speed, "cant_flow": g.cant_flow, "cant_sag": g.cant_sag,
         "cant_dwell": g.cant_dwell,
@@ -246,6 +248,12 @@ def settings(scene):
         s["z_start"] = g.z_start
     if g.seam == "OBJECT" and g.seam_object is not None:
         s["seam_point"] = np.array(g.seam_object.matrix_world.translation[:2]) * k
+    if g.mode == "WIRE_LATTICE" and g.lat_ooze:
+        # 0.24: a short retraction while the strand sets (apex, cantilever
+        # end): the plastic does not keep flowing out at the overhangs
+        s["pause_retract"] = True
+        s["pause_retract_length"] = g.lat_ooze_length
+        s["pause_retract_min_ms"] = g.lat_ooze_ms
     if g.use_origin and g.origin_object is not None:
         s["origin"] = {"xyz": tuple(np.array(g.origin_object.matrix_world.translation) * k),
                        "confirm": g.origin_confirm, "pause_ms": g.origin_pause_ms}

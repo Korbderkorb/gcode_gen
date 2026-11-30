@@ -40,6 +40,27 @@ Unsupported lines: SUPPORT adds braces until they are held (else skips
 them), SKIP leaves them out, ANYWAY prints them (HANG). Skipped lines are
 returned for the preview.
 
+Which lines (0.24). The neighbour graph is cleaned before printing:
+  * no line across more than one band (many Neighbours joined points two
+    or three levels apart: long lines through the lattice)
+  * no line that passes a point it does not end at (a skip connection)
+  * no two non-horizontal lines that cross or nearly touch away from a
+    shared point (a vertical face with both diagonals: the second one cuts
+    through the first). One of each pair stays: verticals first, then the
+    diagonal the pattern wants (Alternating: rising one way, then the
+    other, cell by cell; Same Direction: always the same way), then the
+    steeper. Crossings in a horizontal plane stay (they print flat).
+
+How a line may be printed (0.24):
+  * DOWN lines are sloped, never vertical: at most Max Down Angle from
+    horizontal, and clear of the hot end along their whole length (the
+    strand just printed trails up behind the nozzle; its flank must pass
+    it); and they lead AWAY from the strut the nozzle just came up (going
+    back under it pushes it down). A line that may not go down is printed
+    upward from its other end.
+  * Truss: up a vertical (or the steepest) strut, then down a diagonal to
+    the next point of the row.
+
 Values per point (0.22, build(values=...)): a LINE takes the value of the
 point it ends at, or, where that point has none (NaN), of the point it
 starts from; neither: the settings. So a part of the cloud (a test piece's
@@ -121,6 +142,11 @@ def options(s):
         "travel_speed": float(s.get("travel_speed", 150.0)),
         "check": bool(s.get("check", True)),
         "standing": None,
+        # 0.24
+        "down_max": float(np.clip(s.get("lat_down_angle", 45.0), 5.0, 85.0)),
+        "diagonals": str(s.get("lat_diagonals", "ALT")).upper(),
+        "coast": max(float(s.get("lat_coast", 0.0)), 0.0),
+        "profile": wf.parse_profile(s.get("nozzle_profile") or [])[0],
     }
 
 
@@ -152,6 +178,9 @@ class _Graph:
                 if a != b:
                     es.add((min(a, b), max(a, b)))
         E = np.array(sorted(es), np.int64).reshape(-1, 2)
+        self.axis = axis
+        self.removed = {"levels": 0, "through": 0, "crossing": 0}
+        E = self._clean(E, o)
         self.E = E
         self.adj = [[] for _ in range(n)]
         for k, (a, b) in enumerate(E):
@@ -166,6 +195,92 @@ class _Graph:
             else np.zeros(0, np.int64)
         self.lo_band = self.band[lo] if len(E) else np.zeros(0, np.int64)
         self.median_len = float(np.median(self.L)) if len(self.L) else 5.0
+
+    # ------------------------------------------------------------ 0.24 clean
+    def _clean(self, E, o):
+        if not len(E):
+            return E
+        P = self.P
+        band = self.band
+        # lines across more than one band
+        keep = np.abs(band[E[:, 0]] - band[E[:, 1]]) <= 1
+        self.removed["levels"] = int((~keep).sum())
+        E = E[keep]
+        w = max(float(o.get("width", 0.6)), 0.2)
+        cell = max(self.max_member, 1e-3)
+        # lines passing a point they do not end at
+        A, B = P[E[:, 0]], P[E[:, 1]]
+        node_b = _buckets(P, cell)
+        mids = (A + B) / 2.0
+        edge_b = _buckets(mids, cell)
+        near = 0.45 * max(min([a for a in self.axis if a > o["tol"]] or [1.0]), w)
+        bad = np.zeros(len(E), bool)
+        for key, eids in edge_b.items():
+            cand = _gather(node_b, key)
+            if not len(cand):
+                continue
+            a, b = A[eids], B[eids]
+            d, t = _point_seg(P[cand], a, b)                 # (m, n)
+            own = (cand[None, :] == E[eids, 0][:, None]) | (cand[None, :] == E[eids, 1][:, None])
+            hit = (d < near) & (t > 0.02) & (t < 0.98) & ~own
+            bad[eids] |= hit.any(axis=1)
+        self.removed["through"] = int(bad.sum())
+        E = E[~bad]
+        # non-horizontal lines that cross or nearly touch
+        A, B = P[E[:, 0]], P[E[:, 1]]
+        flat = band[E[:, 0]] == band[E[:, 1]]
+        dv = B - A
+        ang = np.degrees(np.arctan2(np.abs(dv[:, 2]), np.hypot(dv[:, 0], dv[:, 1])))
+        pri = self._priority(E, A, B, ang, flat, o)
+        mids = (A + B) / 2.0
+        edge_b = _buckets(mids, cell)
+        lim = max(1.5 * w, 0.9)
+        conflicts = {}
+        for key, eids in edge_b.items():
+            cand = _gather(edge_b, key)
+            cand = cand[cand > -1]
+            if not len(cand):
+                continue
+            d = _seg_seg(A[eids], B[eids], A[cand], B[cand])           # (m, n)
+            ea, eb = E[eids], E[cand]
+            share = ((ea[:, 0, None] == eb[None, :, 0]) | (ea[:, 0, None] == eb[None, :, 1]) |
+                     (ea[:, 1, None] == eb[None, :, 0]) | (ea[:, 1, None] == eb[None, :, 1]))
+            both_flat = flat[eids][:, None] & flat[cand][None, :]
+            hit = (d < lim) & ~share & ~both_flat & (eids[:, None] < cand[None, :])
+            for i, j in zip(*np.nonzero(hit)):
+                x, y = int(eids[i]), int(cand[j])
+                conflicts.setdefault(x, set()).add(y)
+                conflicts.setdefault(y, set()).add(x)
+        drop = np.zeros(len(E), bool)
+        kept = set()
+        for k in sorted(conflicts, key=lambda k: pri[k], reverse=True):
+            if any(j in kept for j in conflicts[k]):
+                drop[k] = True
+            else:
+                kept.add(k)
+        self.removed["crossing"] = int(drop.sum())
+        return E[~drop]
+
+    def _priority(self, E, A, B, ang, flat, o):
+        """Which of two crossing lines stays: verticals, then the
+        diagonal of the pattern, then the steeper, then the shorter."""
+        lo = np.where((A[:, 2] <= B[:, 2])[:, None], A, B)
+        hi = np.where((A[:, 2] <= B[:, 2])[:, None], B, A)
+        u = hi[:, :2] - lo[:, :2]
+        axis = np.where(np.abs(u[:, 0]) >= np.abs(u[:, 1]), 0, 1)
+        step = np.array([max(self.axis[0], 1e-3), max(self.axis[1], 1e-3)])[axis]
+        coord = np.minimum(lo[np.arange(len(E)), axis], hi[np.arange(len(E)), axis])
+        cell = np.floor(coord / step + 1e-4).astype(np.int64)
+        sign = np.sign(u[np.arange(len(E)), axis]) > 0
+        j = self.band[np.where(A[:, 2] <= B[:, 2], E[:, 0], E[:, 1])]
+        if o.get("diagonals", "ALT") == "SAME":
+            pref = sign
+        else:
+            pref = sign == ((cell + j) % 2 == 0)
+        L = np.linalg.norm(B - A, axis=1)
+        vert = ang >= 80.0
+        return [(int(vert[k]), int(pref[k]) if not flat[k] else 0, round(float(ang[k]), 1),
+                 -float(L[k]), -k) for k in range(len(E))]
 
     def other(self, k, a):
         e = self.E[k]
@@ -206,6 +321,9 @@ class _Printer:
         self.cur_v = {}
         self.pv = {k: [] for k in VALUE_KEYS}
         self.lines = []                 # (input a, input b, class) per printed line
+        self.last_up_from = None
+        # 0.24: may a line be printed DOWN (its own slope, the hot end)
+        self.down_clear = _down_clear(G, o)
 
     def set_values(self, values, n_in):
         for key in VALUE_KEYS:
@@ -229,13 +347,13 @@ class _Printer:
         return out
 
     # ------------------------------------------------------------ emitting
-    def _add(self, p, travel, cls, pause=0.0, src=-1):
+    def _add(self, p, travel, cls, pause=0.0, src=-1, flow=None):
         self.pos.append(np.asarray(p, float))
         self.trav.append(bool(travel))
         self.cls.append(-1 if travel else cls)
         o = self.o
         self.speed.append(o["travel_speed"] if travel else o["speed"][cls])
-        self.flow.append(1.0 if travel else o["flow"][cls])
+        self.flow.append(1.0 if travel else (o["flow"][cls] if flow is None else flow))
         self.pause.append(float(pause))
         self.src.append(int(src))
         self.layer.append(self.layer_now)
@@ -307,10 +425,19 @@ class _Printer:
             self._add(pb, False, cls, 0.0, G.orig[b])
         else:                           # CANT / HANG
             pb[2] += sag_v if own else o["cant_sag"] * L / 10.0
-            self._add(pb, False, cls, o["cant_dwell"], G.orig[b])
+            c = o["coast"]
+            if c > 0 and L > 2.0 * c:
+                # 0.24: stop extruding before the free end: the nozzle's
+                # pressure finishes the line (less ooze at the end)
+                q = np.asarray(pa) + (pb - np.asarray(pa)) * (1.0 - c / L)
+                self._add(q, False, cls)
+                self._add(pb, False, cls, o["cant_dwell"], G.orig[b], flow=0.0)
+            else:
+                self._add(pb, False, cls, o["cant_dwell"], G.orig[b])
             self.hold.append((G.P[b].copy(), cls))
         self.cur_v = {}
         self.last_up = b if (cls in (STRUT, BRACE) and up) else None
+        self.last_up_from = a if (cls in (STRUT, BRACE) and up) else None
         self.cur = b
         self.count[cls] += 1
         self.lines.append((int(G.orig[a]), int(G.orig[b]), int(cls)))
@@ -345,7 +472,7 @@ class _Printer:
         if steep:
             if zb > za:
                 return STRUT
-            if s[b] <= o["chain"]:
+            if s[b] <= o["chain"] and self.down_ok(a, b, k):
                 return DOWN
             # never a strand hanging DOWN onto nothing: it would build an
             # unsupported area from above (up a strut, down a hanger,
@@ -359,6 +486,22 @@ class _Printer:
         if G.L[k] <= o["max_cant"] + 1e-9 and s[a] + 1 <= o["chain"]:
             return CANT
         return None
+
+    def down_ok(self, a, b, k, frm=None):
+        """0.24: a line from a DOWN to b: sloped (not steeper than Max
+        Down Angle), clear of the hot end, and away from the strut the
+        nozzle just came up (frm: its foot; default: the last line's)."""
+        G = self.G
+        if G.angle[k] > self.o["down_max"] + 1e-6 or not self.down_clear[k]:
+            return False
+        if frm is None and self.cur == a and self.last_up == a:
+            frm = self.last_up_from
+        if frm is not None:
+            v1 = G.P[b, :2] - G.P[a, :2]
+            v2 = G.P[frm, :2] - G.P[a, :2]
+            if np.hypot(*v2) > 1e-6 and float(np.dot(v1, v2)) > 1e-6:
+                return False            # back under the strut just printed
+        return True
 
     def options_from(self, a, ks):
         out = []
@@ -439,8 +582,14 @@ def _make_prefer_rise(pr, band):
         here_low = G.band[a] <= band
         ups = [t for t in opts if t[2] in (STRUT,) and G.P[t[1], 2] > G.P[a, 2]]
         downs = [t for t in opts if t[2] == DOWN]
+
+        def way_down(t):
+            # the top of this strut has a sloped line down, away from it
+            j = t[1]
+            return any(not pr.printed[k] and G.P[G.other(k, j), 2] < G.P[j, 2] - 1e-6
+                       and pr.down_ok(j, G.other(k, j), k, frm=a) for k in G.adj[j])
         if here_low and ups:
-            return min(ups, key=lambda t: G.L[t[0]])
+            return min(ups, key=lambda t: (not way_down(t), -G.angle[t[0]], G.L[t[0]]))
         if downs:
             # land on a foot that has more to print up from it
             def more(t):
@@ -574,15 +723,25 @@ def _truss_band(pr, bi, bands):
             if j in hi_set and np.linalg.norm(G.P[j] - G.P[B]) <= G.max_member:
                 reach.append(j)
         pool = [j for j in reach if j != prev_apex] or reach
-        if pool:
-            apex = min(pool, key=lambda j: np.linalg.norm(G.P[j] - G.P[A]) +
-                       np.linalg.norm(G.P[j] - G.P[B]))
+        # 0.24: up the steepest strut (a vertical first) to an apex from
+        # which a sloped line leads down to B, away from that strut
+        good = []
+        for j in pool:
+            k1, k2 = G.edge(A, j), G.edge(j, B)
+            if k1 is None or k2 is None or pr.printed[k2]:
+                continue
+            if G.angle[k1] >= o["min_angle"] and pr.down_ok(j, B, k2, frm=A):
+                good.append(j)
+        if good:
+            apex = max(good, key=lambda j: (G.angle[G.edge(A, j)], -G.L[G.edge(A, j)]))
             prev_apex = apex
-            k1 = G.edge(A, apex)
-            k2 = G.edge(apex, B)
-            plan.append((A, apex, k1))
-            if k2 is not None:
-                plan.append((apex, B, k2))
+            plan.append((A, apex, G.edge(A, apex)))
+            plan.append((apex, B, G.edge(apex, B)))
+        elif pool:
+            # no way down from here: the strut alone (up), the rest later
+            apex = max(pool, key=lambda j: (G.angle[G.edge(A, j)], -G.L[G.edge(A, j)]))
+            prev_apex = None
+            plan.append((A, apex, G.edge(A, apex)))
         else:
             prev_apex = None
             kb = G.edge(A, B)
@@ -759,10 +918,17 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
              f"Struts {c[STRUT]} · down {c[DOWN]} · bridges {c[BRIDGE]} · cantilevers {c[CANT]} "
              f"· support struts {c[BRACE]} · bed lines {c[BED]}"]
     warnings = list(pr.o.get("notes", []))
+    rm = G.removed
+    grid = _grid_check(G, o)
+    if grid:
+        warnings.append(grid)
     if pr.skipped:
         warnings.append(f"{len(pr.skipped)} line(s) left out: not held (see the preview, red)")
     if c[HANG]:
         warnings.append(f"{c[HANG]} line(s) printed without support (Unsupported: Print Anyway)")
+    if any(rm.values()):
+        lines.append(f"Left out of the graph: {rm['crossing']} crossing, {rm['levels']} across "
+                     f"bands, {rm['through']} through a point")
     if used:
         lines.append("Point attributes: " + ", ".join(used))
     if o["check"]:
@@ -777,7 +943,9 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
                "lattice_counts": {CLASS_NAMES[k]: int(v) for k, v in c.items()},
                "lattice_skipped": sk, "lattice_braces": br,
                "lattice_class": cls.astype(np.int8),
-               "lattice_lines": np.array(pr.lines, np.int64).reshape(-1, 3)}
+               "lattice_lines": np.array(pr.lines, np.int64).reshape(-1, 3),
+               "lattice_removed": dict(rm), "lattice_grid": tuple(float(a) for a in G.axis),
+               "lattice_grid_warning": grid}
     return tp
 
 
@@ -815,3 +983,97 @@ def calibration_points(spacing=5.0, steps=4, height=3):
                 pts.append((x + d * (2 + i), y + dy, top))
         x += d * (2 + k) + 3 * d
     return np.array(pts, float)
+
+
+# --------------------------------------------------------------------------
+# 0.24 helpers: buckets, distances, the hot end against a down line
+# --------------------------------------------------------------------------
+
+def _buckets(P, cell):
+    keys = np.floor(np.asarray(P, float) / cell).astype(np.int64)
+    out = {}
+    for i, k in enumerate(map(tuple, keys)):
+        out.setdefault(k, []).append(i)
+    return {k: np.array(v, np.int64) for k, v in out.items()}
+
+
+def _gather(buckets, key):
+    x, y, z = key
+    parts = [buckets.get((x + i, y + j, z + k)) for i in (-1, 0, 1) for j in (-1, 0, 1)
+             for k in (-1, 0, 1)]
+    parts = [p for p in parts if p is not None]
+    return np.concatenate(parts) if parts else np.zeros(0, np.int64)
+
+
+def _point_seg(P, A, B):
+    """Distances (m, n) from n points to m segments, and the parameter t."""
+    d = (B - A)[:, None, :]
+    r = P[None, :, :] - A[:, None, :]
+    dd = np.maximum((d * d).sum(-1), 1e-12)
+    t = np.clip((r * d).sum(-1) / dd, 0.0, 1.0)
+    q = A[:, None, :] + d * t[..., None]
+    return np.linalg.norm(P[None, :, :] - q, axis=-1), t
+
+
+def _seg_seg(A1, B1, A2, B2):
+    """Closest distances (m, n) between m segments and n segments."""
+    d1 = (B1 - A1)[:, None, :]
+    d2 = (B2 - A2)[None, :, :]
+    r = A1[:, None, :] - A2[None, :, :]
+    a = (d1 * d1).sum(-1)
+    e = (d2 * d2).sum(-1)
+    f = (d2 * r).sum(-1)
+    c = (d1 * r).sum(-1)
+    b = (d1 * d2).sum(-1)
+    den = a * e - b * b
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(den > 1e-12, np.clip((b * f - c * e) / den, 0.0, 1.0), 0.0)
+        t = (b * s + f) / np.maximum(e, 1e-12)
+        s = np.where(t < 0.0, np.clip(-c / np.maximum(a, 1e-12), 0.0, 1.0), s)
+        s = np.where(t > 1.0, np.clip((b - c) / np.maximum(a, 1e-12), 0.0, 1.0), s)
+    t = np.clip(t, 0.0, 1.0)
+    p = A1[:, None, :] + d1 * s[..., None]
+    q = A2[None, :, :] + d2 * t[..., None]
+    return np.linalg.norm(p - q, axis=-1)
+
+
+def _down_clear(G, o, margin=0.3):
+    """Per edge: printed DOWN, does the strand just laid (rising behind the
+    nozzle at the line's slope) stay clear of the hot end? Along the strand
+    at height h above the tip it is h / tan(angle) away; the hot end reaches
+    r(h) - r(0) beyond the tip there."""
+    prof = np.array(o.get("profile") or wf.DEFAULT_PROFILE, float)
+    if not len(G.E):
+        return np.zeros(0, bool)
+    hp, rp = prof[:, 0], prof[:, 1] - prof[0, 1]
+    ang = np.radians(np.maximum(G.angle, 0.1))
+    top = G.L * np.sin(ang)
+    ok = np.ones(len(G.E), bool)
+    for f in np.linspace(0.1, 1.0, 12):
+        h = top * f
+        reach = np.interp(h, hp, rp)
+        ok &= reach <= h / np.tan(ang) + margin
+    return ok
+
+
+def grid_need(dz, profile, width):
+    """(hot-end radius dz above the tip, the spacing that clears it)."""
+    prof = np.array(profile or wf.DEFAULT_PROFILE, float)
+    r = float(np.interp(dz, prof[:, 0], prof[:, 1]))
+    return r, r + width / 2.0
+
+
+def _grid_check(G, o):
+    """A warning when the grid is tighter than the hot end: a strut one
+    band high next to the nozzle stands inside it."""
+    dx, dy, dz = (float(a) for a in G.axis)
+    hs = [a for a in (dx, dy) if a > o["tol"]]
+    if not hs or dz <= o["tol"]:
+        return ""
+    s_h = min(hs)
+    r, need = grid_need(dz, o.get("profile"), o["width"])
+    if s_h >= need:
+        return ""
+    return (f"Grid {s_h:g} mm apart, {dz:g} mm high is tighter than the hot end: "
+            f"{dz:g} mm above the tip it reaches {r:.1f} mm, so struts next to the nozzle "
+            f"get hit. Clears from about {need:.1f} mm apart at this height")

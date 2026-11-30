@@ -325,6 +325,14 @@ def draw_calibration_panel(layout, context):
     r.label(text=f"Rise {a[0]:.0f}° (X-Z), {a[2]:.0f}° (diagonal)" +
                  (f": under Min Strut Angle {g.lat_min_angle:.0f}°" if low else ""),
             icon='ERROR' if low else 'DRIVER_ROTATIONAL_DIFFERENCE')
+    from ..core import lattice as lt, wireframe as wf
+    rr, need = lt.grid_need(g.calib_z, wf.parse_profile(
+        [v for v in g.nozzle_profile.replace(";", ",").split(",") if v.strip()])[0],
+        g.strand_width)
+    if min(g.calib_x, g.calib_y) < need:
+        r = box.row()
+        r.alert = True
+        r.label(text=f"Tighter than the hot end: X / Y from {need:.1f} mm clear it", icon='ERROR')
     r = box.row(align=True)
     r.prop(g, "calib_height")
     r.prop(g, "calib_steps")

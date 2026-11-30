@@ -449,6 +449,18 @@ TIPS = {
         "fan_bridge": "Part fan on bridges (1 = full), from the fan layer on; the filament's "
                       "fan elsewhere",
         "fan_cant": "Part fan on cantilevers and lines printed without support (1 = full)",
+        "lat_down_angle": "Point Lattice: lines printed downward are at most this steep (from "
+                          "horizontal) and clear of the hot end; steeper ones are printed upward "
+                          "from their other end. A down line never goes back under the strut "
+                          "just printed",
+        "lat_diagonals": "Point Lattice: where a vertical face has two crossing diagonals only "
+                         "one is printed (the second would cut through the first)",
+        "lat_coast": "Point Lattice: stop extruding this far before the free end of a "
+                     "cantilever; the nozzle's pressure finishes it (less ooze). 0 = off",
+        "lat_ooze": "Point Lattice: retract the filament during the dwells (apex, cantilever "
+                    "end) and push it back before the next line, so it does not ooze",
+        "lat_ooze_length": "How far to retract during a dwell, in mm of filament",
+        "lat_ooze_ms": "Only dwells at least this long (ms) retract",
         "lat_preview_seed": "Which piece of the point cloud the drawing shows",
         "calib_spacing": "Distance between the points of the test piece, in mm (use your "
                          "lattice's spacing)",
@@ -763,6 +775,8 @@ ENUMS = {
                      "rrf": "RepRapFirmware: Duet boards"},
     },
     "GCG_Settings": {
+        "lat_diagonals": {"ALT": "Rising one way, then the other, cell by cell (a zigzag)",
+                          "SAME": "Always rising the same way"},
         "calib_combine": {"ONE": "One setting at a time, the others as set: a row per value",
                           "ALL": "Every combination of the tested values: a row each"},
         "bed_shape": {"RECT": "A rectangular plate", "ROUND": "A round plate (delta printers)"},
