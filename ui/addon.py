@@ -114,6 +114,26 @@ def _migrate(scene):
             props.write_hotend(g, rows)
         finally:
             live.SUSPEND -= 1
+    # 0.26: Values per Point is a switch (off by default): a file whose model
+    # carries one of the named attributes keeps using them (once)
+    if not g.get("gcg_attrs_026"):
+        try:
+            src = g.source
+            names = {getattr(g, p) for p in ("lat_attr_speed", "lat_attr_flow", "lat_attr_sag",
+                                              "lat_attr_fan")}
+            have = set()
+            if src is not None and getattr(src, "data", None) is not None and \
+                    hasattr(src.data, "attributes"):
+                have = {a.name for a in src.data.attributes}
+            if names & have:
+                live.SUSPEND += 1
+                try:
+                    g["lat_use_attrs"] = True
+                finally:
+                    live.SUSPEND -= 1
+        except Exception:
+            pass
+        g["gcg_attrs_026"] = 1
     # 0.25: the old Strand Width default (0.6) on a smaller nozzle extruded
     # far too much; such a file gets the nozzle's diameter (once)
     if not g.get("gcg_strand_025"):

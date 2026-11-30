@@ -91,11 +91,63 @@ img{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#00
 textarea{width:100%;min-height:90px;background:var(--card);color:var(--ink);
 border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;box-sizing:border-box}
 details summary{cursor:pointer;color:var(--dim);margin:6px 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;
+break-inside:avoid}
+.card img{width:100%;border:none;border-radius:6px;display:block}
+.card h3{font-size:14px;margin:8px 0 2px}.card .tested{color:var(--acc);font-weight:600}
+.card table td{padding:2px 6px;font-size:12px}.card .sl{color:var(--dim);font-size:12px}
+.rate{display:inline-block;border-radius:99px;padding:1px 10px;font-weight:600;font-size:12px;
+margin:6px 0 2px;border:1px solid var(--line)}
+.rate.GOOD{background:#2e9e5b;color:#fff;border-color:#2e9e5b}
+.rate.MID{background:#d9a21b;color:#1c1c1e;border-color:#d9a21b}
+.rate.BAD{background:#d23f2f;color:#fff;border-color:#d23f2f}
+.rate.NONE{color:var(--dim)}
+.note{white-space:pre-wrap;margin-top:4px}
 @media print{body{background:#fff;color:#000}textarea{border:1px solid #999}}
 """
 
 
-def html(r, picture_png=None, catalogue_jpg_name=None):
+def _b64(png):
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def _catalogue_cards(cat, pics):
+    """0.26: a card per piece: its picture, what it tested, what it printed
+    with, what it sliced as, how it came out (rating, measured, note)."""
+    out = []
+    rated = cat.get("rated") or {}
+    if rated:
+        out.append(f"<p class='sub'>{rated.get('GOOD', 0)} good · {rated.get('MID', 0)} in "
+                   f"between · {rated.get('BAD', 0)} failed · {rated.get('NONE', 0)} not rated"
+                   "</p>")
+    if pics.get("plate"):
+        out.append(f"<p><img alt='The plate from above, pieces numbered' "
+                   f"src='{_b64(pics['plate'])}'></p>")
+    out.append("<div class='cards'>")
+    for c in cat.get("pieces", []):
+        out.append("<div class='card'>")
+        if pics.get(c.get("n")):
+            out.append(f"<img alt='Piece {_e(c.get('n'))}' src='{_b64(pics[c['n']])}'>")
+        out.append(f"<h3>{_e(c.get('label', ''))}</h3>")
+        out.append(f"<div class='tested'>{_e(c.get('values') or 'as set')}</div>")
+        pw = c.get("printed_with") or {}
+        if pw:
+            out.append(_table([(k, v) for k, v in pw.items()]))
+        if c.get("slices_as"):
+            out.append(f"<div class='sl'>{_e(c['slices_as'])}</div>")
+        rt = c.get("rating") or "NONE"
+        out.append(f"<span class='rate {_e(rt)}'>{_e(c.get('rating_text') or 'not rated')}</span>")
+        if c.get("measured_mm"):
+            out.append(f" <span class='sl'>measured {_e(_fmt(float(c['measured_mm'])))} mm</span>")
+        if c.get("note"):
+            out.append(f"<div class='note'>{_e(c['note'])}</div>")
+        out.append("</div>")
+    out.append("</div>")
+    return "".join(out)
+
+
+def html(r, picture_png=None, catalogue_jpg_name=None, pictures=None):
     """The report as one HTML page."""
     est = r.get("estimate") or {}
     title = f"Print report: {r.get('model', 'print')}"
@@ -148,11 +200,10 @@ def html(r, picture_png=None, catalogue_jpg_name=None):
     cat = r.get("catalogue")
     if cat:
         p.append("<h2>Calibration catalogue</h2>")
+        p.append(_catalogue_cards(cat, pictures or {}))
         if catalogue_jpg_name:
-            p.append(f"<p><img alt='The catalogue' src='{_e(catalogue_jpg_name)}'></p>")
-        p.append(_table([(c.get("n"), c.get("label"), c.get("values"), c.get("slices_as", ""),
-                          "") for c in cat.get("pieces", [])],
-                        head=("#", "Piece", "Tested", "Sliced as", "Held? (fill in)")))
+            p.append(f"<details><summary>The catalogue sheet (JPG)</summary><p><img "
+                     f"alt='The catalogue' src='{_e(catalogue_jpg_name)}'></p></details>")
     if r.get("changed"):
         p.append("<h2>Settings you changed</h2>")
         p.append(_table([(n, v, d) for n, v, d in r["changed"]],

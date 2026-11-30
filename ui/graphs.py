@@ -1929,7 +1929,7 @@ def _plate_draw(img, cat, x0, y0, w, h):
     for p in cat["pieces"]:
         bx0, by0, bx1, by1 = p["box"]
         bx1 += cat["grid"][0]
-        col = LAT_COLOURS[2] if p["kind"] == "BRIDGE" else LAT_COLOURS[3]
+        col = {"BRIDGE": LAT_COLOURS[2], "CANT": LAT_COLOURS[3]}.get(p["kind"], LAT_COLOURS[0])
         _box(img, ox + bx0 * sc, oy + by0 * sc, ox + bx1 * sc, oy + max(by1 * sc, by0 * sc + 1.5),
              col, alpha=0.9)
         text(img, str(p["n"]), ox + bx1 * sc + 2, oy + by0 * sc - 1, INK, 4.5)
@@ -1943,6 +1943,28 @@ def catalogue_overview(cat, size=BIG):
     pw, pd, _ = cat["size"]
     text(img, f"{len(cat['pieces'])} pieces, {pw:.0f} x {pd:.0f} mm, from above",
          W / 2, 10, INK, 6.5, align="center")
+    return img
+
+
+def catalogue_piece(cat, i, segs, skipped, cell=(300, 170)):
+    """0.26: one piece on its own picture (the report's cards): side view
+    above the top view, its number. Rows bottom to top."""
+    W, H = cell
+    k = PX[0]
+    img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
+    img[:] = PANEL
+    _cat_cell(img, cat, cat["pieces"][i], segs[i], skipped[i], 2, 2, W - 4, H - 4,
+              labels=False)
+    return img
+
+
+def catalogue_plate(cat, cell=(560, 260)):
+    """0.26: the plate from above, every piece numbered (for the report)."""
+    W, H = cell
+    k = PX[0]
+    img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
+    img[:] = PANEL
+    _plate(img, cat, 10, 10, W - 20, H - 20)
     return img
 
 

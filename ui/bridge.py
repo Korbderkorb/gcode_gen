@@ -552,14 +552,18 @@ def _hotend_label(g):
 
 
 LATTICE_VALUE_ATTRS = (("speed_mms", "lat_attr_speed"), ("flow", "lat_attr_flow"),
-                       ("sag", "lat_attr_sag"), ("fan", "lat_attr_fan"))
+                       ("sag", "lat_attr_sag"), ("fan", "lat_attr_fan"),
+                       ("dwell", "lat_attr_dwell"))
 
 
 def lattice_values(g, get):
     """Point Lattice values per point (0.22, core.lattice VALUE_KEYS):
     the attributes named in the settings (speed mm/s, flow x, sag mm, fan
-    0..1); get(name) -> one float per lattice point, or None. NaN in an
-    attribute = the settings for that point."""
+    0..1, dwell ms); get(name) -> one float per lattice point, or None. NaN
+    in an attribute = the settings for that point. Only with Values per
+    Point on (0.26)."""
+    if not getattr(g, "lat_use_attrs", True):
+        return None
     vals = {}
     for key, prop in LATTICE_VALUE_ATTRS:
         name = getattr(g, prop, "")

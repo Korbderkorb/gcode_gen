@@ -92,6 +92,8 @@ carry NaN and print as set.
   fan        the part-cooling fan 0..1 for the line (tp.fan)
   pause      ms dwell where a line arrives at the point (at least the
              class's dwell; -1 = wait for confirmation)
+  dwell      ms dwell where the line arrives, REPLACING the class's (0.26:
+             the catalogue tests shorter and longer apex dwells)
   material   index into the print's materials
 
 No bpy in here.
@@ -110,7 +112,7 @@ LEGACY = {"ZIGZAG": "TRUSS", "SPIKE": "TRUSS", "SPIKE_RETRACE": "TRUSS"}
 
 STRUT, DOWN, BRIDGE, CANT, BRACE, BED, HANG = range(7)
 # the values a point may carry (build(values=...), 0.22)
-VALUE_KEYS = ("flow", "speed", "speed_mms", "sag", "fan", "pause", "material")
+VALUE_KEYS = ("flow", "speed", "speed_mms", "sag", "fan", "pause", "material", "dwell")
 CLASS_NAMES = ("Strut", "Down strut", "Bridge", "Cantilever", "Support strut", "Bed line",
                "Unsupported (printed anyway)")
 CLASS_FEATURE = {STRUT: "STRUT", DOWN: "STRUT", BRIDGE: "BRIDGE", CANT: "CANTILEVER",
@@ -1047,6 +1049,11 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
         pv = np.where(node >= 0, v[np.maximum(node, 0)], 0.0)
         pv = np.where(np.isfinite(pv), pv, 0.0)
         tp.pause = np.where(pv < 0, pv, np.maximum(tp.pause, pv))
+    if "dwell" in PV:
+        # 0.26: the line's own dwell where it arrives (replaces the class's)
+        f = PV["dwell"]
+        arrive = pr_ & (src >= 0) & np.isfinite(f)
+        tp.pause = np.where(arrive, np.maximum(np.where(np.isfinite(f), f, 0.0), 0.0), tp.pause)
     if "material" in pr.vals:
         # a line prints in its material; a travel takes the next line's
         per = np.where(pr_ & np.isfinite(PV["material"]), np.rint(PV["material"]), -1)

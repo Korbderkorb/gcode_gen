@@ -844,6 +844,16 @@ class GCG_HotendRow(bpy.types.PropertyGroup):
                           update=_hotend_rows_update)
 
 
+class GCG_CalibFeedback(bpy.types.PropertyGroup):
+    """0.26: how one printed test piece came out (the catalogue window)."""
+    n: IntProperty(name="Piece", default=0, min=0)
+    rating: EnumProperty(name="Result", items=[
+        ("NONE", "", "", 'RADIOBUT_OFF', 0), ("GOOD", "Good", "", 'CHECKMARK', 1),
+        ("MID", "In Between", "", 'REMOVE', 2), ("BAD", "Failed", "", 'X', 3)])
+    note: StringProperty(name="Note", default="")
+    measured: FloatProperty(name="Measured", default=0.0, min=0.0, max=1000.0, precision=2)
+
+
 class GCG_Settings(bpy.types.PropertyGroup):
     # ---------------------------------------------------------------- printer
     printer_slug: StringProperty(default="bambu_p1s")
@@ -1138,6 +1148,14 @@ class GCG_Settings(bpy.types.PropertyGroup):
     calib_height: IntProperty(name="Tower Points", default=3, min=2, max=8)
     calib_bridges: BoolProperty(name="Bridges", default=True)
     calib_cants: BoolProperty(name="Cantilevers", default=True)
+    calib_struts: BoolProperty(name="Struts", default=True)
+    calib_t_dwell: BoolProperty(name="Dwell", default=False)
+    calib_dwell: FloatVectorProperty(name="Dwell", size=2, default=(300.0, 1500.0), min=0.0,
+                                     max=10000.0)
+    calib_dwell_n: IntProperty(name="Steps", default=3, min=1, max=8)
+    # 0.26: feedback per printed piece, for the catalogue it was given on
+    calib_feedback: CollectionProperty(type=GCG_CalibFeedback)
+    calib_fb_sig: StringProperty(name="Feedback For", default="")
     calib_combine: EnumProperty(name="Combine", items=[
         ("ONE", "One at a Time", "", 0), ("ALL", "Every Combination", "", 1)])
     calib_t_speed: BoolProperty(name="Speed", default=True)
@@ -1226,6 +1244,9 @@ class GCG_Settings(bpy.types.PropertyGroup):
     lat_attr_flow: StringProperty(name="Flow (x)", default="lat_flow", update=SLICE)
     lat_attr_sag: StringProperty(name="Sag (mm)", default="lat_sag", update=SLICE)
     lat_attr_fan: StringProperty(name="Fan (0-1)", default="lat_fan", update=SLICE)
+    # 0.26: values per point only when switched on
+    lat_use_attrs: BoolProperty(name="Values per Point", default=False, update=SLICE)
+    lat_attr_dwell: StringProperty(name="Dwell (ms)", default="lat_dwell", update=SLICE)
     curve_speed_is_factor: BoolProperty(name="Speed Is Multiplier", default=True, update=SLICE)
     # ---------------------------------------------------------------- materials (0.15)
     use_materials: BoolProperty(name="Several Materials", default=False, update=EFFECTS)
@@ -1412,7 +1433,7 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
 
 
 CLASSES = (GCG_Nozzle, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef,
-           GCG_HotendRow, GCG_Settings,
+           GCG_HotendRow, GCG_CalibFeedback, GCG_Settings,
            GCG_PrinterEdit)
 
 

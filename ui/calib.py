@@ -204,10 +204,72 @@ def spec(g):
         if getattr(g, "calib_t_" + key):
             lo, hi = getattr(g, "calib_" + key)
             params[key] = (lo, hi, getattr(g, f"calib_{key}_n"))
-    kinds = [k for k, on in (("BRIDGE", g.calib_bridges), ("CANT", g.calib_cants)) if on]
+    kinds = [k for k, on in (("BRIDGE", g.calib_bridges), ("CANT", g.calib_cants),
+                             ("STRUT", g.calib_struts)) if on]
     return dict(x=g.calib_x, y=g.calib_y, z=g.calib_z, steps_=g.calib_steps,
                 height=g.calib_height, kinds=kinds or ["BRIDGE"], params=params,
                 combine=g.calib_combine)
+
+
+# --------------------------------------------------------------------------
+# 0.26: feedback per printed piece (rated in the catalogue window)
+# --------------------------------------------------------------------------
+
+def feedback_sig(g):
+    """Which catalogue feedback belongs to: everything that shapes it."""
+    return json.dumps(spec(g), sort_keys=True, default=str)
+
+
+def feedback_list(g):
+    return [{"n": f.n, "rating": f.rating, "note": f.note, "measured": round(f.measured, 2)}
+            for f in g.calib_feedback]
+
+
+def _has_content(items):
+    return any(i["rating"] != "NONE" or i["note"].strip() or i["measured"] > 0 for i in items)
+
+
+def ensure_feedback(g, cat):
+    """One feedback row per piece of the catalogue as set. Another
+    catalogue (settings changed): the rows given so far are kept aside (by
+    catalogue) and come back when you return to it. Not from draw()."""
+    sig = feedback_sig(g)
+    fb = g.calib_feedback
+    if g.calib_fb_sig != sig:
+        try:
+            stash = json.loads(g.get("calib_feedback_stash", "{}"))
+        except ValueError:
+            stash = {}
+        cur = feedback_list(g)
+        if g.calib_fb_sig and _has_content(cur):
+            stash[g.calib_fb_sig] = cur
+        fb.clear()
+        for i in stash.pop(sig, []):
+            it = fb.add()
+            it.n, it.rating, it.note, it.measured = i["n"], i["rating"], i["note"], i["measured"]
+        g["calib_feedback_stash"] = json.dumps(dict(list(stash.items())[-8:]))
+        g.calib_fb_sig = sig
+    have = {f.n for f in fb}
+    for p in cat["pieces"]:
+        if p["n"] not in have:
+            fb.add().n = p["n"]
+
+
+def feedback_item(g, n):
+    if g.calib_fb_sig != feedback_sig(g):
+        return None
+    for f in g.calib_feedback:
+        if f.n == n:
+            return f
+    return None
+
+
+def feedback_counts(g):
+    out = {"GOOD": 0, "MID": 0, "BAD": 0, "NONE": 0}
+    if g.calib_fb_sig == feedback_sig(g):
+        for f in g.calib_feedback:
+            out[f.rating] = out.get(f.rating, 0) + 1
+    return out
 
 
 def _params():
@@ -339,6 +401,7 @@ def draw_calibration_panel(layout, context):
     r = layout.row(align=True)
     r.prop(g, "calib_bridges", toggle=True)
     r.prop(g, "calib_cants", toggle=True)
+    r.prop(g, "calib_struts", toggle=True)
     box = layout.box()
     box.label(text="Test", icon='EXPERIMENTAL')
     for key, label, unit, _, _ in cb.PARAMS:
@@ -383,7 +446,10 @@ def draw_catalogue(layout, context):
         ps = [p for p in cat["pieces"] if p["row"] == page - 1]
         from ..core import calibration as cb
         p0 = ps[0] if ps else None
-        what = (cb.KIND_NAMES[p0["kind"]] + ", " + cb.piece_label(p0)[1]) if p0 else ""
+        same = len({json.dumps(p["variant"], sort_keys=True) for p in ps}) <= 1
+        what = ((cb.KIND_NAMES[p0["kind"]] + ", " + (cb.piece_label(p0)[1] if same else
+                                                     "each its own values"))
+                if p0 else "")
         r.label(text=f"Row {page} of {nrow}: {what}")
     op = r.operator("gcg.calib_page", text="", icon='TRIA_RIGHT')
     op.step = 1
@@ -405,15 +471,32 @@ def draw_catalogue(layout, context):
             if p["row"] != page - 1:
                 continue
             cl = c["classes"][i] if c["classes"] else None
-            r = col.row()
-            r.label(text=cb.piece_label(p)[0], icon='DOT')
+            box = col.box()
+            r = box.row()
+            head, vals = cb.piece_label(p)
+            r.label(text=f"{head}  ·  {vals}", icon='DOT')
             if cl is not None:
                 sub = r.row()
                 sub.alert = bool(cl.get(6) or cl.get("skipped"))
                 sub.label(text=graphs.slices_as(cl))
+            fb = feedback_item(g, p["n"])
+            if fb is None:
+                box.label(text="(open the window again to rate it)", icon='INFO')
+                continue
+            r = box.row(align=True)
+            r.prop(fb, "rating", expand=True)
+            sub = r.row(align=True)
+            sub.ui_units_x = 5
+            sub.prop(fb, "measured", text="")
+            r.label(text="mm")
+            box.prop(fb, "note", text="", icon='GREASEPENCIL')
     else:
-        col.label(text="Blue: bridge pieces, orange: cantilever pieces. Arrows: the rows.",
+        n = feedback_counts(g)
+        col.label(text="Blue: bridge, orange: cantilever, green: strut pieces.",
                   icon='INFO')
+        col.label(text=f"Rated: {n['GOOD']} good, {n['MID']} in between, {n['BAD']} failed, "
+                       f"{n['NONE']} not yet (rate them row by row: arrows above)",
+                  icon='CHECKMARK' if not n['NONE'] else 'BLANK1')
     col = layout.column(align=True)
     col.label(text="Side view above, top view below. Yellow dots: the span (tested).",
               icon='BLANK1')
@@ -423,6 +506,33 @@ def draw_catalogue(layout, context):
     r = layout.row(align=True)
     r.operator("gcg.calib_save_jpg", icon='IMAGE_DATA')
     r.operator("gcg.lattice_calibration", icon='MOD_LATTICE')
+    r = layout.row(align=True)
+    r.scale_y = 1.2
+    r.operator("gcg.calib_update_report", icon='TEXT')
+
+
+class GCG_OT_calib_update_report(bpy.types.Operator):
+    """Write the print report again with your ratings and notes per piece (a card per piece:
+    its picture, what it tested, what it printed with, how it came out) and the feedback
+    file next to it (<name>_feedback.json)"""
+    bl_idname = "gcg.calib_update_report"
+    bl_label = "Update Report with Feedback"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import reporting
+        g = _g(context)
+        ensure_feedback(g, catalogue(context)["cat"])
+        exp = g.last_export if g.last_export and os.path.exists(g.last_export) else None
+        try:
+            path = reporting.write(context, exp)
+        except Exception as e:
+            self.report({'ERROR'}, f"Could not write the report: {e}")
+            return {'CANCELLED'}
+        state.LAST_EXPORT["report"] = path
+        n = feedback_counts(g)
+        self.report({'INFO'}, f"Report with {n['GOOD'] + n['MID'] + n['BAD']} rated pieces: {path}")
+        return {'FINISHED'}
 
 
 class GCG_OT_calib_preview(bpy.types.Operator):
@@ -435,7 +545,7 @@ class GCG_OT_calib_preview(bpy.types.Operator):
     def invoke(self, context, event):
         context.window.cursor_set('WAIT')
         try:
-            catalogue(context)
+            ensure_feedback(_g(context), catalogue(context)["cat"])
         finally:
             context.window.cursor_set('DEFAULT')
         return side.open_side(GCG_OT_calib_preview, context, event, "l")
@@ -444,7 +554,7 @@ class GCG_OT_calib_preview(bpy.types.Operator):
         draw_catalogue(self.layout, context)
 
     def execute(self, context):
-        catalogue(context)
+        ensure_feedback(_g(context), catalogue(context)["cat"])
         return {'FINISHED'}
 
 
@@ -458,6 +568,7 @@ class GCG_OT_calib_page(bpy.types.Operator):
     def execute(self, context):
         g = _g(context)
         c = catalogue(context)
+        ensure_feedback(g, c["cat"])
         nrow = 1 + max((p["row"] for p in c["cat"]["pieces"]), default=0)
         g.calib_page = (g.calib_page + self.step) % (nrow + 1)
         return {'FINISHED'}
@@ -547,6 +658,7 @@ def create_pieces(context):
     ob = bpy.data.objects.new(name, pc)
     context.scene.collection.objects.link(ob)
     ob["gcg_catalogue"] = json.dumps({
+        "sig": feedback_sig(g),
         "grid": list(cat["grid"]), "height": cat["height"],
         "pieces": [{"n": p["n"], "kind": p["kind"], "k": p["k"], "length": p["length"],
                     "variant": p["variant"], "label": cb.piece_label(p)[0],
@@ -558,8 +670,10 @@ def create_pieces(context):
         for vk, prop in bridge.LATTICE_VALUE_ATTRS:
             if not getattr(g, prop):
                 setattr(g, prop, names[vk])
+        g.lat_use_attrs = True          # the pieces' values are point attributes
         for key, v in overrides(g).items():
             setattr(g, key, v)
+        ensure_feedback(g, cat)
     finally:
         live.SUSPEND -= 1
     g.source = ob
@@ -568,6 +682,7 @@ def create_pieces(context):
 
 CLASSES = (GCG_OT_hotend_edit, GCG_OT_hotend_row, GCG_OT_hotend_save, GCG_OT_hotend_delete,
            GCG_OT_calib_preview, GCG_OT_calib_page, GCG_OT_calib_save_jpg,
+           GCG_OT_calib_update_report,
            GCG_OT_calib_from_model)
 
 

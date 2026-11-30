@@ -23,7 +23,8 @@ _DERIVED = {"printer_slug", "quality_id", "quality_ref", "profile_id", "bed_x", 
             "output_dir", "file_name", "nozzle_profile"}
 _SKIP = {"last_export", "hotend_id", "hotend_new_name", "hotend_for_printer", "calib_page",
          "lat_preview_seed", "reference_info", "start_source", "temp_nozzle", "temp_bed",
-         "layer_hi", "layer_lo", "layer_progress", "scrub", "play_speed", "tool_on"}
+         "layer_hi", "layer_lo", "layer_progress", "scrub", "play_speed", "tool_on",
+         "calib_fb_sig"}
 _SIMPLE = {"BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"}
 
 
@@ -121,12 +122,9 @@ def collect(context, export_path=None):
     if g.source is not None and g.source.get("gcg_catalogue"):
         try:
             cat = json.loads(g.source["gcg_catalogue"])
-            cls = (state.CATALOGUE or {}).get("classes")
-            if cls and len(cls) == len(cat.get("pieces", [])):
-                from . import graphs
-                for c, piece in zip(cls, cat["pieces"]):
-                    piece["slices_as"] = graphs.slices_as(c)
-        except Exception:
+            _catalogue_details(context, g, s, cat)
+        except Exception as e:
+            print("GCODE_GEN: report catalogue", e)
             cat = None
     vals, changed = scene_props(g)
     flat = {k: v for k, v in s.items()
@@ -156,6 +154,91 @@ def collect(context, export_path=None):
     return report.build(info), fin
 
 
+def _same_catalogue(context, g, cat):
+    """The catalogue window's (sliced) catalogue when it is the printed
+    one (same settings), else None."""
+    from . import calib
+    if cat.get("sig") and cat["sig"] != calib.feedback_sig(g):
+        return None
+    c = calib.catalogue(context)
+    if len(c["cat"]["pieces"]) != len(cat.get("pieces", [])):
+        return None
+    return c
+
+
+def _catalogue_details(context, g, s, cat):
+    """0.26: per piece what it printed with, what it sliced as and your
+    feedback (rating, note, measured)."""
+    from ..core import calibration as cb
+    from . import calib, graphs
+    c = _same_catalogue(context, g, cat)
+    fb = {}
+    if c is not None:
+        calib.ensure_feedback(g, c["cat"])
+        fb = {f["n"]: f for f in calib.feedback_list(g)}
+    sc = dict(c["s"] if c is not None else s)
+    sc["fans"] = {"BRIDGE": g.fan_bridge, "CANT": g.fan_cant}
+    full = {p["n"]: p for p in (c["cat"]["pieces"] if c is not None else [])}
+    for i, piece in enumerate(cat.get("pieces", [])):
+        p = full.get(piece["n"], piece)
+        piece["printed_with"] = cb.printed_with(p, sc, s.get("fan_speed", 1.0))
+        if c is not None and c["classes"]:
+            piece["slices_as"] = graphs.slices_as(c["classes"][i])
+        f = fb.get(piece["n"])
+        if f:
+            piece["rating"] = f["rating"]
+            piece["rating_text"] = cb.RATING_NAMES.get(f["rating"], "")
+            piece["note"] = f["note"]
+            piece["measured_mm"] = f["measured"] if f["measured"] > 0 else None
+    cat["rated"] = {k: sum(1 for p in cat.get("pieces", []) if p.get("rating") == k)
+                    for k in cb.RATINGS}
+
+
+def catalogue_pictures(context, cat):
+    """{n: PNG bytes} per piece and the plate ('plate'), drawn as in the
+    catalogue window. Empty when the printed catalogue is not the one set."""
+    from ..core import threemf
+    from . import graphs
+    g = _g(context)
+    c = _same_catalogue(context, g, cat)
+    if c is None:
+        return {}
+    out = {}
+    graphs.theme()
+    graphs.PX[0] = 2.0
+    try:
+        for i, p in enumerate(c["cat"]["pieces"]):
+            img = graphs.catalogue_piece(c["cat"], i, c["segs"], c["skipped"])
+            out[p["n"]] = threemf.png_bytes(np.ascontiguousarray(img[::-1]))
+        out["plate"] = threemf.png_bytes(np.ascontiguousarray(
+            graphs.catalogue_plate(c["cat"])[::-1]))
+    finally:
+        graphs.PX[0] = 1.0
+    return out
+
+
+def feedback_json(r):
+    """The feedback file: per piece what it tested, printed with, sliced as
+    and how it came out, with the settings that matter for it."""
+    cat = r.get("catalogue") or {}
+    st = r.get("settings") or {}
+    keys = ("wire_mode", "speed_strut", "speed_down", "bridge_speed", "cant_speed", "dwell_ms",
+            "foot_dwell_ms", "cant_dwell", "apex_sag", "bridge_sag", "cant_sag", "strut_flow",
+            "bridge_flow", "cant_flow", "fan_speed", "strand_width", "nozzle_diameter",
+            "nozzle_temp", "filament_type", "lat_min_angle", "lat_down_angle", "lat_contact",
+            "lat_coast", "lat_ooze", "neighbors", "hotend_label")
+    return {"format": "gcode_gen_calibration_feedback", "format_version": 1,
+            "plugin_version": r.get("plugin_version"), "date": r.get("date"),
+            "model": r.get("model"), "export": r.get("export"), "printer": r.get("printer"),
+            "hotend": r.get("hotend"), "grid": cat.get("grid"), "tower_points": cat.get("height"),
+            "rated": cat.get("rated"),
+            "settings": {k: st[k] for k in keys if k in st},
+            "pieces": [{k: p.get(k) for k in ("n", "kind", "k", "length", "variant", "label",
+                                              "printed_with", "slices_as", "rating", "note",
+                                              "measured_mm")}
+                       for p in cat.get("pieces", [])]}
+
+
 def write(context, export_path=None):
     """Write <name>_report.html + .json (next to the export, else in the
     export folder). Returns the HTML path."""
@@ -183,10 +266,19 @@ def write(context, export_path=None):
     jpg_name = None
     if jpg and r.get("catalogue") and os.path.exists(jpg):
         jpg_name = os.path.relpath(jpg, os.path.dirname(base)).replace("\\", "/")
+    pics = {}
+    if r.get("catalogue"):
+        try:
+            pics = catalogue_pictures(context, r["catalogue"])
+        except Exception as e:
+            print("GCODE_GEN: catalogue pictures", e)
+        stem = base[:-len("_report")] if base.endswith("_report") else base
+        with open(stem + "_feedback.json", "w", encoding="utf-8") as f:
+            f.write(report.to_json(feedback_json(r)))
     with open(base + ".json", "w", encoding="utf-8") as f:
         f.write(report.to_json(r))
     with open(base + ".html", "w", encoding="utf-8") as f:
-        f.write(report.html(r, png, jpg_name))
+        f.write(report.html(r, png, jpg_name, pics))
     return base + ".html"
 
 

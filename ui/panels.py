@@ -1296,22 +1296,29 @@ class _Wire:
         if g.wire_mode == "TRUSS":
             col.prop(g, "triangulate")
         # 0.22: values per point, read from the cloud's attributes
-        _head(lay, "Per Point (attribute names)")
-        col = lay.column(align=True)
-        col.enabled = not classic
-        col.prop(g, "lat_attr_speed", text="Speed (mm/s)")
-        col.prop(g, "lat_attr_flow", text="Flow (x)")
-        col.prop(g, "lat_attr_sag", text="Sag (mm)")
-        col.prop(g, "lat_attr_fan", text="Fan (0-1)")
-        got = [n for n in (g.lat_attr_speed, g.lat_attr_flow, g.lat_attr_sag, g.lat_attr_fan)
-               if n and n in (state.POINT_ATTRS or [])]
+        # 0.26: only when switched on (the fields open with the checkbox)
         r = lay.row()
-        r.alignment = 'RIGHT'
-        r.label(text=("On the model: " + ", ".join(got)) if got else
-                "A line takes its end point's value", icon='CHECKMARK' if got else 'INFO')
-        r = lay.row()
-        r.alignment = 'RIGHT'
-        r.label(text="Pause, material: Modify Path", icon='BLANK1')
+        r.enabled = not classic
+        r.use_property_split = False
+        r.prop(g, "lat_use_attrs", text="Values per Point (attributes)")
+        if g.lat_use_attrs:
+            col = lay.column(align=True)
+            col.enabled = not classic
+            col.prop(g, "lat_attr_speed", text="Speed (mm/s)")
+            col.prop(g, "lat_attr_flow", text="Flow (x)")
+            col.prop(g, "lat_attr_sag", text="Sag (mm)")
+            col.prop(g, "lat_attr_fan", text="Fan (0-1)")
+            col.prop(g, "lat_attr_dwell", text="Dwell (ms)")
+            got = [n for n in (g.lat_attr_speed, g.lat_attr_flow, g.lat_attr_sag,
+                               g.lat_attr_fan, g.lat_attr_dwell)
+                   if n and n in (state.POINT_ATTRS or [])]
+            r = lay.row()
+            r.alignment = 'RIGHT'
+            r.label(text=("On the model: " + ", ".join(got)) if got else
+                    "A line takes its end point's value", icon='CHECKMARK' if got else 'INFO')
+            r = lay.row()
+            r.alignment = 'RIGHT'
+            r.label(text="Pause, material: Modify Path", icon='BLANK1')
         _head(lay, "Hot End")
         lay.prop(g, "check_collisions")
         from . import calib

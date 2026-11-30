@@ -11,6 +11,13 @@ ENUMS: class name -> {property: {item: description}}
 """
 
 TIPS = {
+    "GCG_CalibFeedback": {
+        "n": "The test piece's number (as in the catalogue)",
+        "rating": "How this piece came out on the plate: good, in between or failed",
+        "note": "A short note on this piece: what you see (sagged, snapped, blobs, ...)",
+        "measured": "Optional: a measurement in mm, e.g. how high the struts really reached "
+                    "or how far a span hangs down (0 = none)",
+    },
     "GCG_HotendRow": {
         "height": "Height above the nozzle tip, in mm",
         "radius": "How far the hot end reaches from the nozzle's centre at this height, "
@@ -477,6 +484,18 @@ TIPS = {
                    "steep the tower diagonals rise",
         "calib_height": "How many points high the towers are",
         "calib_bridges": "Bridge pieces: two towers with free points between them at the top",
+        "calib_struts": "Strut pieces: one tower whose own struts print with the tested "
+                        "values (do the verticals reach their height, do the bands hold?)",
+        "calib_t_dwell": "Test the dwell where a line arrives (ms; for struts: the apex "
+                         "dwell), replacing the setting",
+        "calib_dwell": "Dwell from .. to, in ms",
+        "calib_dwell_n": "How many dwell values from .. to",
+        "calib_feedback": "How each printed piece came out (rated in the catalogue window)",
+        "calib_fb_sig": "The catalogue the feedback belongs to",
+        "lat_use_attrs": "Read values per point (speed, flow, sag, fan, dwell) from the "
+                         "model's point attributes named below. Off: the settings everywhere",
+        "lat_attr_dwell": "Point attribute with the dwell in ms where a line arrives at the "
+                          "point (replaces the line's own dwell)",
         "calib_cants": "Cantilever pieces: one tower with an arm of free points",
         "calib_combine": "How the tested settings make rows of pieces",
         "calib_t_speed": "Test the speed of the span's lines (mm/s)",
@@ -992,6 +1011,10 @@ ENUMS = {
 
 
 # a material's type: the same words as the single filament
+ENUMS["GCG_CalibFeedback"] = {
+    "rating": {"NONE": "Not rated yet", "GOOD": "Printed as it should",
+               "MID": "Printed, but not well (sagged, thin, partly held)",
+               "BAD": "Failed (fell, snapped, did not hold)"}}
 ENUMS["GCG_Material"]["type"] = {k: v for k, v in ENUMS["GCG_Settings"]["filament"].items()
                                  if k != "CUSTOM"}
 # the Material effect
