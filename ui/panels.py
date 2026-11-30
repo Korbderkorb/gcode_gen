@@ -1227,7 +1227,8 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
             col.prop(g, "apex_sag")
             lay.prop(g, "wire_base")
         lay.prop(g, "check_collisions")
-        lay.prop(g, "nozzle_profile", text="Hot End")
+        from . import calib
+        calib.hotend_row(lay, g)
 
     def _lattice(self, context, lay, g):
         """Point Lattice (0.21): every kind of line with its own speed,
@@ -1262,8 +1263,23 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         col.prop(g, "ring_flow", text="Bed Line Flow")
         if g.wire_mode == "TRUSS":
             col.prop(g, "triangulate")
+        # 0.22: values per point, read from the cloud's attributes
+        col = lay.column(heading="Per Point", align=True)
+        col.enabled = not classic
+        col.prop(g, "lat_attr_speed", text="Speed (mm/s)")
+        col.prop(g, "lat_attr_flow", text="Flow (x)")
+        col.prop(g, "lat_attr_sag", text="Sag (mm)")
+        col.prop(g, "lat_attr_fan", text="Fan (0-1)")
+        got = [n for n in (g.lat_attr_speed, g.lat_attr_flow, g.lat_attr_sag, g.lat_attr_fan)
+               if n and n in (state.POINT_ATTRS or [])]
+        r = lay.row()
+        r.alignment = 'RIGHT'
+        r.label(text=("On the model: " + ", ".join(got)) if got else
+                "Attributes by these names: a line takes its end point's value",
+                icon='CHECKMARK' if got else 'INFO')
         lay.prop(g, "check_collisions")
-        lay.prop(g, "nozzle_profile", text="Hot End")
+        from . import calib
+        calib.hotend_row(lay, g)
         if adv(context):
             lay.prop(g, "lat_classic")
 
@@ -1328,19 +1344,8 @@ class GCG_PT_calibration(Sub, bpy.types.Panel):
         return context.scene.gcg.mode == "WIRE_LATTICE"
 
     def draw(self, context):
-        g = context.scene.gcg
-        lay = self.layout
-        col = lay.column(align=True)
-        for line in ("Bridges and cantilevers, each one point longer",
-                     "than the last. It prints with Unsupported: Print",
-                     "Anyway; set Max Bridge / Max Cantilever to the",
-                     "longest that held."):
-            col.label(text=line)
-        _split(lay)
-        col = lay.column(align=True)
-        col.prop(g, "calib_spacing")
-        col.prop(g, "calib_steps")
-        lay.operator("gcg.lattice_calibration", icon='MOD_LATTICE')
+        from . import calib
+        calib.draw_calibration_panel(self.layout, context)
 
 
 class GCG_PT_mix(Sub, bpy.types.Panel):
@@ -2047,6 +2052,13 @@ class GCG_PT_export(Step, bpy.types.Panel):
         row.operator("gcg.open_folder", icon='FILE_FOLDER')
         row.operator("gcg.show_report", icon='TEXT')
         row.operator("gcg.export_mesh_3mf", icon='MESH_DATA')
+        # 0.22: the print report
+        box = lay.box()
+        row = box.row(align=True)
+        row.operator("gcg.print_report", icon='DOCUMENTS')
+        row.operator("gcg.open_report", text="", icon='URL')
+        row.operator("gcg.load_report", text="", icon='IMPORT')
+        box.prop(g, "report_on_export")
         if g.last_export:
             lay.label(text=g.last_export, icon='FILE')
 

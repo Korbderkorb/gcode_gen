@@ -69,6 +69,7 @@ class Toolpath:
         self.normal = np.zeros((n, 3))
         self.overhang = np.zeros(n)
         self._material = np.zeros(n, np.int16)
+        self._fan = np.full(n, np.nan, np.float32)
         self.meta = {}
 
     # material (0.15): index into the print's material list, per point (the
@@ -87,6 +88,23 @@ class Toolpath:
     def material(self, value):
         self._material = np.asarray(value).astype(np.int16).reshape(-1)
 
+    # fan (0.22): the part-cooling fan (0..1) for the segment ARRIVING at the
+    # point, NaN = the usual fan (the filament's, or the kind of line's).
+    # Like material it follows the path's length; only Point Lattice sets it
+    # (point attributes, the calibration catalogue).
+    @property
+    def fan(self):
+        n = len(self.pos)
+        f = getattr(self, "_fan", None)
+        if f is None or len(f) != n:
+            f = np.full(n, np.nan, np.float32)
+            self._fan = f
+        return f
+
+    @fan.setter
+    def fan(self, value):
+        self._fan = np.asarray(value, np.float32).reshape(-1)
+
     def __len__(self):
         return len(self.pos)
 
@@ -95,6 +113,7 @@ class Toolpath:
         for c in self.CHANNELS:
             setattr(t, c, getattr(self, c).copy())
         t.material = self.material.copy()
+        t.fan = self.fan.copy()
         t.meta = dict(self.meta)
         return t
 
@@ -103,6 +122,7 @@ class Toolpath:
         for c in self.CHANNELS:
             setattr(t, c, getattr(self, c)[mask])
         t.material = self.material[mask]
+        t.fan = self.fan[mask]
         t.meta = dict(self.meta)
         return t
 

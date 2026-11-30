@@ -40,6 +40,22 @@ Unsupported lines: SUPPORT adds braces until they are held (else skips
 them), SKIP leaves them out, ANYWAY prints them (HANG). Skipped lines are
 returned for the preview.
 
+Values per point (0.22, build(values=...)): a LINE takes the value of the
+point it ends at, or, where that point has none (NaN), of the point it
+starts from; neither: the settings. So a part of the cloud (a test piece's
+span) can carry its own values while the points around it (its towers)
+carry NaN and print as set.
+
+  flow       x the class's flow
+  speed      x the class's speed          speed_mms  the speed in mm/s
+  sag        sag compensation in mm at the line's end (a strut's apex, a
+             cantilever's free end, a bridge's middle), replacing the
+             class's own (bridges / cantilevers: mm per 10 mm)
+  fan        the part-cooling fan 0..1 for the line (tp.fan)
+  pause      ms dwell where a line arrives at the point (at least the
+             class's dwell; -1 = wait for confirmation)
+  material   index into the print's materials
+
 No bpy in here.
 """
 
@@ -55,6 +71,8 @@ MODES = ("TRUSS", "LATTICE", "FLOORS", "PILLARS")
 LEGACY = {"ZIGZAG": "TRUSS", "SPIKE": "TRUSS", "SPIKE_RETRACE": "TRUSS"}
 
 STRUT, DOWN, BRIDGE, CANT, BRACE, BED, HANG = range(7)
+# the values a point may carry (build(values=...), 0.22)
+VALUE_KEYS = ("flow", "speed", "speed_mms", "sag", "fan", "pause", "material")
 CLASS_NAMES = ("Strut", "Down strut", "Bridge", "Cantilever", "Support strut", "Bed line",
                "Unsupported (printed anyway)")
 CLASS_FEATURE = {STRUT: "STRUT", DOWN: "STRUT", BRIDGE: "BRIDGE", CANT: "CANTILEVER",
@@ -182,6 +200,33 @@ class _Printer:
         self.count = {c: 0 for c in range(7)}
         self.hold = []                  # (point, class) for the preview: where lines end free
         self.last_up = None
+        # values per point (0.22): node arrays, NaN = none; per emitted point
+        # the value of the line it belongs to
+        self.vals = {}
+        self.cur_v = {}
+        self.pv = {k: [] for k in VALUE_KEYS}
+        self.lines = []                 # (input a, input b, class) per printed line
+
+    def set_values(self, values, n_in):
+        for key in VALUE_KEYS:
+            v = (values or {}).get(key)
+            if v is None:
+                continue
+            v = np.asarray(v, float).reshape(-1)
+            if len(v) != n_in:
+                raise ValueError(f"point attribute '{key}': {len(v)} values for {n_in} points")
+            v = v[self.G.orig].copy()
+            v[~np.isfinite(v)] = np.nan
+            self.vals[key] = v
+
+    def _line_values(self, a, b):
+        out = {}
+        for key, v in self.vals.items():
+            x = v[b]
+            if not np.isfinite(x):
+                x = v[a]
+            out[key] = float(x)
+        return out
 
     # ------------------------------------------------------------ emitting
     def _add(self, p, travel, cls, pause=0.0, src=-1):
@@ -194,6 +239,9 @@ class _Printer:
         self.pause.append(float(pause))
         self.src.append(int(src))
         self.layer.append(self.layer_now)
+        cv = {} if travel else self.cur_v
+        for key in self.vals:
+            self.pv[key].append(cv.get(key, math.nan))
         if not travel:
             self.top = max(self.top, float(p[2]))
 
@@ -235,11 +283,15 @@ class _Printer:
         nxy = np.linalg.norm(dxy)
         dxy = dxy / nxy if nxy > 1e-9 else np.array([1.0, 0.0])
         up = G.P[b, 2] > G.P[a, 2] + o["tol"] * 0.5
+        self.cur_v = self._line_values(a, b) if self.vals else {}
+        sag_v = self.cur_v.get("sag", math.nan)
+        own = math.isfinite(sag_v)
+        sag_v = max(sag_v, 0.0) if own else 0.0
         if cls in (STRUT, BRACE) and up:
             if o["foot_knot"] > 0 and self.last_up != a:
                 self._add((pa[0] + dxy[0] * o["foot_knot"], pa[1] + dxy[1] * o["foot_knot"],
                            pa[2]), False, cls)
-            pb[2] += o["sag"]
+            pb[2] += sag_v if own else o["sag"]
             self._add(pb, False, cls, o["dwell"], G.orig[b])
             if o["knot"] > 0:
                 self._add((pb[0] + dxy[0] * o["knot"], pb[1] + dxy[1] * o["knot"], pb[2]),
@@ -247,19 +299,21 @@ class _Printer:
         elif cls == DOWN:
             self._add(pb, False, cls, o["foot_dwell"], G.orig[b])
         elif cls in (BRIDGE, BED):
-            lift = o["bridge_sag"] * L / 10.0 if cls == BRIDGE else 0.0
+            lift = (sag_v if own else o["bridge_sag"] * L / 10.0) if cls == BRIDGE else 0.0
             if lift > 1e-4:
                 m = (np.asarray(pa) + pb) / 2.0
                 m[2] += lift
                 self._add(m, False, cls)
             self._add(pb, False, cls, 0.0, G.orig[b])
         else:                           # CANT / HANG
-            pb[2] += o["cant_sag"] * L / 10.0
+            pb[2] += sag_v if own else o["cant_sag"] * L / 10.0
             self._add(pb, False, cls, o["cant_dwell"], G.orig[b])
             self.hold.append((G.P[b].copy(), cls))
+        self.cur_v = {}
         self.last_up = b if (cls in (STRUT, BRACE) and up) else None
         self.cur = b
         self.count[cls] += 1
+        self.lines.append((int(G.orig[a]), int(G.orig[b]), int(cls)))
         if k is not None:
             self.printed[k] = True
         # support
@@ -552,7 +606,7 @@ def _truss_band(pr, bi, bands):
 
 def build(points, s, values=None, progress=None, standing=None):
     """The lattice as a Toolpath. values: per-input-point attributes
-    {"flow", "speed", "pause", "material"} (optional). standing: a mask of
+    (VALUE_KEYS, see the module notes; optional). standing: a mask of
     input-unique nodes held from the start (the sketch: a piece cut out of
     a larger lattice)."""
     o = options(s)
@@ -561,6 +615,7 @@ def build(points, s, values=None, progress=None, standing=None):
     if not len(G.P):
         raise ValueError("Point Lattice: no points")
     pr = _Printer(G, o)
+    pr.set_values(values, len(np.asarray(points).reshape(-1, 3)))
     bands = [list(np.nonzero(G.band == b)[0]) for b in range(G.nb)]
     if G.nb < 2:
         pr.o["notes"] = [f"only {G.nb} height band(s): check the Grouping Tolerance "
@@ -652,37 +707,43 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
     tp.height[:] = o["width"]
     tp.layer = np.array(pr.layer, np.int32)
     src = np.array(pr.src, np.int64)
-    for key, v in (values or {}).items():
-        if v is not None and len(np.asarray(v).reshape(-1)) != n_in:
-            raise ValueError(f"point attribute '{key}': {len(np.asarray(v).reshape(-1))} values "
-                             f"for {n_in} points")
-    if values:
-        on = src >= 0
-        for key in ("flow", "speed"):
-            v = values.get(key)
-            if v is not None:
-                v = np.asarray(v, float).reshape(-1)
-                fac = np.where(on, v[np.maximum(src, 0)], 1.0)
-                fac = np.where(np.isfinite(fac), fac, 1.0)
-                if key == "flow":
-                    tp.flow = tp.flow * fac
-                else:
-                    tp.speed = np.where(tp.travel, tp.speed, tp.speed * fac)
-        v = values.get("pause")
-        if v is not None:
-            v = np.asarray(v, float).reshape(-1)
-            pv = np.where(on & ~tp.travel, v[np.maximum(src, 0)], 0.0)
-            tp.pause = np.where(pv < 0, pv, np.maximum(tp.pause, pv))
-        mv = values.get("material")
-        if mv is not None:
-            mv = np.asarray(mv, float).reshape(-1)
-            per = np.where(src >= 0, np.rint(mv[np.maximum(src, 0)]), -1).astype(np.int64)
-            last = int(per[per >= 0][0]) if (per >= 0).any() else 0
-            for i in range(n):
-                if per[i] < 0:
-                    per[i] = last
-                last = per[i]
-            tp.material = np.maximum(per, 0)
+    PV = {k: np.array(v, float) for k, v in pr.pv.items() if k in pr.vals}
+    pr_ = ~tp.travel
+    if "flow" in PV:
+        f = PV["flow"]
+        tp.flow = np.where(pr_ & np.isfinite(f), tp.flow * np.where(np.isfinite(f), f, 1.0),
+                           tp.flow)
+    if "speed" in PV:
+        f = PV["speed"]
+        tp.speed = np.where(pr_ & np.isfinite(f) & (f > 0),
+                            tp.speed * np.where(np.isfinite(f), f, 1.0), tp.speed)
+    if "speed_mms" in PV:
+        f = PV["speed_mms"]
+        tp.speed = np.where(pr_ & np.isfinite(f) & (f > 0), np.where(np.isfinite(f), f, 0.0),
+                            tp.speed)
+    if "fan" in PV:
+        tp.fan = np.where(pr_, np.clip(PV["fan"], 0.0, 1.0), np.nan)
+    if "pause" in pr.vals:
+        # where a line arrives at a point (the point's own value)
+        v = pr.vals["pause"]
+        node = np.full(n, -1, np.int64)
+        inv = {int(o_): i for i, o_ in enumerate(G.orig)}
+        for i in range(n):
+            if src[i] >= 0 and pr_[i]:
+                node[i] = inv.get(int(src[i]), -1)
+        pv = np.where(node >= 0, v[np.maximum(node, 0)], 0.0)
+        pv = np.where(np.isfinite(pv), pv, 0.0)
+        tp.pause = np.where(pv < 0, pv, np.maximum(tp.pause, pv))
+    if "material" in pr.vals:
+        # a line prints in its material; a travel takes the next line's
+        per = np.where(pr_ & np.isfinite(PV["material"]), np.rint(PV["material"]), -1)
+        per = per.astype(np.int64)
+        nxt = int(per[per >= 0][0]) if (per >= 0).any() else 0
+        for i in range(n - 1, -1, -1):
+            if per[i] < 0:
+                per[i] = nxt
+            nxt = per[i]
+        tp.material = np.maximum(per, 0)
     seg_travel = tp.travel.copy()
     hits = []
     n_hits, worst = 0, 0.0
@@ -692,7 +753,7 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
             tp.pos, seg_travel, profile,
             progress=None if progress is None else (lambda f, t: progress(0.7 + 0.3 * f, t)))
     c = pr.count
-    used = sorted(k for k, v in (values or {}).items() if v is not None)
+    used = sorted(pr.vals)
     lines = [f"Point Lattice ({o['mode'].title()}): {len(G.P):,} points, {len(G.E):,} lines, "
              f"{G.nb} bands",
              f"Struts {c[STRUT]} · down {c[DOWN]} · bridges {c[BRIDGE]} · cantilevers {c[CANT]} "
@@ -705,17 +766,18 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
     if used:
         lines.append("Point attributes: " + ", ".join(used))
     if o["check"]:
+        lines.append(wf.hotend_line(s))
         lines.append("COLLISIONS: none detected" if not n_hits else
                      f"COLLISIONS: {n_hits} sample(s), worst {worst:.1f} mm inside the hot end")
     sk = np.array([np.concatenate([a, b]) for a, b in pr.skipped], float).reshape(-1, 6)
     br = np.array([np.concatenate([a, b]) for a, b in pr.braces], float).reshape(-1, 6)
     tp.meta = {"mode": "LATTICE", "status": "\n".join(lines), "warnings": warnings,
                "collisions": hits, "lattice_edges": int(len(G.E)),
-               "source_index": src, "point_attributes": sorted(k for k, v in (values or {}).items()
-                                                               if v is not None),
+               "source_index": src, "point_attributes": used,
                "lattice_counts": {CLASS_NAMES[k]: int(v) for k, v in c.items()},
                "lattice_skipped": sk, "lattice_braces": br,
-               "lattice_class": cls.astype(np.int8)}
+               "lattice_class": cls.astype(np.int8),
+               "lattice_lines": np.array(pr.lines, np.int64).reshape(-1, 3)}
     return tp
 
 

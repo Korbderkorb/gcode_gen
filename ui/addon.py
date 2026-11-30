@@ -4,7 +4,7 @@ __init__ so the core can be imported without Blender)."""
 import bpy
 from bpy.app.handlers import persistent
 
-from . import bridge, draw, graphs, hud, live, operators, panels, props, side, state
+from . import bridge, calib, draw, graphs, hud, live, operators, panels, props, reporting, side, state
 
 
 def _is(idb, obj):
@@ -98,6 +98,20 @@ def _migrate(scene):
         live.SUSPEND += 1
         try:
             g.tool_on = True
+        finally:
+            live.SUSPEND -= 1
+    # 0.22: the hot end as a table + preset (core/hotends.py): a file from
+    # before keeps its shape (the old default = the Generic preset)
+    if not len(g.hotend_rows):
+        from ..core import hotends
+        from . import props
+        live.SUSPEND += 1
+        try:
+            rows = hotends.from_text(g.nozzle_profile) or hotends.BUILTIN["generic"][1]
+            if not g.get("hotend_id"):
+                g["hotend_id"] = "generic" if rows == hotends.clean(
+                    hotends.BUILTIN["generic"][1]) else "custom"
+            props.write_hotend(g, rows)
         finally:
             live.SUSPEND -= 1
     # 0.21: Zigzag / Spike / Spike Retrace were removed: Truss instead
@@ -200,6 +214,8 @@ def register():
     props.refresh_printer_items()
     props.register()
     operators.register()
+    calib.register()
+    reporting.register()
     panels.register()
     graphs.register()
     draw.register()
@@ -226,6 +242,8 @@ def unregister():
     draw.unregister()
     graphs.unregister()
     panels.unregister()
+    reporting.unregister()
+    calib.unregister()
     operators.unregister()
     props.unregister()
     state.clear()

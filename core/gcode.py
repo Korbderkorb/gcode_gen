@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 
 
 def line_area(w, h):
@@ -721,7 +721,11 @@ def emit_standalone(tp, s, slug):
     # the fan layer on; back to the filament's fan after
     feat_fan = {int(k): int(round(max(min(float(v), 1.0), 0.0) * 255))
                 for k, v in (s.get("feature_fan") or {}).items()}
+    # 0.22: a fan per point (Point Lattice point attributes, the calibration
+    # catalogue): NaN = the fan of the kind of line
+    pt_fan = tp.fan if np.isfinite(tp.fan).any() else None
     fan_now = None
+
     temp_first, temp = int(round(s["nozzle_temp_first"])), int(round(s["nozzle_temp"]))
     bed_first, bed = int(round(s["bed_temp_first"])), int(round(s["bed_temp"]))
     cur_layer = -1
@@ -860,11 +864,19 @@ def emit_standalone(tp, s, slug):
             if f != last_feat:
                 last_feat = f
                 w(f";TYPE:{_TYPE.get(int(f), 'Custom')}")
-                if feat_fan and fan_now is not None:
+                if feat_fan and fan_now is not None and pt_fan is None:
                     want = feat_fan.get(int(f), fan_val)
                     if want != fan_now:
                         w(f"M106 S{want} ; fan for this kind of line")
                         fan_now = want
+            if pt_fan is not None and fan_now is not None:
+                fv = float(pt_fan[i])
+                want = int(round(max(min(fv, 1.0), 0.0) * 255)) if math.isfinite(fv) \
+                    else feat_fan.get(int(f), fan_val)
+                if want != fan_now:
+                    w(f"M106 S{want} ; fan for this line" if math.isfinite(fv)
+                      else f"M106 S{want} ; fan for this kind of line")
+                    fan_now = want
             if E[i] > 0:
                 w(f"G1 X{x:.3f} Y{y:.3f} Z{z:.3f} E{E[i]:.5f} F{V[i] * 60:.0f}")
             elif L[i] > 0:

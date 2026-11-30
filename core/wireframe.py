@@ -53,6 +53,14 @@ def parse_profile(values):
     return pairs, True
 
 
+def hotend_line(s, measured=True):
+    """The status line about the hot-end shape (0.22: presets)."""
+    label = s.get("hotend_label")
+    if s.get("hotend_measured", measured if label is None else False):
+        return f"Hot end: {label or 'your shape'} (measured)"
+    return f"Hot end: {label or 'default'} - APPROXIMATE, measure yours"
+
+
 def cone_radius(profile, dz):
     if dz <= profile[0][0]:
         return profile[0][1]
@@ -792,7 +800,7 @@ def classic_toolpath(points, s, values=None, progress=None):
 
 def _wire_status(tp, s, head, tol=0.2):
     profile, measured = parse_profile(s.get("nozzle_profile") or [])
-    lines = [head, f"Hot end: {'measured' if measured else 'DEFAULT GUESS - measure yours'}"]
+    lines = [head, hotend_line(s, measured)]
     if s.get("check", True) and len(tp.pos) > 1:
         pts, worst, first, hits = check_collisions(tp.pos, tp.travel, profile, tol=tol)
         tp.meta["collisions"] = pts

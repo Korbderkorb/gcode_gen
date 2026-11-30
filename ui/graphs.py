@@ -1726,3 +1726,272 @@ def legend_swatch(kind, colour=None):
     elif kind.startswith("num:"):
         marker(img, kind[4:], w / 2, y)
     return img
+
+
+# --------------------------------------------------------------------------
+# 0.22: the hot-end shape and the calibration catalogue
+# --------------------------------------------------------------------------
+
+HOT_Z = (0.36, 0.62, 0.98, 1.0)     # heights (as the editor's table)
+HOT_R = (0.96, 0.52, 0.30, 1.0)     # radii
+
+
+def _box(img, x0, y0, x1, y1, colour, fill=True, alpha=1.0, width=0.8):
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    if fill:
+        fill_poly(img, pts, colour, alpha)
+    else:
+        polyline(img, pts, colour, width, closed=True, alpha=alpha)
+
+
+def hotend_drawing(rows, clear_deg=None, size=BIG):
+    """The hot end's side outline (mirrored about the nozzle axis) from its
+    rows (h, r): numbered heights on the left, radii on the right (in the
+    table's order), and the steepest strand that clears it, dashed."""
+    img = canvas(size, PANEL, grid=False)
+    W, H = design(img)
+    rows = [(float(h), float(r)) for h, r in rows]
+    if not rows:
+        text(img, "no rows", W / 2, H / 2, WARN, 7.0, align="center")
+        return img
+    srt = sorted(rows)
+    hmax = max(max(h for h, _ in srt), 1.0)
+    rmax = max(max(r for _, r in srt), 1.0)
+    top = hmax * 1.15 + 1.0
+    sc = min((W - 96) / (2 * rmax), (H - 50) / top)
+    cx, by = W / 2, 24.0
+
+    def Pt(r, h):
+        return (cx + r * sc, by + h * sc)
+
+    outline = ([Pt(-srt[-1][1], top)] + [Pt(-r, h) for h, r in reversed(srt)]
+               + [Pt(r, h) for h, r in srt] + [Pt(srt[-1][1], top)])
+    fill_poly(img, outline, FAINT, 0.55)
+    polyline(img, outline, INK, 1.2)
+    polyline(img, [(cx, by - 10), (cx, H - 20)], DIM, 0.8, dash=3.0)
+    polyline(img, [(14, by), (W - 14, by)], GRID, 0.8)
+    if clear_deg is not None and clear_deg < 89.5:
+        t = math.radians(clear_deg)
+        L = min((W / 2 - 40) / max(math.cos(t), 1e-3), (H - by - 24) / max(math.sin(t), 1e-3))
+        for sgn in (1, -1):
+            polyline(img, [(cx, by), (cx + sgn * L * math.cos(t), by + L * math.sin(t))],
+                     GOOD, 1.1, dash=3.0, alpha=0.9)
+        text(img, f"strands up to {clear_deg:.0f} deg clear it", cx, by - 13, GOOD, 5.5,
+             align="center")
+    used = []
+    order = sorted(range(len(rows)), key=lambda i: rows[i][0])
+    for i in order:
+        h, r = rows[i]
+        x, y = Pt(r, h)
+        polyline(img, [(cx, y), (x, y)], HOT_R, 1.0, alpha=0.9)
+        dots(img, [(x, y)], HOT_R, 1.6)
+        dots(img, [(cx, y)], HOT_Z, 1.4)
+        ly = max(y, (used[-1] + 14) if used else y)
+        used.append(ly)
+        polyline(img, [(cx - 3, y), (40, ly)], HOT_Z, 0.6, alpha=0.45)
+        polyline(img, [(x + 3, y), (W - 40, ly)], HOT_R, 0.6, alpha=0.45)
+        marker(img, i + 1, 14, ly, HOT_Z, 5.5)
+        text(img, f"{h:g}", 23, ly - 3, HOT_Z, 6.0)
+        marker(img, i + 1, W - 14, ly, HOT_R, 5.5)
+        text(img, f"{r:g}", W - 23, ly - 3, HOT_R, 6.0, align="right")
+    text(img, "height above tip (mm)", 8, H - 11, HOT_Z, 5.5)
+    text(img, "radius (mm)", W - 8, H - 11, HOT_R, 5.5, align="right")
+    return img
+
+
+def catalogue_segments(cat, tp):
+    """Per piece: [(a, b, class)] of the sliced catalogue's printed lines,
+    and its skipped lines [(a, b)]."""
+    from ..core import lattice as lt
+    dx, dy, _ = cat["grid"]
+    boxes = np.array([p["box"] for p in cat["pieces"]], float).reshape(-1, 4)
+    m = 0.6 * min(dx, dy)
+    segs = [[] for _ in cat["pieces"]]
+    skipped = [[] for _ in cat["pieces"]]
+    if tp is None or not len(boxes):
+        return segs, skipped
+
+    def owner(q):
+        i = np.nonzero((boxes[:, 0] - m <= q[0]) & (q[0] <= boxes[:, 2] + dx + m)
+                       & (boxes[:, 1] - m <= q[1]) & (q[1] <= boxes[:, 3] + m))[0]
+        return int(i[0]) if len(i) else -1
+
+    cls = tp.meta.get("lattice_class", np.zeros(len(tp.pos), np.int8))
+    P = tp.pos
+    for i in range(1, len(P)):
+        if tp.travel[i]:
+            continue
+        o = owner(P[i])
+        if o >= 0:
+            segs[o].append((P[i - 1], P[i], int(cls[i]) if cls[i] >= 0 else lt.STRUT))
+    for row in np.asarray(tp.meta.get("lattice_skipped", np.zeros((0, 6))), float).reshape(-1, 6):
+        o = owner(row[3:])
+        if o >= 0:
+            skipped[o].append((row[:3], row[3:]))
+    return segs, skipped
+
+
+def slices_as(c):
+    """What a piece's span sliced as, in a few words."""
+    from ..core import lattice as lt
+    names = ((lt.BRIDGE, "bridge"), (lt.CANT, "cantilever"), (lt.HANG, "unsupported"),
+             (lt.STRUT, "strut"), (lt.DOWN, "down"), (lt.BRACE, "support"))
+    bits = [f"{c[k]} {n}" for k, n in names if c.get(k)]
+    if c.get("skipped"):
+        bits.append(f"{c['skipped']} left out")
+    return "span: " + (", ".join(bits) if bits else "nothing")
+
+
+def _segs_by_colour(segs, f):
+    """{(colour, width): [(p, q) 2D]} so each colour is one stroke call (a
+    call costs the whole picture: few calls keep big pictures fast)."""
+    from ..core import lattice as lt
+    out = {}
+    for a, b, c in segs:
+        key = (LAT_COLOURS.get(c, GOOD), 1.5 if c != lt.DOWN else 1.1)
+        out.setdefault(key, []).append((f(a), f(b)))
+    return out
+
+
+def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=True,
+              text_size=6.0):
+    """One piece in the box (x0, y0, w, h) (design px, y up): its side view
+    (X-Z) above its top view (X-Y), its number and (labels) its settings and
+    what its span sliced as. Drawn on a small picture of its own, then put in
+    place (every stroke costs its whole picture)."""
+    from ..core import calibration as cb, lattice as lt
+    k = PX[0]
+    X0, Y0 = int(math.floor(x0 * k)), int(math.floor(y0 * k))
+    X1, Y1 = min(int(math.ceil((x0 + w) * k)), img.shape[1]), \
+        min(int(math.ceil((y0 + h) * k)), img.shape[0])
+    sub = img[Y0:Y1, X0:X1].copy()
+    ox0, oy0 = X0 / k, Y0 / k
+    x0, y0 = x0 - ox0, y0 - oy0
+    dx, dy, dz = cat["grid"]
+    bx0, by0, bx1, by1 = p["box"]
+    bx1 += dx
+    ztop = (cat["height"] - 1) * dz
+    lab_h = (3 * text_size + 14) if labels else 0.0
+    span_x = max(bx1 - bx0, 1.0)
+    z_room = ztop * 1.3 + 0.3 * dz
+    y_room = (by1 - by0)
+    sc = min((w - 36) / span_x, (h - lab_h - 14) / max(z_room + y_room + 0.8 * dy, 1.0))
+    ox = x0 + 28 + (w - 36 - span_x * sc) / 2
+    top_y = y0 + lab_h + 5
+    side_y = top_y + y_room * sc + 0.8 * dy * sc
+
+    def S(q):
+        return (ox + (q[0] - bx0) * sc, side_y + q[2] * sc)
+
+    def T(q):
+        return (ox + (q[0] - bx0) * sc, top_y + (q[1] - by0) * sc)
+
+    _stroke(sub, [[(x0 + 22, side_y), (x0 + w - 4, side_y)]], GRID, 0.8)
+    for (col, wd), ss in _segs_by_colour(segs, S).items():
+        _stroke(sub, ss, col, wd)
+    for (col, wd), ss in _segs_by_colour(segs, T).items():
+        _stroke(sub, ss, col, 0.9, alpha=0.8)
+    if skipped:
+        _stroke(sub, [(S(a), S(b)) for a, b in skipped], SKIP_RED, 1.2, dash=2.0)
+    pts = cat["points"][p["idx"]]
+    dots(sub, [S(q) for q in pts], WHITE, 0.9)
+    if len(p["span"]):
+        dots(sub, [S(q) for q in cat["points"][p["span"]]], MARK, 1.0)
+    marker(sub, p["n"], x0 + 12, side_y + ztop * sc * 0.5, MARK, 7.0)
+    if labels:
+        head, vals = cb.piece_label(p)
+        text(sub, head, x0 + 6, y0 + lab_h - text_size - 4, INK, text_size)
+        text(sub, vals, x0 + 6, y0 + lab_h - 2 * text_size - 8,
+             MARK if p["variant"] else DIM, text_size)
+        if classes is not None:
+            text(sub, slices_as(classes), x0 + 6, y0 + lab_h - 3 * text_size - 12,
+                 WARN if (classes.get(lt.HANG) or classes.get("skipped")) else DIM,
+                 text_size * 0.9)
+    img[Y0:Y1, X0:X1] = sub
+
+
+def _plate(img, cat, x0, y0, w, h):
+    """The plate from above in the box: every piece, numbered (on a picture
+    of its own, put in place)."""
+    k = PX[0]
+    X0, Y0 = int(math.floor(x0 * k)), int(math.floor(y0 * k))
+    X1, Y1 = min(int(math.ceil((x0 + w) * k)), img.shape[1]), \
+        min(int(math.ceil((y0 + h) * k)), img.shape[0])
+    sub = img[Y0:Y1, X0:X1].copy()
+    _plate_draw(sub, cat, x0 - X0 / k, y0 - Y0 / k, w, h)
+    img[Y0:Y1, X0:X1] = sub
+
+
+def _plate_draw(img, cat, x0, y0, w, h):
+    pw, pd, _ = cat["size"]
+    sc = min(w / max(pw, 1.0), (h - 10) / max(pd, 1.0))
+    ox, oy = x0 + (w - pw * sc) / 2, y0 + (h - pd * sc) / 2
+    for p in cat["pieces"]:
+        bx0, by0, bx1, by1 = p["box"]
+        bx1 += cat["grid"][0]
+        col = LAT_COLOURS[2] if p["kind"] == "BRIDGE" else LAT_COLOURS[3]
+        _box(img, ox + bx0 * sc, oy + by0 * sc, ox + bx1 * sc, oy + max(by1 * sc, by0 * sc + 1.5),
+             col, alpha=0.9)
+        text(img, str(p["n"]), ox + bx1 * sc + 2, oy + by0 * sc - 1, INK, 4.5)
+
+
+def catalogue_overview(cat, size=BIG):
+    """The plate from above: every piece, numbered (the window's first page)."""
+    img = canvas(size, PANEL, grid=False)
+    W, H = design(img)
+    _plate(img, cat, 12, 26, W - 24, H - 40)
+    pw, pd, _ = cat["size"]
+    text(img, f"{len(cat['pieces'])} pieces, {pw:.0f} x {pd:.0f} mm, from above",
+         W / 2, 10, INK, 6.5, align="center")
+    return img
+
+
+def catalogue_page(cat, row, segs, skipped, size=BIG):
+    """One row of the catalogue (a kind x one variant): its pieces stacked."""
+    img = canvas(size, PANEL, grid=False)
+    W, H = design(img)
+    ps = [i for i, p in enumerate(cat["pieces"]) if p["row"] == row]
+    ch = (H - 6) / max(len(ps), 1)
+    for k, i in enumerate(ps):
+        y0 = H - 3 - (k + 1) * ch
+        if k:
+            polyline(img, [(8, y0 + ch), (W - 8, y0 + ch)], GRID, 0.6)
+        _cat_cell(img, cat, cat["pieces"][i], segs[i], skipped[i], 3, y0, W - 6, ch,
+                  labels=False)
+    return img
+
+
+def catalogue_sheet(cat, segs, skipped, classes, header=(), cell=(230, 150)):
+    """The whole catalogue as one picture (the JPG): a header with the
+    settings, the plate from above, then every piece in its row and column
+    with its settings below it. Rows bottom to top (Blender images)."""
+    cw, chh = cell
+    ncol = (max(p["col"] for p in cat["pieces"]) + 1) if cat["pieces"] else 1
+    nrow = (max(p["row"] for p in cat["pieces"]) + 1) if cat["pieces"] else 1
+    W = max(ncol * cw + 20, 560)
+    head_h = 22 + 10 * max(len(header) - 1, 0) + 8
+    ov_h = 160
+    H = head_h + ov_h + nrow * chh + 16
+    k = PX[0]
+    img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
+    img[:] = PANEL
+    y = H - 18
+    for i, line in enumerate(header):
+        text(img, line, 12, y, MARK if i == 0 else INK, 8.0 if i == 0 else 6.0)
+        y -= 14 if i == 0 else 10
+    _plate(img, cat, 20, H - head_h - ov_h + 6, W - 40, ov_h - 12)
+    frames = []
+    for p in cat["pieces"]:
+        x0 = 10 + p["col"] * cw
+        y0 = H - head_h - ov_h - (p["row"] + 1) * chh - 4
+        a, b, c, d = (x0 + 2, y0 + 2), (x0 + cw - 2, y0 + 2), (x0 + cw - 2, y0 + chh - 2), \
+            (x0 + 2, y0 + chh - 2)
+        frames += [(a, b), (b, c), (c, d), (d, a)]
+    if frames:
+        _stroke(img, frames, GRID, 0.8)
+    for i, p in enumerate(cat["pieces"]):
+        x0 = 10 + p["col"] * cw
+        y0 = H - head_h - ov_h - (p["row"] + 1) * chh - 4
+        _cat_cell(img, cat, p, segs[i], skipped[i], x0 + 2, y0 + 2, cw - 4, chh - 4,
+                  classes[i] if classes else None, labels=True)
+    return img

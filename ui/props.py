@@ -97,6 +97,12 @@ def apply_printer(g, slug):
             apply_quality(g, "Q:" + n, st)
     except Exception as e:
         print("GCODE_GEN: quality preset", e)
+    # 0.22: the printer's hot end (your preset made for it, else the built-in)
+    try:
+        from ..core import hotends
+        apply_hotend(g, hotends.printer_default(slug))
+    except Exception as e:
+        print("GCODE_GEN: hot end", e)
     live.request("preview")
 
 
@@ -751,6 +757,85 @@ class GCG_HeaterDef(bpy.types.PropertyGroup):
     wait_cmd: StringProperty(name="Wait", default="M191 S{t}")
 
 
+# ---- hot-end shape (0.22, core/hotends.py) --------------------------------
+_HOTEND_GUARD = [0]
+_HOTEND_ITEMS = []
+
+
+def hotend_rows(g):
+    return [(r.height, r.radius) for r in g.hotend_rows]
+
+
+def _hotend_rows_update(self, context):
+    """A row edited: the shape is now this file's own (unless it still
+    matches the preset), the collision check reads the new text."""
+    if _HOTEND_GUARD[0]:
+        return
+    g = context.scene.gcg
+    write_hotend(g, hotend_rows(g), keep_id=True)
+
+
+def write_hotend(g, rows, keep_id=False):
+    from ..core import hotends
+    _HOTEND_GUARD[0] += 1
+    try:
+        rows = hotends.clean(rows)
+        if [tuple(map(float, r)) for r in hotend_rows(g)] != [tuple(r) for r in rows] \
+                and not keep_id:
+            g.hotend_rows.clear()
+            for h, r in rows:
+                it = g.hotend_rows.add()
+                it.height, it.radius = h, r
+        if keep_id and g.hotend_id != "custom":
+            p = hotends.all_presets().get(g.hotend_id)
+            if p is None or hotends.clean(p["rows"]) != rows:
+                g["hotend_id"] = "custom"
+        text = hotends.to_text(rows)
+        if text and text != g.nozzle_profile:
+            g.nozzle_profile = text
+    finally:
+        _HOTEND_GUARD[0] -= 1
+
+
+def hotend_items(self, context):
+    from ..core import hotends
+    _HOTEND_ITEMS.clear()
+    for i, (k, p) in enumerate(hotends.all_presets().items()):
+        _HOTEND_ITEMS.append((k, p["label"], p["note"] or p["label"],
+                              'CHECKMARK' if p["measured"] else 'BLANK1', _num(k)))
+    _HOTEND_ITEMS.append(("custom", "Custom (this file)",
+                          "The rows below, not saved as a preset", 'GREASEPENCIL', _num("custom")))
+    return _HOTEND_ITEMS
+
+
+def _get_hotend(self):
+    return _num(self.get("hotend_id", "") or "generic")
+
+
+def _set_hotend(self, value):
+    from ..core import hotends
+    pid = next((k for k, *_ in hotend_items(self, bpy.context) if _num(k) == value), "generic")
+    apply_hotend(self, pid)
+
+
+def apply_hotend(g, pid):
+    from ..core import hotends
+    g["hotend_id"] = pid
+    if pid == "custom":
+        return
+    p = hotends.get(pid)
+    write_hotend(g, p["rows"])
+    g.hotend_measured = p["measured"]
+
+
+class GCG_HotendRow(bpy.types.PropertyGroup):
+    """One height of the hot-end shape: the radius it reaches there."""
+    height: FloatProperty(name="Height", default=0.0, min=0.0, max=200.0, precision=2,
+                          update=_hotend_rows_update)
+    radius: FloatProperty(name="Radius", default=1.0, min=0.0, max=200.0, precision=2,
+                          update=_hotend_rows_update)
+
+
 class GCG_Settings(bpy.types.PropertyGroup):
     # ---------------------------------------------------------------- printer
     printer_slug: StringProperty(default="bambu_p1s")
@@ -1023,7 +1108,31 @@ class GCG_Settings(bpy.types.PropertyGroup):
     lat_preview_seed: IntProperty(name="Preview Piece", default=0, min=0)
     calib_spacing: FloatProperty(name="Spacing", default=5.0, min=1.0, max=50.0,
                                  subtype='DISTANCE')
-    calib_steps: IntProperty(name="Steps", default=4, min=1, max=8)
+    calib_steps: IntProperty(name="Lengths", default=4, min=1, max=8)
+    # 0.22: the catalogue (core/calibration.py)
+    calib_x: FloatProperty(name="X", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
+    calib_y: FloatProperty(name="Y", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
+    calib_z: FloatProperty(name="Z", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
+    calib_height: IntProperty(name="Tower Points", default=3, min=2, max=8)
+    calib_bridges: BoolProperty(name="Bridges", default=True)
+    calib_cants: BoolProperty(name="Cantilevers", default=True)
+    calib_combine: EnumProperty(name="Combine", items=[
+        ("ONE", "One at a Time", "", 0), ("ALL", "Every Combination", "", 1)])
+    calib_t_speed: BoolProperty(name="Speed", default=True)
+    calib_speed: FloatVectorProperty(name="Speed", size=2, default=(3.0, 9.0), min=0.5,
+                                     max=200.0)
+    calib_speed_n: IntProperty(name="Steps", default=3, min=1, max=8)
+    calib_t_sag: BoolProperty(name="Sag", default=False)
+    calib_sag: FloatVectorProperty(name="Sag", size=2, default=(0.0, 1.0), min=0.0, max=10.0)
+    calib_sag_n: IntProperty(name="Steps", default=3, min=1, max=8)
+    calib_t_fan: BoolProperty(name="Fan", default=False)
+    calib_fan: FloatVectorProperty(name="Fan", size=2, default=(40.0, 100.0), min=0.0,
+                                   max=100.0)
+    calib_fan_n: IntProperty(name="Steps", default=2, min=1, max=8)
+    calib_t_flow: BoolProperty(name="Flow", default=False)
+    calib_flow: FloatVectorProperty(name="Flow", size=2, default=(0.9, 1.2), min=0.1, max=3.0)
+    calib_flow_n: IntProperty(name="Steps", default=3, min=1, max=8)
+    calib_page: IntProperty(name="Page", default=0, min=0)
     neighbors: IntProperty(name="Neighbours", default=6, min=1, max=26, update=SLICE)
     triangulate: BoolProperty(name="Triangulate", default=True, update=SLICE)
     tol: FloatProperty(name="Grouping Tolerance", default=0.5, min=0.001, update=SLICE)
@@ -1031,6 +1140,14 @@ class GCG_Settings(bpy.types.PropertyGroup):
     nozzle_profile: StringProperty(name="Hot-End Profile", default="0, 0.5, 2, 3, 5, 6, 15, 12, 25, 18",
                                    update=SLICE,
                                    description="Pairs of height above the tip, radius (mm). MEASURE YOURS")
+    # 0.22: the shape as a preset and a table (core/hotends.py)
+    hotend: EnumProperty(name="Hot End", items=hotend_items, get=_get_hotend, set=_set_hotend,
+                         update=SLICE)
+    hotend_id: StringProperty(default="")
+    hotend_rows: CollectionProperty(type=GCG_HotendRow)
+    hotend_measured: BoolProperty(name="Measured", default=False, update=SLICE)
+    hotend_new_name: StringProperty(name="Name", default="My hot end")
+    hotend_for_printer: BoolProperty(name="Use for This Printer", default=True)
     check_collisions: BoolProperty(name="Collision Check", default=True, update=SLICE)
     # adaptive layer height (Spiral / Shell / Solid)
     adaptive: BoolProperty(name="Adaptive Layers", default=False, update=SLICE)
@@ -1082,6 +1199,11 @@ class GCG_Settings(bpy.types.PropertyGroup):
     attr_speed: StringProperty(name="Speed Attribute", default="speed", update=_attr_update)
     attr_pause: StringProperty(name="Pause Attribute", default="pause", update=_attr_update)
     attr_travel: StringProperty(name="Travel Attribute", default="travel", update=SLICE)
+    # Point Lattice values per point (0.22): read at slicing, by name
+    lat_attr_speed: StringProperty(name="Speed (mm/s)", default="lat_speed", update=SLICE)
+    lat_attr_flow: StringProperty(name="Flow (x)", default="lat_flow", update=SLICE)
+    lat_attr_sag: StringProperty(name="Sag (mm)", default="lat_sag", update=SLICE)
+    lat_attr_fan: StringProperty(name="Fan (0-1)", default="lat_fan", update=SLICE)
     curve_speed_is_factor: BoolProperty(name="Speed Is Multiplier", default=True, update=SLICE)
     # ---------------------------------------------------------------- materials (0.15)
     use_materials: BoolProperty(name="Several Materials", default=False, update=EFFECTS)
@@ -1198,6 +1320,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     end_text: PointerProperty(name="End G-code", type=bpy.types.Text)
     allow_outside: BoolProperty(name="Allow Outside Volume", default=False)
     last_export: StringProperty(default="")
+    report_on_export: BoolProperty(name="Print Report with Every Export", default=True)
 
 
 def _toolchange():
@@ -1265,7 +1388,8 @@ class GCG_PrinterEdit(bpy.types.PropertyGroup):
     standby_delta: FloatProperty(name="Standby", default=0.0, min=-300.0, max=0.0)
 
 
-CLASSES = (GCG_Nozzle, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef, GCG_Settings,
+CLASSES = (GCG_Nozzle, GCG_Material, GCG_AmsSlot, GCG_ToolDef, GCG_Effect, GCG_Heater, GCG_HeaterDef,
+           GCG_HotendRow, GCG_Settings,
            GCG_PrinterEdit)
 
 

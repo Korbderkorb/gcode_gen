@@ -1146,45 +1146,19 @@ class GCG_OT_lattice_piece_next(bpy.types.Operator):
 
 
 class GCG_OT_lattice_calibration(bpy.types.Operator):
-    """Make a test piece: bridges over 1, 2, 3 ... free points between towers and
-    cantilevers 1, 2, 3 ... points long. It becomes the model, printed with
-    Unsupported: Print Anyway, so you see how far your filament reaches"""
+    """Make the test pieces (Calibration): bridges and cantilevers of every length, each
+    with the settings it tests as point values. It becomes the model and prints with
+    Unsupported: Print Anyway, so you see how far each setting reaches"""
     bl_idname = "gcg.lattice_calibration"
-    bl_label = "Create Test Piece"
+    bl_label = "Create Test Pieces"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        from ..core import lattice as lt
-        g = _g(context)
-        k = bridge.mm_per_unit(context.scene)
-        P = lt.calibration_points(g.calib_spacing, g.calib_steps)
-        lo, hi = P.min(axis=0), P.max(axis=0)
-        P = P - [(lo[0] + hi[0]) / 2 - g.bed_x / 2, (lo[1] + hi[1]) / 2 - g.bed_y / 2, lo[2]]
-        name = "GCG Calibration"
-        old = bpy.data.objects.get(name)
-        if old is not None and old.type == 'POINTCLOUD':
-            if g.source == old:
-                g.source = None
-            bpy.data.objects.remove(old)
-        pc = bpy.data.pointclouds.new(name)
-        pc.resize(len(P))
-        pc.points.foreach_set("co", (P / k).astype(np.float32).ravel())
-        ob = bpy.data.objects.new(name, pc)
-        context.scene.collection.objects.link(ob)
-        live.SUSPEND += 1
-        try:
-            g.mode = "WIRE_LATTICE"
-            g.lat_classic = False
-            g.lat_unsupported = "ANYWAY"
-            g.lat_chain = max(g.lat_chain, g.calib_steps + 1)
-            g.lat_max_cant = max(g.lat_max_cant, g.calib_spacing * (g.calib_steps + 1))
-            g.lat_max_bridge = max(g.lat_max_bridge, g.calib_spacing * (g.calib_steps + 2))
-            g.tol = min(g.tol, g.calib_spacing / 4)
-        finally:
-            live.SUSPEND -= 1
-        g.source = ob
-        self.report({'INFO'}, "Test piece made: Unsupported set to Print Anyway, Max Bridge / "
-                              "Cantilever / Overhang Chain raised so every span prints")
+        from . import calib
+        cat = calib.create_pieces(context)
+        self.report({'INFO'}, f"{len(cat['pieces'])} test pieces made. Changed: Unsupported = "
+                              "Print Anyway, Max Bridge / Cantilever / Overhang Chain raised "
+                              "(set them back for your model)")
         return {'FINISHED'}
 
 
@@ -2590,6 +2564,13 @@ class GCG_OT_export(bpy.types.Operator):
                                      "Reference File for a multi-material print")
         g.last_export = path
         self.report({'INFO'}, msg)
+        if g.report_on_export:
+            # 0.22: the print report next to the file
+            try:
+                from . import reporting
+                state.LAST_EXPORT["report"] = reporting.write(context, path)
+            except Exception as e:
+                self.report({'WARNING'}, f"Print report not written: {e}")
         return {'FINISHED'}
 
     def _multi_report(self, context, info):

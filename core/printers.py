@@ -232,6 +232,7 @@ def all_printers():
 # ---- the user's own printers (a JSON file next to the add-on's user data) --
 USER = {}
 USER_PROFILES = {}      # print profiles (core/profiles.py), saved in the same file
+USER_HOTENDS = {}       # hot-end shapes (core/hotends.py, 0.22), saved in the same file
 USER_FILE = None
 
 # fields a user printer may set
@@ -286,6 +287,7 @@ def load_user():
     global PRINTERS
     USER.clear()
     USER_PROFILES.clear()
+    USER_HOTENDS.clear()
     if USER_FILE and os.path.exists(USER_FILE):
         try:
             with open(USER_FILE, "r", encoding="utf-8") as f:
@@ -296,6 +298,9 @@ def load_user():
             for pid, pr in (data.get("profiles") or {}).items():
                 if isinstance(pr, dict) and pr.get("name"):
                     USER_PROFILES[pid] = pr
+            for hid, h in (data.get("hotends") or {}).items():
+                if isinstance(h, dict) and h.get("rows"):
+                    USER_HOTENDS[hid] = h
         except Exception as e:  # a broken file must not take the add-on down
             print("GCODE_GEN: could not read", USER_FILE, e)
     PRINTERS = all_printers()
@@ -310,7 +315,8 @@ def save_user():
     os.makedirs(os.path.dirname(USER_FILE), exist_ok=True)
     tmp = USER_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 2, "printers": USER, "profiles": USER_PROFILES}, f, indent=2)
+        json.dump({"version": 2, "printers": USER, "profiles": USER_PROFILES,
+                   "hotends": USER_HOTENDS}, f, indent=2)
     os.replace(tmp, USER_FILE)
 
 

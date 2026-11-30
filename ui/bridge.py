@@ -209,6 +209,7 @@ def settings(scene):
         "feature_fan": ({F["BRIDGE"]: g.fan_bridge, F["CANTILEVER"]: g.fan_cant}
                         if g.mode == "WIRE_LATTICE" else {}),
         "nozzle_profile": _floats(g.nozzle_profile),
+        "hotend_label": _hotend_label(g), "hotend_measured": bool(g.hotend_measured),
         "filament_diameter": g.filament_diameter, "filament_density": g.filament_density,
         "filament_type": g.filament if g.filament != "CUSTOM" else "PLA",
         "filament_colour": "#%02X%02X%02X" % tuple(int(c * 255) for c in g.filament_colour),
@@ -452,6 +453,19 @@ def attr_array(a, size):
     return None
 
 
+def _mesh_point_attr(obj, dg, name, n, first):
+    """A mesh lattice's vertex attribute for its unique points, or None."""
+    try:
+        me = obj.evaluated_get(dg).data
+        a = me.attributes.get(name) if name else None
+        if a is None or a.domain != 'POINT' or len(me.vertices) != n:
+            return None
+        v = attr_array(a, n)
+        return None if v is None else v[first]
+    except Exception:
+        return None
+
+
 def pointcloud_attribute(pc, name):
     """A float per point of a point cloud's attribute, or None."""
     a = pc.attributes.get(name) if name else None
@@ -521,20 +535,29 @@ def _sample_points(obj):
     return None, None
 
 
-def _lattice_values(g, get, s):
-    """The Point Lattice's per-point attributes (names shared with Custom
-    mode); get(name) -> one float per lattice point, or None."""
+def _hotend_label(g):
+    from ..core import hotends
+    hid = g.get("hotend_id", "") or "generic"
+    if hid == "custom":
+        return "Custom (this file)"
+    return hotends.get(hid)["label"]
+
+
+LATTICE_VALUE_ATTRS = (("speed_mms", "lat_attr_speed"), ("flow", "lat_attr_flow"),
+                       ("sag", "lat_attr_sag"), ("fan", "lat_attr_fan"))
+
+
+def lattice_values(g, get):
+    """Point Lattice values per point (0.22, core.lattice VALUE_KEYS):
+    the attributes named in the settings (speed mm/s, flow x, sag mm, fan
+    0..1); get(name) -> one float per lattice point, or None. NaN in an
+    attribute = the settings for that point."""
     vals = {}
-    names = [("flow", g.attr_flow), ("speed", g.attr_speed), ("pause", g.attr_pause)]
-    if g.use_materials and len(g.materials):
-        names.append(("material", g.attr_material))
-    for key, name in names:
+    for key, prop in LATTICE_VALUE_ATTRS:
+        name = getattr(g, prop, "")
         v = get(name) if name else None
         if v is not None:
             vals[key] = np.asarray(v, float)
-    if "speed" in vals and not g.curve_speed_is_factor:
-        # mm/s -> a multiplier of the strut speed (lattice speeds are factors)
-        vals["speed"] = vals["speed"] / max(float(s.get("speed_strut", 10.0)), 1e-6)
     return vals or None
 
 
@@ -762,8 +785,10 @@ class Job:
                 raise ValueError("A point cloud can only be printed as a Point Lattice.")
             _check_lattice_size(n, self.s, allow_large)
             self.lattice = pts.tolist()
-            # the points' attributes are mapped onto the path after
-            # slicing (point maps, effects stage): nothing to carry here
+            # Pause / Material / Flow effects map attributes onto the path
+            # after slicing; speed / flow / sag / fan per point (0.22) go
+            # into the lattice itself
+            self.lattice_values = lattice_values(g, lambda nm: pointcloud_attribute(pc, nm))
             self.lattice_index = np.arange(n, dtype=np.int64)
             return
         src = SourceMesh(obj, dg, self.k)
@@ -778,6 +803,8 @@ class Job:
                 _check_lattice_size(len(pts), self.s, allow_large)
                 self.lattice = pts.tolist()
                 self.lattice_index = first.astype(np.int64)
+                self.lattice_values = lattice_values(
+                    g, lambda nm: _mesh_point_attr(obj, dg, nm, len(src.verts), first))
                 return
             if use_edges:
                 if len(src.edges) > 60000:
@@ -1421,6 +1448,10 @@ def write_object(scene, tp):
         _set_attr(me, "gcg_base_pause", "F", b.pause)
         _set_attr(me, "gcg_base_width", "F", b.width)
         _set_attr(me, "gcg_material", "I", tp.material.astype(np.int32))
+        if np.isfinite(tp.fan).any():
+            _set_attr(me, "gcg_fan", "F", np.nan_to_num(tp.fan, nan=-1.0))
+        elif me.attributes.get("gcg_fan") is not None:
+            me.attributes.remove(me.attributes["gcg_fan"])
         si = b.meta.get("source_index")
         if si is not None and len(si) == n:
             # the source point each lattice point stands on (effects read
@@ -1492,6 +1523,9 @@ def refresh_final(scene):
             mt = _read_attr(me, "gcg_material", "I", n)      # Geometry Nodes may set it
             if mt is not None:
                 fin.material = mt.astype(np.int16)
+            fa = _read_attr(me, "gcg_fan", "F", n)
+            if fa is not None:
+                fin.fan = np.where(fa < 0, np.nan, fa)
             state.FINAL = fin
     update_stats(scene)
     return state.FINAL
@@ -1647,6 +1681,10 @@ def restore_from_object(scene):
     mt = _read_attr(me, "gcg_material", "I", n)
     if mt is not None:
         res.material = mt.astype(np.int16)
+    fa = _read_attr(me, "gcg_fan", "F", n)
+    if fa is not None:
+        base.fan = np.where(fa < 0, np.nan, fa)
+        res.fan = base.fan.copy()
     state.BASE, state.RESULT = base, res
     state.CHANNELS, state.SAMPLE = {}, None
     refresh_final(scene)

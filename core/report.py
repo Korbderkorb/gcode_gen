@@ -1,0 +1,182 @@
+"""The print report (0.22): what was printed, with which settings, so a print
+can be traced (and its settings loaded back) later.
+
+build() makes a plain dict (also the .json next to the export); html()
+turns it into one self-contained page (picture embedded) that prints to
+PDF from any browser. No bpy in here: the UI collects the values.
+"""
+
+import base64
+import html as _h
+import json
+from datetime import datetime
+
+from .gcode import VERSION, format_duration
+
+
+def build(info):
+    """info: {"model", "blend", "export", "printer", "nozzles", "hotend",
+    "materials", "mode", "settings" (flat), "changed" [(name, value,
+    default)], "props" (scene values for loading back), "estimate",
+    "lattice", "warnings", "catalogue"}: whatever the caller has."""
+    r = {"format": "gcode_gen_print_report", "format_version": 1,
+         "plugin_version": VERSION, "date": datetime.now().isoformat(timespec="seconds"),
+         "notes": ""}
+    r.update({k: v for k, v in info.items() if v is not None})
+    return r
+
+
+def _jsonable(o):
+    try:
+        import numpy as np
+        if isinstance(o, np.ndarray):
+            return o.tolist()
+        if isinstance(o, (np.integer,)):
+            return int(o)
+        if isinstance(o, (np.floating,)):
+            return float(o)
+    except Exception:
+        pass
+    if isinstance(o, (set, tuple)):
+        return list(o)
+    return str(o)
+
+
+def to_json(r):
+    return json.dumps(r, indent=2, default=_jsonable)
+
+
+def _e(x):
+    return _h.escape(str(x))
+
+
+def _fmt(v):
+    if isinstance(v, float):
+        return f"{v:.4g}"
+    if isinstance(v, (list, tuple)) and len(v) <= 8 and all(isinstance(x, (int, float)) for x in v):
+        return ", ".join(_fmt(x) for x in v)
+    return str(v)
+
+
+def _table(rows, head=None, cls=""):
+    out = [f'<table class="{cls}">']
+    if head:
+        out.append("<tr>" + "".join(f"<th>{_e(h)}</th>" for h in head) + "</tr>")
+    for row in rows:
+        out.append("<tr>" + "".join(f"<td>{_e(_fmt(c))}</td>" for c in row) + "</tr>")
+    out.append("</table>")
+    return "".join(out)
+
+
+CSS = """
+:root{--bg:#fafafa;--ink:#1c1c1e;--dim:#6b6b70;--line:#d9d9de;--acc:#e8572a;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#1d1d20;--ink:#ececf0;--dim:#9a9aa2;
+--line:#38383e;--acc:#ff8a5c;--card:#26262a}}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,Segoe UI,
+sans-serif;margin:0;padding:24px 16px}
+main{max-width:960px;margin:0 auto}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px;color:var(--acc);
+text-transform:uppercase;letter-spacing:.04em}
+.sub{color:var(--dim);margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.kpi b{display:block;font-size:18px}.kpi span{color:var(--dim);font-size:12px}
+table{border-collapse:collapse;width:100%;background:var(--card);margin:4px 0}
+td,th{border-bottom:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+th{color:var(--dim);font-weight:600}
+td:first-child{color:var(--dim);white-space:nowrap}
+.changed td{color:var(--ink)}
+img{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#000}
+.warn{color:#d23f2f}
+textarea{width:100%;min-height:90px;background:var(--card);color:var(--ink);
+border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;box-sizing:border-box}
+details summary{cursor:pointer;color:var(--dim);margin:6px 0}
+@media print{body{background:#fff;color:#000}textarea{border:1px solid #999}}
+"""
+
+
+def html(r, picture_png=None, catalogue_jpg_name=None):
+    """The report as one HTML page."""
+    est = r.get("estimate") or {}
+    title = f"Print report: {r.get('model', 'print')}"
+    p = []
+    p.append(f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             f"<title>{_e(title)}</title><style>{CSS}</style></head><body><main>")
+    p.append(f"<h1>{_e(title)}</h1>")
+    p.append(f"<div class='sub'>{_e(r.get('date', ''))} · GCODE GEN {_e(r.get('plugin_version'))}"
+             f" · {_e(r.get('export') or 'not exported')}</div>")
+    k = [("Print time", est.get("time_text")), ("Filament", est.get("filament_text")),
+         ("Layers", est.get("layers")), ("Mode", r.get("mode")),
+         ("Printer", r.get("printer")), ("Nozzle", r.get("nozzles"))]
+    p.append("<div class='grid'>" + "".join(
+        f"<div class='kpi'><b>{_e(v)}</b><span>{_e(n)}</span></div>" for n, v in k
+        if v not in (None, "")) + "</div>")
+    if picture_png:
+        b64 = base64.b64encode(picture_png).decode("ascii")
+        p.append(f"<h2>Toolpath</h2><img alt='The printed path' src='data:image/png;base64,{b64}'>")
+    p.append("<h2>Notes after printing</h2><textarea placeholder='How did it print? "
+             "What held, what failed?'></textarea>")
+    if r.get("warnings"):
+        p.append("<h2>Warnings</h2><ul>" + "".join(f"<li class='warn'>{_e(w)}</li>"
+                                                   for w in r["warnings"]) + "</ul>")
+    p.append("<h2>Machine</h2>")
+    he = r.get("hotend") or {}
+    rows = [("Printer", r.get("printer")), ("Nozzle(s)", r.get("nozzles")),
+            ("Hot end", f"{he.get('label', '?')} ({'measured' if he.get('measured') else 'approximate'})"),
+            ("Hot-end shape (height, radius)", "  ".join(f"{h:g}/{rr:g}"
+                                                         for h, rr in he.get("rows") or []))]
+    p.append(_table([x for x in rows if x[1]]))
+    if r.get("materials"):
+        p.append("<h2>Filaments</h2>")
+        p.append(_table([(m.get("slot", ""), m.get("name", ""), m.get("type", ""),
+                          m.get("colour", ""), f"{m.get('nozzle_temp', '')} °C",
+                          f"{m.get('used_g', 0):.1f} g" if m.get("used_g") is not None else "")
+                         for m in r["materials"]],
+                        head=("Slot", "Name", "Type", "Colour", "Nozzle", "Used")))
+    if est:
+        p.append("<h2>Estimate</h2>")
+        rows = [("Print time", est.get("time_text")), ("Filament", est.get("filament_text")),
+                ("Printing", est.get("print_text")), ("Travel", est.get("travel_text")),
+                ("Dwells", est.get("dwell_text")), ("Layers", est.get("layers"))]
+        rows += [(f"  {n}", t) for n, t in est.get("by_feature") or []]
+        p.append(_table([x for x in rows if x[1] not in (None, "")]))
+    lat = r.get("lattice")
+    if lat:
+        p.append("<h2>Point Lattice</h2>")
+        p.append(_table([(k_, v) for k_, v in lat.items()]))
+    cat = r.get("catalogue")
+    if cat:
+        p.append("<h2>Calibration catalogue</h2>")
+        if catalogue_jpg_name:
+            p.append(f"<p><img alt='The catalogue' src='{_e(catalogue_jpg_name)}'></p>")
+        p.append(_table([(c.get("n"), c.get("label"), c.get("values"), c.get("slices_as", ""),
+                          "") for c in cat.get("pieces", [])],
+                        head=("#", "Piece", "Tested", "Sliced as", "Held? (fill in)")))
+    if r.get("changed"):
+        p.append("<h2>Settings you changed</h2>")
+        p.append(_table([(n, v, d) for n, v, d in r["changed"]],
+                        head=("Setting", "Value", "Default"), cls="changed"))
+    if r.get("settings"):
+        p.append("<details><summary>All settings</summary>")
+        p.append(_table(sorted((k_, v) for k_, v in r["settings"].items())))
+        p.append("</details>")
+    p.append("<p class='sub'>The .json file next to this page holds the same, and "
+             "GCODE GEN can load its settings back (Export &gt; Load Settings from Report).</p>")
+    p.append("</main></body></html>")
+    return "".join(p)
+
+
+def estimate_block(est, layers=None):
+    """The estimate dict made readable."""
+    if not est:
+        return {}
+    return {"time_s": est.get("time_s"), "time_text": format_duration(est.get("time_s", 0)),
+            "filament_g": est.get("filament_g"),
+            "filament_text": f"{est.get('filament_g', 0):.1f} g / "
+                             f"{est.get('filament_mm', 0) / 1000:.2f} m",
+            "print_text": format_duration(est.get("print_s", 0)),
+            "travel_text": format_duration(est.get("travel_s", 0) + est.get("hop_s", 0)),
+            "dwell_text": format_duration(est.get("dwell_s", 0)),
+            "layers": layers,
+            "by_feature": [(n, format_duration(t)) for n, t, _ in est.get("by_feature") or []]}

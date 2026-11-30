@@ -177,6 +177,7 @@ def order_by_layer(tp, zhop=0.4, travel_speed=150.0, first=None):
     for c in Toolpath.CHANNELS:
         setattr(out, c, getattr(tp, c)[src].copy())
     out.material = tp.material[src].copy()
+    out.fan = tp.fan[src].copy()
     trav = np.array([r[1] for r in rows], bool)
     out.travel = trav
     for k, r in enumerate(rows):

@@ -41,6 +41,7 @@ ANALYSIS_MESH = None    # (verts in Blender units, tris, per-face overhang) for 
 MATERIAL_STATS = None
 IDLE_CHECK = None
 POINT_ATTRS = []    # the numeric point attributes of the lattice's source (pickers)
+CATALOGUE = {}      # the sliced calibration catalogue (ui/calib.py, 0.22)
 
 
 def bump():

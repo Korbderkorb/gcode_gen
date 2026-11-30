@@ -11,6 +11,11 @@ ENUMS: class name -> {property: {item: description}}
 """
 
 TIPS = {
+    "GCG_HotendRow": {
+        "height": "Height above the nozzle tip, in mm",
+        "radius": "How far the hot end reaches from the nozzle's centre at this height, "
+                  "in mm (its widest side)",
+    },
     "GCG_Material": {
         "name": "Your name for this material (shown in the list, the preview legend and the "
                 "printer's filament list)",
@@ -449,8 +454,47 @@ TIPS = {
         "lat_preview_seed": "Which piece of the point cloud the drawing shows",
         "calib_spacing": "Distance between the points of the test piece, in mm (use your "
                          "lattice's spacing)",
-        "calib_steps": "How many bridges and cantilevers, each one point longer than the "
-                       "last",
+        "calib_steps": "How many lengths per test: spans of 1, 2, 3 ... free points",
+        "calib_x": "Point spacing of the test pieces along X, in mm (use your lattice's: "
+                   "Grid from Model)",
+        "calib_y": "Point spacing of the test pieces along Y, in mm",
+        "calib_z": "Point spacing of the test pieces in height, in mm. With X it sets how "
+                   "steep the tower diagonals rise",
+        "calib_height": "How many points high the towers are",
+        "calib_bridges": "Bridge pieces: two towers with free points between them at the top",
+        "calib_cants": "Cantilever pieces: one tower with an arm of free points",
+        "calib_combine": "How the tested settings make rows of pieces",
+        "calib_t_speed": "Test the speed of the span's lines (mm/s)",
+        "calib_speed": "The lowest and highest speed tested, in mm/s",
+        "calib_speed_n": "How many speeds from .. to",
+        "calib_t_sag": "Test the sag compensation: how much higher the span's line ends are "
+                       "aimed, in mm",
+        "calib_sag": "The lowest and highest sag compensation tested, in mm",
+        "calib_sag_n": "How many sag values from .. to",
+        "calib_t_fan": "Test the part fan on the span's lines (%)",
+        "calib_fan": "The lowest and highest part fan tested, in %",
+        "calib_fan_n": "How many fan values from .. to",
+        "calib_t_flow": "Test the flow of the span's lines (x the setting)",
+        "calib_flow": "The lowest and highest flow multiplier tested",
+        "calib_flow_n": "How many flow values from .. to",
+        "calib_page": "The page of the catalogue window",
+        "hotend": "The hot end's shape for the collision check: a preset (approximate "
+                  "unless measured) or your own. The gear edits it",
+        "hotend_id": "The picked hot-end preset (internal)",
+        "hotend_rows": "The hot end's shape: heights above the tip with the radius there",
+        "hotend_measured": "Tick when the shape was measured on your printer (the slice "
+                           "stops calling it approximate)",
+        "hotend_new_name": "Name of the preset to save",
+        "hotend_for_printer": "Pick this hot end whenever this printer is picked",
+        "lat_attr_speed": "Point attribute with a speed in mm/s per point (a line takes its "
+                          "end point's value, else its start point's; NaN or none = as set). "
+                          "Empty = not used",
+        "lat_attr_flow": "Point attribute with a flow multiplier per point (x the line's flow)",
+        "lat_attr_sag": "Point attribute with the sag compensation in mm per point: a strut's "
+                        "apex, a cantilever's end, a bridge's middle is aimed this much higher",
+        "lat_attr_fan": "Point attribute with the part fan per point, 0..1 (an M106 where it "
+                        "changes)",
+        "report_on_export": "Write a print report (.html + .json) next to every exported file",
         "neighbors": "How many nearby points each point connects to. More = denser lattice, "
                      "more collisions to check",
         "triangulate": "Connect the points into triangles (a stiffer lattice)",
@@ -720,6 +764,8 @@ ENUMS = {
                      "rrf": "RepRapFirmware: Duet boards"},
     },
     "GCG_Settings": {
+        "calib_combine": {"ONE": "One setting at a time, the others as set: a row per value",
+                          "ALL": "Every combination of the tested values: a row each"},
         "bed_shape": {"RECT": "A rectangular plate", "ROUND": "A round plate (delta printers)"},
         "bed_origin": {"CORNER": "X0 Y0 at the front-left corner (most printers)",
                        "CENTER": "X0 Y0 in the middle of the bed (deltas)",
