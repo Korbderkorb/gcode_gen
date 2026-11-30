@@ -464,7 +464,11 @@ class GCG_OT_calib_save_jpg(bpy.types.Operator):
 
     def execute(self, context):
         from .operators import output_path
-        path = output_path(context, "_catalogue.jpg")
+        try:
+            path = output_path(context, "_catalogue.jpg")
+        except RuntimeError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
         g = _g(context)
         if g.source is None or not g.source.name.startswith("GCG Calibration"):
             path = os.path.join(os.path.dirname(path), "GCG_Calibration_catalogue.jpg")

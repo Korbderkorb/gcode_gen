@@ -93,8 +93,6 @@ TIPS = {
         "flush_by_colour": "Scale the purge by the colour change: dark to light purges more, "
                            "light to dark less, the same colour least (an approximation of the "
                            "slicers' flushing tables)",
-        "ui_advanced": "Show every setting (off: the essential ones; the quality preset sets "
-                       "the rest)",
         "use_ams": "This printer has an AMS (or another filament changer): its slots can each "
                    "hold a filament, Material effects say where each prints. Off: one spool "
                    "per nozzle. Stored with the printer",
@@ -562,6 +560,7 @@ TIPS = {
                  "plastic flowing",
         "origin_object": "After the start sequence, drive to this object and wait: place "
                          "something on the bed there to print onto it",
+        "use_origin": "Drive to an object's spot after the start sequence and wait there, to place something on the bed to print onto",
         "origin_confirm": "At the 0-Point, wait until you confirm on the printer (instead of a "
                           "fixed time)",
         "origin_pause_ms": "At the 0-Point, wait this long (ms) before printing",

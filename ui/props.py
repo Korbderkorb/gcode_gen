@@ -861,7 +861,6 @@ class GCG_Settings(bpy.types.PropertyGroup):
                                 set=_set_nozzle)
     nozzles: CollectionProperty(type=GCG_Nozzle)
     flush_by_colour: BoolProperty(name="By Colour", default=True, update=STATS)
-    ui_advanced: BoolProperty(name="Advanced", default=False)
     profile: EnumProperty(name="Profile", items=profile_items, get=_get_profile, set=_set_profile)
     units: EnumProperty(name="Model Units", update=SLICE, items=[
         ("MM", "1 unit = 1 mm", "Blender units are millimetres (recommended)"),
@@ -1304,7 +1303,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     ])
     gcode_3mf: BoolProperty(name=".gcode.3mf", default=True,
                             description="Bambu printers: pack the G-code as a plate sliced 3MF")
-    output_dir: StringProperty(name="Folder", subtype='DIR_PATH', default="//")
+    output_dir: StringProperty(name="Folder", subtype='DIR_PATH', default="")
     file_name: StringProperty(name="Name", default="")
     reference_path: StringProperty(name="Reference", subtype='FILE_PATH', default="")
     reference_info: StringProperty(default="")
@@ -1312,6 +1311,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     purge: BoolProperty(name="Purge Line", default=True)
     origin_object: PointerProperty(name="0-Point", type=bpy.types.Object,
                                    description="Drive here after the start sequence and wait, to place an object to print onto")
+    use_origin: BoolProperty(name="Print onto an Object (0-Point)", default=False)
     origin_confirm: BoolProperty(name="Wait for Confirmation", default=True)
     origin_pause_ms: FloatProperty(name="Pause (ms)", default=5000.0, min=0.0)
     pause_gcode: StringProperty(name="Pause Command", default="",

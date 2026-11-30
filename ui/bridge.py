@@ -246,7 +246,7 @@ def settings(scene):
         s["z_start"] = g.z_start
     if g.seam == "OBJECT" and g.seam_object is not None:
         s["seam_point"] = np.array(g.seam_object.matrix_world.translation[:2]) * k
-    if g.origin_object is not None:
+    if g.use_origin and g.origin_object is not None:
         s["origin"] = {"xyz": tuple(np.array(g.origin_object.matrix_world.translation) * k),
                        "confirm": g.origin_confirm, "pause_ms": g.origin_pause_ms}
     if g.start_text is not None:

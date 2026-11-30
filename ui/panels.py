@@ -8,6 +8,8 @@ numbered markers stand in front of the matching settings. Everything else is
 short text with icons, red where something needs attention.
 """
 
+import os
+
 import bpy
 import numpy as np
 
@@ -57,11 +59,6 @@ class Sub(Tab):
                 row.prop(context.scene.gcg, toggle, text="")
             row.label(text="", icon_value=graphs.icon(f"glyph {kind}", lambda: graphs.glyph(kind)))
         cls.draw_header = draw_header
-
-
-def adv(context):
-    """Advanced settings shown (the toggle at the top, 0.20)."""
-    return bool(context.scene.gcg.ui_advanced)
 
 
 def _split(layout):
@@ -367,11 +364,11 @@ class GCG_PT_title(Tab, bpy.types.Panel):
             "logo", lambda: graphs.badge("G", graphs.COLOURS["SLICE"])))
         sub = row.row(align=True)
         sub.alignment = 'RIGHT'
-        sub.prop(g, "ui_advanced", text="Advanced", toggle=True)
         if g.tool_on:
             sub.prop(g, "show_hud", text="", icon='RESTRICT_SELECT_OFF' if g.show_hud
                      else 'RESTRICT_SELECT_ON', emboss=False)
-        sub.prop(g, "tool_on", text="", icon='HIDE_OFF' if g.tool_on else 'HIDE_ON', emboss=False)
+        sub.operator("gcg.tool_toggle", text="", icon='HIDE_OFF' if g.tool_on else 'HIDE_ON',
+                     emboss=False)
 
 
 class GCG_PT_view_quick(bpy.types.Panel):
@@ -840,6 +837,7 @@ def lattice_piece(g):
 
 class GCG_PT_settings(Step, bpy.types.Panel):
     bl_label = "Slice Settings"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 2
     digit, colour = '2', 'SETTINGS'
 
@@ -883,14 +881,12 @@ class GCG_PT_settings(Step, bpy.types.Panel):
                 r.enabled = not g.auto_width
                 col.prop(g, "auto_width")
                 marked(col, 4, g, "walls")
-                if adv(context):
-                    col.prop(g, "wall_order")
+                col.prop(g, "wall_order")
                 if m == "SOLID":
                     col = lay.column(align=True)
                     marked(col, 5, g, "infill_percent")
                     col.prop(g, "infill_pattern")
-                    if adv(context):
-                        col.prop(g, "infill_angle")
+                    col.prop(g, "infill_angle")
                     marked(col, 6, g, "top_layers")
                     marked(col, 7, g, "bottom_layers")
                     marked(col, 8, g, "seam")
@@ -901,10 +897,9 @@ class GCG_PT_settings(Step, bpy.types.Panel):
                     col.prop(g, "seam_object")
                 col = lay.column(align=True)
                 col.prop(g, "point_spacing")
-            if adv(context):
-                col = lay.column(align=True)
-                col.prop(g, "corner_deg")
-                col.prop(g, "close_gaps")
+            col = lay.column(align=True)
+            col.prop(g, "corner_deg")
+            col.prop(g, "close_gaps")
         elif m == "WIRE_RINGS":
             col.row(align=True).prop(g, "wire_structure", expand=True)
             if g.wire_structure == "EDGES":
@@ -928,8 +923,6 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             col.prop(g, "strand_width")
             marked(col, 1, g, "dwell_ms")
             col.prop(g, "clearance")
-            col.label(text="Point attributes: 4 Modify Path, Where",
-                      icon='OUTLINER_DATA_POINTCLOUD')
         else:
             marked(col, 1, g, "attr_flow", text="Flow")
             marked(col, 2, g, "attr_speed", text="Speed")
@@ -938,14 +931,21 @@ class GCG_PT_settings(Step, bpy.types.Panel):
             col.prop(g, "curve_speed_is_factor")
             col.prop(g, "layer_height")
             col.prop(g, "line_width")
-        if m in ("SPIRAL", "SHELL", "SOLID", "WIRE_RINGS") and adv(context):
+        if m in ("WIRE_RINGS", "WIRE_LATTICE"):
+            # the wireframe settings belong here (0.23), below a thin line
+            lay.separator(type='LINE')
+            r = lay.row()
+            r.label(text="Wireframe" if m == "WIRE_RINGS" else "Lines and Points",
+                    icon_value=graphs.icon("glyph WIRE", lambda: graphs.glyph("WIRE")))
+            _Wire.draw_into(lay, context)
+            lay.separator(type='LINE')
+        if m in ("SPIRAL", "SHELL", "SOLID", "WIRE_RINGS"):
             row = lay.row(heading="Start Height")
             row.prop(g, "use_z_start", text="")
             sub = row.row()
             sub.enabled = g.use_z_start
             sub.prop(g, "z_start", text="")
-        if adv(context):
-            lay.prop(g, "use_mesh_normals")
+        lay.prop(g, "use_mesh_normals")
         detail("mode", graphs_title(m), key, draw_mode, mode_rows(m), [MODE_LEGEND.get(m, "")])
         if m == "WIRE_LATTICE":
             r = caption_at.row(align=True)
@@ -1168,14 +1168,22 @@ class GCG_PT_retraction(Sub, bpy.types.Panel):
         lay.prop(g, "retract_override")
 
 
-class GCG_PT_wire(Sub, bpy.types.Panel):
-    bl_label = "Wireframe"
-    glyph = "WIRE"
-    bl_parent_id = "GCG_PT_settings"
+def _head(layout, text):
+    """A small heading inside a section (no sub-panel)."""
+    r = layout.row()
+    r.active = False
+    r.label(text=text)
+
+
+class _Wire:
+    """The Wireframe / Point Lattice settings, drawn inside Slice Settings
+    under a line (0.23: no sub-panel of their own)."""
 
     @classmethod
-    def poll(cls, context):
-        return context.scene.gcg.mode in ("WIRE_RINGS", "WIRE_LATTICE")
+    def draw_into(cls, layout, context):
+        w = cls()
+        w.layout = layout
+        w.draw(context)
 
     def draw(self, context):
         g = context.scene.gcg
@@ -1213,7 +1221,8 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         col.prop(g, "ring_flow")
         col.prop(g, "strut_flow")
         if rings or edges:
-            col = lay.column(heading="Struts", align=True)
+            _head(lay, "Struts")
+            col = lay.column(align=True)
             col.prop(g, "speed_down")
             col.prop(g, "dwell_ms")
             col.prop(g, "foot_dwell_ms")
@@ -1234,7 +1243,8 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         """Point Lattice (0.21): every kind of line with its own speed,
         flow, sag compensation, dwell and fan."""
         classic = g.lat_classic
-        col = lay.column(heading="Struts", align=True)
+        _head(lay, "Struts")
+        col = lay.column(align=True)
         col.prop(g, "speed_strut", text="Speed")
         col.prop(g, "strut_flow", text="Flow")
         col.prop(g, "speed_down")
@@ -1246,25 +1256,29 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         sub.prop(g, "foot_knot")
         col.prop(g, "knot_sync")
         col.enabled = not classic
-        col = lay.column(heading="Bridges", align=True)
+        _head(lay, "Bridges")
+        col = lay.column(align=True)
         col.enabled = not classic
         marked(col, 2, g, "bridge_speed", text="Speed")
         col.prop(g, "bridge_flow", text="Flow")
         col.prop(g, "bridge_sag", text="Sag Compensation")
         col.prop(g, "fan_bridge", text="Fan")
-        col = lay.column(heading="Cantilevers", align=True)
+        _head(lay, "Cantilevers")
+        col = lay.column(align=True)
         col.enabled = not classic
         marked(col, 3, g, "cant_speed", text="Speed")
         col.prop(g, "cant_flow", text="Flow")
         col.prop(g, "cant_sag", text="Sag Compensation")
         col.prop(g, "cant_dwell")
         col.prop(g, "fan_cant", text="Fan")
+        _head(lay, "Bed Lines")
         col = lay.column(align=True)
-        col.prop(g, "ring_flow", text="Bed Line Flow")
+        col.prop(g, "ring_flow", text="Flow")
         if g.wire_mode == "TRUSS":
             col.prop(g, "triangulate")
         # 0.22: values per point, read from the cloud's attributes
-        col = lay.column(heading="Per Point", align=True)
+        _head(lay, "Per Point (attribute names)")
+        col = lay.column(align=True)
         col.enabled = not classic
         col.prop(g, "lat_attr_speed", text="Speed (mm/s)")
         col.prop(g, "lat_attr_flow", text="Flow (x)")
@@ -1275,13 +1289,15 @@ class GCG_PT_wire(Sub, bpy.types.Panel):
         r = lay.row()
         r.alignment = 'RIGHT'
         r.label(text=("On the model: " + ", ".join(got)) if got else
-                "Attributes by these names: a line takes its end point's value",
-                icon='CHECKMARK' if got else 'INFO')
+                "A line takes its end point's value", icon='CHECKMARK' if got else 'INFO')
+        r = lay.row()
+        r.alignment = 'RIGHT'
+        r.label(text="Pause, material: Modify Path", icon='BLANK1')
+        _head(lay, "Hot End")
         lay.prop(g, "check_collisions")
         from . import calib
         calib.hotend_row(lay, g)
-        if adv(context):
-            lay.prop(g, "lat_classic")
+        lay.prop(g, "lat_classic")
 
 
 class GCG_PT_overhangs(Sub, bpy.types.Panel):
@@ -1513,6 +1529,7 @@ class GCG_PT_adaptive(Sub, bpy.types.Panel):
 # ------------------------------------------------------------------ 3 Slice
 class GCG_PT_slice(Step, bpy.types.Panel):
     bl_label = "Slice"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 3
     digit, colour = '3', 'SLICE'
 
@@ -1644,6 +1661,7 @@ class GCG_MT_add_effect(bpy.types.Menu):
 
 class GCG_PT_modify(Step, bpy.types.Panel):
     bl_label = "Modify Path"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 4
     digit, colour = '4', 'MODIFY'
 
@@ -1904,6 +1922,7 @@ class GCG_PT_modify(Step, bpy.types.Panel):
 # ------------------------------------------------------------------ 5 Preview
 class GCG_PT_preview(Step, bpy.types.Panel):
     bl_label = "Preview"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 5
     digit, colour = '5', 'PREVIEW'
 
@@ -1967,75 +1986,90 @@ class GCG_PT_preview(Step, bpy.types.Panel):
 # ------------------------------------------------------------------ 6 Export
 class GCG_PT_export(Step, bpy.types.Panel):
     bl_label = "Export"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 6
     digit, colour = '6', 'EXPORT'
 
     def draw(self, context):
+        from .operators import export_folder
         g = context.scene.gcg
         lay = self.layout
         lay.row().prop(g, "export_mode", expand=True)
         _split(lay)
         bambu = printers.is_bambu(g.printer_slug)
-        if g.export_mode == "REFERENCE":
-            row = lay.row(align=True)
-            row.prop(g, "reference_path", text="Reference")
+        mode = g.export_mode
+        ext = {"GEOMETRY": ".gcode",
+               "REFERENCE": ".gcode.3mf" if g.reference_path.lower().endswith(".3mf")
+               else "_merged.gcode",
+               "STANDALONE": ".gcode.3mf" if bambu and g.gcode_3mf else ".gcode"}[mode]
+        # where to (nothing is written before a folder is picked)
+        folder = export_folder(g)
+        box = lay.box()
+        box.label(text="Save to", icon='FILE_FOLDER')
+        col = box.column(align=True)
+        r = col.row(align=True)
+        r.alert = folder is None
+        r.prop(g, "output_dir", text="Folder")
+        col.prop(g, "file_name", text="Name")
+        name = bpy.path.clean_name(g.file_name.strip() or (g.source.name if g.source else "toolpath"))
+        if folder is None:
+            item(box, 'ERROR', "Pick a folder first", alert=True)
+        else:
+            r = box.row()
+            r.alignment = 'RIGHT'
+            r.label(text=name + ext, icon='FILE')
+        # what goes around the path
+        box = lay.box()
+        if mode == "REFERENCE":
+            box.label(text="Reference", icon='LINKED')
+            row = box.row(align=True)
+            row.prop(g, "reference_path", text="File")
             row.operator("gcg.load_reference", text="", icon='FILEBROWSER')
             if g.reference_info:
-                lay.label(text=g.reference_info, icon='CHECKMARK')
-            col = lay.column(align=True)
-            col.label(text="Start/end, calibration and the filament / AMS slot", icon='INFO')
-            col.label(text="come from the reference: slice it with the filament")
-            col.label(text="and slot you want. E is recalculated from its lines.")
-        elif g.export_mode == "STANDALONE":
-            st = printers.gcode_status(g.printer_slug)
-            box = lay.box()
-            if g.start_text is not None or st["verified"]:
-                box.label(text="Start/end G-code: " + ("your text block" if g.start_text is not None
-                                                       else st["text"]), icon='CHECKMARK')
-            else:
-                r = box.row()
-                r.alert = True
-                r.label(text="Generic start G-code", icon='ERROR')
-                box.label(text="Not verified on this printer.")
-                box.label(text="Better: 'Reference File' mode,")
-                box.label(text="or Printer > Set Up > Take from")
-                box.label(text="a Sliced File (once).")
-                if bambu:
-                    box.label(text="Bambu: no wipe or calibration.")
+                box.label(text=g.reference_info, icon='CHECKMARK')
+            col = box.column(align=True)
+            col.label(text="Its start, end, calibration and filament slot are", icon='INFO')
+            col.label(text="used: slice it with the filament and slot you want.", icon='BLANK1')
+            box.prop(g, "bed_leveling")
+        elif mode == "STANDALONE":
+            box.label(text="From the printer", icon='SETTINGS')
+            _start_end_line(box, g)
+            _pause_line(box, g)
+            col = box.column(align=True)
+            col.use_property_split = False
             if bambu:
-                lay.prop(g, "gcode_3mf")
-                if g.gcode_3mf:
-                    lay.label(text="Filament slot: pick it when sending", icon='INFO')
-            col = lay.column(align=True)
+                col.prop(g, "gcode_3mf", text="Bambu Plate File (.gcode.3mf)")
             col.prop(g, "purge")
-            row = lay.row(align=True)
-            row.prop(g, "start_text", text="Start")
-            row.operator("gcg.edit_gcode", text="", icon='TEXT').which = "START"
-            row = lay.row(align=True)
-            row.prop(g, "end_text", text="End")
-            row.operator("gcg.edit_gcode", text="", icon='TEXT').which = "END"
+            col.prop(g, "bed_leveling")
         else:
-            lay.label(text="The ;GH file for gcode_merger(.py/_web.html)", icon='INFO')
-        lay.prop(g, "bed_leveling")
-        col = lay.column(align=True)
-        col.prop(g, "origin_object")
-        if g.origin_object is not None:
-            col.prop(g, "origin_confirm")
-            if not g.origin_confirm:
-                col.prop(g, "origin_pause_ms")
-        lay.prop(g, "pause_gcode")
-        col = lay.column(align=True)
-        col.prop(g, "output_dir")
-        col.prop(g, "file_name", text="Name")
+            col = box.column(align=True)
+            col.label(text="The ;GH geometry file for gcode_merger", icon='INFO')
+            col.label(text="(.py / _web.html): no start, end or temperatures.", icon='BLANK1')
+        if mode == "REFERENCE":
+            _pause_line(lay.box(), g)
+        # printing onto something (optional)
+        if mode != "GEOMETRY":
+            box = lay.box()
+            box.use_property_split = False
+            box.prop(g, "use_origin")
+            if g.use_origin:
+                col = box.column(align=True)
+                col.prop(g, "origin_object")
+                col.prop(g, "origin_confirm")
+                sub = col.row(align=True)
+                sub.active = not g.origin_confirm
+                sub.prop(g, "origin_pause_ms")
+                if g.origin_object is None:
+                    item(box, 'ERROR', "Pick the object to drive to", alert=True)
         st = state.MATERIAL_STATS
         if g.use_materials and len(g.materials) > 1:
             b = lay.box()
-            if g.export_mode == "GEOMETRY":
+            if mode == "GEOMETRY":
                 item(b, 'ERROR', "The geometry file has no materials", alert=True)
             else:
                 n = st.get("changes", 0) if st and not st.get("error") else 0
                 b.label(text=f"{len(g.materials)} materials, {n} change(s)", icon='MATERIAL')
-                if g.export_mode == "REFERENCE":
+                if mode == "REFERENCE":
                     b.label(text="Changes, start and end from the reference", icon='BLANK1')
                 elif st and st.get("source"):
                     for k, line in enumerate(_wrap_text("Changes: " + st["source"], 46)):
@@ -2044,43 +2078,106 @@ class GCG_PT_export(Step, bpy.types.Panel):
             item(lay, 'ERROR', prob, alert=True)
         if state.PROBLEMS:
             lay.prop(g, "allow_outside")
-        ext = {"GEOMETRY": "geometry .gcode",
-               "REFERENCE": ".gcode.3mf" if g.reference_path.lower().endswith(".3mf") else "merged .gcode",
-               "STANDALONE": ".gcode.3mf" if bambu and g.gcode_3mf else ".gcode"}[g.export_mode]
-        _big(lay, "gcg.export", 'EXPORT', f"Export {ext}")
+        col = lay.column()
+        col.enabled = folder is not None
+        _big(col, "gcg.export", 'EXPORT', "Export " + {"GEOMETRY": "Geometry",
+                                                       "REFERENCE": "Merged",
+                                                       "STANDALONE": "G-code"}[mode])
         row = lay.row(align=True)
         row.operator("gcg.open_folder", icon='FILE_FOLDER')
-        row.operator("gcg.show_report", icon='TEXT')
         row.operator("gcg.export_mesh_3mf", icon='MESH_DATA')
-        # 0.22: the print report
+        if mode == "REFERENCE":
+            row.operator("gcg.show_report", icon='TEXT')
         box = lay.box()
+        box.use_property_split = False
         row = box.row(align=True)
         row.operator("gcg.print_report", icon='DOCUMENTS')
         row.operator("gcg.open_report", text="", icon='URL')
         row.operator("gcg.load_report", text="", icon='IMPORT')
-        box.prop(g, "report_on_export")
+        box.prop(g, "report_on_export", text="With Every Export")
         if g.last_export:
-            lay.label(text=g.last_export, icon='FILE')
+            r = lay.row()
+            r.alignment = 'RIGHT'
+            r.label(text="Last: " + os.path.basename(g.last_export), icon='CHECKMARK')
 
 
-def _advanced_only(cls):
-    """In Simple mode this sub-panel is hidden."""
-    old = cls.__dict__.get("poll")
+def _start_end_line(layout, g):
+    """The printer's start / end G-code, with a way to set it up."""
+    st = printers.gcode_status(g.printer_slug)
+    r = layout.row(align=True)
+    if st["verified"]:
+        r.label(text="Start / end: " + {"sliced": "from a sliced file",
+                                        "imported": "from your slicer",
+                                        "bambu_studio": "Bambu Studio's"}.get(st["start"],
+                                                                              "your own"),
+                icon='CHECKMARK')
+    else:
+        r.alert = True
+        r.label(text="Start / end: generic, not verified", icon='ERROR')
+        r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
+    if g.start_text is not None or g.end_text is not None:
+        # older files could replace them here; the printer setup owns them now
+        r = layout.row(align=True)
+        r.label(text="This file replaces them (text blocks)", icon='INFO')
+        r.operator("gcg.clear_overrides", text="", icon='X')
 
-    def poll(c, context):
-        if not context.scene.gcg.ui_advanced:
-            return False
-        return old.__func__(c, context) if old is not None else True
-    cls.poll = classmethod(poll)
+
+def _pause_line(layout, g):
+    """The printer's pause command (Printer > Set Up), or a warning."""
+    cmd = g.pause_gcode.strip() or printers.pause_gcode(g.printer_slug)
+    r = layout.row(align=True)
+    if cmd:
+        own = " (this file)" if g.pause_gcode.strip() else ""
+        r.label(text=f"Pause: {cmd.splitlines()[0][:28]}{own}", icon='CHECKMARK')
+        if own:
+            r.operator("gcg.clear_overrides", text="", icon='X')
+    else:
+        r.alert = True
+        r.label(text="No pause command: pauses are left out", icon='ERROR')
+        r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
 
 
-for _c in (GCG_PT_speeds, GCG_PT_retraction, GCG_PT_adaptive, GCG_PT_mix, GCG_PT_wire_density):
-    _advanced_only(_c)
+_FOLD_GEN = [0]
+_FOLD_KEEP = ("GCG_PT_title", "GCG_PT_view_quick")
+_FOLD_OPEN = ("GCG_PT_printer", "GCG_PT_filament")
+
+
+def fold_sections():
+    """Every section closed but the printer (0.23: GCODE GEN switched on).
+    Blender keeps a panel's open state by its id and offers no way to set
+    it, so the panels are registered again under new ids: Blender sees new
+    panels and opens them as their bl_options say (DEFAULT_CLOSED)."""
+    cl = [c for c in CLASSES if issubclass(c, bpy.types.Panel) and c.__name__ not in _FOLD_KEEP]
+    for c in reversed(cl):
+        try:
+            bpy.utils.unregister_class(c)
+        except RuntimeError:
+            pass
+    _FOLD_GEN[0] += 1
+    ids = {}
+    for c in cl:
+        ids[c.__name__] = f"{c.__name__}_{_FOLD_GEN[0]}"
+        c.bl_idname = ids[c.__name__]
+        opts = set(c.__dict__.get("bl_options", set()) or getattr(c, "bl_options", set()))
+        if c.__name__ in _FOLD_OPEN:
+            opts.discard('DEFAULT_CLOSED')
+        else:
+            opts.add('DEFAULT_CLOSED')
+        c.bl_options = opts
+    for c in cl:
+        par = c.__dict__.get("_parent0")
+        if par is None:
+            par = getattr(c, "bl_parent_id", "")
+            c._parent0 = par
+        if par:
+            c.bl_parent_id = ids.get(par, par)
+        bpy.utils.register_class(c)
+    return None
 
 
 CLASSES = (GCG_UL_effects, GCG_MT_add_effect, GCG_PT_title, GCG_PT_view_quick, GCG_PT_printer, GCG_PT_filament,
            GCG_PT_settings, GCG_PT_multi, GCG_PT_support, GCG_PT_adaptive, GCG_PT_adhesion, GCG_PT_speeds, GCG_PT_retraction,
-           GCG_PT_wire, GCG_PT_overhangs, GCG_PT_calibration, GCG_PT_mix, GCG_PT_wire_density,
+           GCG_PT_overhangs, GCG_PT_calibration, GCG_PT_mix, GCG_PT_wire_density,
            GCG_PT_slice, GCG_PT_modify, GCG_PT_preview, GCG_PT_export)
 
 

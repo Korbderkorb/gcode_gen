@@ -1015,6 +1015,14 @@ class GCG_OT_printer_settings(bpy.types.Operator):
         else:
             r.label(text="Start: generic", icon='INFO')
             r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
+        pc = pr.pause_gcode(g.printer_slug)
+        r = col.row(align=True)
+        if pc:
+            r.label(text=f"Pause: {pc.splitlines()[0][:30]}", icon='CHECKMARK')
+        else:
+            r.alert = True
+            r.label(text="No pause command", icon='ERROR')
+            r.operator("gcg.printer_edit", text="Set Up", icon='PREFERENCES').new = False
         col = lay.column(align=True)
         col.label(text="Scene")
         r = col.row(align=True)
@@ -2437,14 +2445,22 @@ class GCG_OT_profile_remove(bpy.types.Operator):
 # Export
 # --------------------------------------------------------------------------
 
+def export_folder(g):
+    """The folder exports go to, or None until one is picked (0.23: never
+    the .blend's folder or home by default)."""
+    raw = g.output_dir.strip()
+    if not raw or raw == "//":
+        return None
+    if raw.startswith("//") and not bpy.data.filepath:
+        return None                     # relative to an unsaved file: nowhere
+    return bpy.path.abspath(raw)
+
+
 def output_path(context, ext):
     g = _g(context)
-    raw = g.output_dir.strip()
-    if not raw or (raw.startswith("//") and not bpy.data.filepath):
-        # a relative folder means nothing in an unsaved file
-        d = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.path.expanduser("~")
-    else:
-        d = bpy.path.abspath(raw)
+    d = export_folder(g)
+    if d is None:
+        raise RuntimeError("Pick the export folder first (6 Export > Folder)")
     os.makedirs(d, exist_ok=True)
     name = g.file_name.strip() or (g.source.name if g.source else "toolpath")
     name = bpy.path.clean_name(name)
@@ -2458,6 +2474,9 @@ class GCG_OT_export(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
+        if export_folder(_g(context)) is None:
+            cls.poll_message_set("Pick the export folder first")
+            return False
         return state.RESULT is not None or bridge.toolpath_object(context.scene, create=False) is not None
 
     def invoke(self, context, event):
@@ -2656,9 +2675,13 @@ class GCG_OT_export_mesh_3mf(bpy.types.Operator):
 
     def execute(self, context):
         sc = context.scene
-        src = bridge.SourceMesh(sc.gcg.source, context.evaluated_depsgraph_get(), bridge.mm_per_unit(sc))
         try:
             path = output_path(context, "_model.3mf")
+        except RuntimeError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        src = bridge.SourceMesh(sc.gcg.source, context.evaluated_depsgraph_get(), bridge.mm_per_unit(sc))
+        try:
             threemf.write_mesh_3mf(path, src.verts, src.tris, sc.gcg.source.name)
         finally:
             src.free()
@@ -2697,6 +2720,38 @@ class GCG_OT_show_report(bpy.types.Operator):
         txt.clear()
         txt.write(state.LAST_EXPORT["log"])
         self.report({'INFO'}, "See the text block 'GCG Merge Log'")
+        return {'FINISHED'}
+
+
+class GCG_OT_tool_toggle(bpy.types.Operator):
+    """Show or hide GCODE GEN in the viewport. Switched on, every section but the printer
+    starts closed"""
+    bl_idname = "gcg.tool_toggle"
+    bl_label = "GCODE GEN On / Off"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        g = _g(context)
+        g.tool_on = not g.tool_on
+        if g.tool_on:
+            from . import panels
+            if not bpy.app.timers.is_registered(panels.fold_sections):
+                bpy.app.timers.register(panels.fold_sections, first_interval=0.01)
+        return {'FINISHED'}
+
+
+class GCG_OT_clear_overrides(bpy.types.Operator):
+    """Use the printer's own start / end G-code and pause command again (this file replaced
+    them; they are set in Printer > Set Up now)"""
+    bl_idname = "gcg.clear_overrides"
+    bl_label = "Use the Printer's"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    def execute(self, context):
+        g = _g(context)
+        g.start_text = None
+        g.end_text = None
+        g.pause_gcode = ""
         return {'FINISHED'}
 
 
@@ -2807,7 +2862,7 @@ CLASSES = (GCG_OT_pick_slot, GCG_OT_slot_main, GCG_OT_printer_settings, GCG_OT_n
            GCG_OT_effect_move, GCG_OT_effect_duplicate, GCG_OT_paint_group,
            GCG_OT_copy_weights, GCG_OT_select_toolpath, GCG_OT_hide_toolpath,
            GCG_OT_load_reference, GCG_OT_edit_gcode, GCG_OT_export, GCG_OT_export_mesh_3mf,
-           GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_view_bed, GCG_OT_texture_new,
+           GCG_OT_open_folder, GCG_OT_show_report, GCG_OT_tool_toggle, GCG_OT_clear_overrides, GCG_OT_view_bed, GCG_OT_texture_new,
            GCG_OT_texture_show,
            # 0.15: several materials, nozzles of the printer
            GCG_OT_material_effect, GCG_OT_idle_check, GCG_OT_printer_tool_add,

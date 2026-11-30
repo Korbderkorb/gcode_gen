@@ -114,6 +114,10 @@ def _migrate(scene):
             props.write_hotend(g, rows)
         finally:
             live.SUSPEND -= 1
+    # 0.23: the 0-Point is optional (Print onto an Object): a file that had
+    # one picked keeps printing onto it
+    if g.get("use_origin") is None and g.origin_object is not None:
+        g["use_origin"] = True
     # 0.21: Zigzag / Spike / Spike Retrace were removed: Truss instead
     if g.get("wire_mode") in (1, 2, 3):
         live.SUSPEND += 1
