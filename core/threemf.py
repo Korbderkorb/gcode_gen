@@ -257,6 +257,7 @@ def _btype(t):
 
 def _project_settings(slug, s):
     """The keys BambuStudio and the merger read back from a project."""
+    from . import gcode as gc
     p = printers.get(slug)
     bx, by = p["bed"]
     excl = p.get("exclude") or []
@@ -281,7 +282,11 @@ def _project_settings(slug, s):
         "printable_area": ["0x0", f"{bx}x0", f"{bx}x{by}", f"0x{by}"],
         "printable_height": str(s.get("printable_height", p["height"])),
         "bed_exclude_area": [f"{x}x{y}" for x, y in excl],
-        "nozzle_diameter": [str(s.get("nozzle_diameter", 0.4))],
+        "nozzle_diameter": gc.bambu_nozzles(s)["diameter"],
+        "nozzle_type": gc.bambu_nozzles(s)["type"],
+        "nozzle_volume_type": gc.bambu_nozzles(s)["volume"],
+        "default_nozzle_volume_type": gc.bambu_nozzles(s)["volume"],
+        "extruder_nozzle_stats": [f"{v}#1" for v in gc.bambu_nozzles(s)["volume"]],
         "layer_height": str(s.get("layer_height", 0.2)),
         "filament_type": [s.get("filament_type", "PLA")],
         "filament_ids": [s.get("filament_id") or ""],

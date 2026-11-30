@@ -31,7 +31,7 @@ from .toolpath import F
 SPEED_MIN_MMS = 3.0
 SPEED_MAX_MMS = 300.0
 EPS_DUP = 0.0005
-VERSION = "0.23.0"
+VERSION = "0.23.1"
 
 
 def line_area(w, h):
@@ -620,7 +620,13 @@ def emit_standalone(tp, s, slug):
         w(f"; printer_model = {p['label']}")
         w(f"; printable_area = 0x0,{bx}x0,{bx}x{by},0x{by}")
         w(f"; printable_height = {s.get('printable_height', p['height'])}")
-        w(f"; nozzle_diameter = {s.get('nozzle_diameter', 0.4)}")
+        nz = bambu_nozzles(s)
+        w(f"; printer_settings_id = {p['label']} {nz['diameter'][0]} nozzle")
+        w("; nozzle_diameter = " + ",".join(nz["diameter"]))
+        w("; nozzle_type = " + ",".join(nz["type"]))
+        w("; nozzle_volume_type = " + ",".join(nz["volume"]))
+        w("; default_nozzle_volume_type = " + ",".join(nz["volume"]))
+        w("; extruder_nozzle_stats = " + ",".join(f"{v}#1" for v in nz["volume"]))
         w(f"; layer_height = {s['layer_height']}")
         if M is not None:
             w("; filament_type = " + ";".join(str(m["type"]) for m in mats))
@@ -724,6 +730,7 @@ def emit_standalone(tp, s, slug):
     # 0.22: a fan per point (Point Lattice point attributes, the calibration
     # catalogue): NaN = the fan of the kind of line
     pt_fan = tp.fan if np.isfinite(tp.fan).any() else None
+    tag_w = tag_h = None        # the last ; LINE_WIDTH / ; LAYER_HEIGHT written (Bambu)
     fan_now = None
 
     temp_first, temp = int(round(s["nozzle_temp_first"])), int(round(s["nozzle_temp"]))
@@ -812,6 +819,7 @@ def emit_standalone(tp, s, slug):
                 w("; CHANGE_LAYER")
                 w(f"; Z_HEIGHT: {z:.3f}")
                 w(f"; LAYER_HEIGHT: {tp.height[i]:.3f}")
+                tag_h = round(float(tp.height[i]), 3)
                 lg = T.setup.get("layer_gcode") if T is not None else None
                 if lg:
                     # the printer's own per-layer G-code (progress, fans: P2S)
@@ -861,9 +869,20 @@ def emit_standalone(tp, s, slug):
                 w(f"G1 E{rl:.5f} F{ds * 60:.0f}")
         else:
             f = feats[i]
+            if bambu:
+                wd, ht = round(float(tp.width[i]), 3), round(float(tp.height[i]), 3)
+                if f != last_feat:
+                    w(f"; FEATURE: {_BAMBU_ROLE.get(int(f), 'Custom')}")
+                if wd != tag_w and wd > 0:
+                    w(f"; LINE_WIDTH: {wd:g}")
+                    tag_w = wd
+                if ht != tag_h and ht > 0:
+                    w(f"; LAYER_HEIGHT: {ht:g}")
+                    tag_h = ht
             if f != last_feat:
                 last_feat = f
-                w(f";TYPE:{_TYPE.get(int(f), 'Custom')}")
+                if not bambu:
+                    w(f";TYPE:{_TYPE.get(int(f), 'Custom')}")
                 if feat_fan and fan_now is not None and pt_fan is None:
                     want = feat_fan.get(int(f), fan_val)
                     if want != fan_now:
@@ -960,6 +979,26 @@ def emit_standalone(tp, s, slug):
     info["idle"] = {"cool": len(idle_cool), "heat": sum(len(v) for v in idle_heat.values())}
     info["toolpath"] = tp
     return text, info
+
+
+# Bambu Studio's line types (; FEATURE: , ExtrusionEntity::string_to_role)
+_BAMBU_ROLE = {F["OUTER"]: "Outer wall", F["INNER"]: "Inner wall", F["INFILL"]: "Sparse infill",
+               F["SOLID"]: "Internal solid infill", F["SPIRAL"]: "Outer wall",
+               F["STRUT"]: "Outer wall", F["RING"]: "Outer wall", F["CUSTOM"]: "Outer wall",
+               F["BOTTOM"]: "Bottom surface", F["SKIRT"]: "Skirt", F["BRIM"]: "Brim",
+               F["SUPPORT"]: "Support", F["INTERFACE"]: "Support interface",
+               F["BRIDGE"]: "Bridge", F["CANTILEVER"]: "Overhang wall", F["BRACE"]: "Support"}
+
+
+def bambu_nozzles(s):
+    """The nozzle fields Bambu Studio writes (and the printer checks against
+    its own nozzle: 'nozzle setting does not match'): diameter, type
+    (stainless / hardened steel) and flow (Standard / High Flow) per nozzle."""
+    nzs = s.get("nozzles") or [{"diameter": s.get("nozzle_diameter", 0.4), "volume": "Standard",
+                                "hardened": False}]
+    return {"diameter": [f"{float(n.get('diameter', 0.4)):g}" for n in nzs],
+            "type": ["hardened_steel" if n.get("hardened") else "stainless_steel" for n in nzs],
+            "volume": [str(n.get("volume") or "Standard") for n in nzs]}
 
 
 _TYPE = {F["OUTER"]: "WALL-OUTER", F["INNER"]: "WALL-INNER", F["INFILL"]: "FILL",
