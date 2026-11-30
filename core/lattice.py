@@ -61,6 +61,23 @@ How a line may be printed (0.24):
   * Truss: up a vertical (or the steepest) strut, then down a diagonal to
     the next point of the row.
 
+The hot end against what is printed (0.25, from the second print: the
+nozzle pressed struts down, the red collision marks). Before a line is
+printed its whole path is checked: the hot-end shape (Hot End table) swept
+along it against every strand printed so far. A strand rising from the
+line's own start or end point counts with the hot end's flank only (a
+strand leaving the node at the nozzle's slope is fine, a vertical one
+standing on it is not). A line that would push the hot end more than Max
+Hot-End Contact into a strand, or cross a printed (non-flat) line, is not
+printed that way: the walk takes another line or the other direction; a
+line no order can print is left out (counted, red in the preview).
+
+Truss (0.25) is the zig-zag: along each row, up the vertical at a point,
+down the diagonal to the next point's foot, up its vertical, ... (rows
+along X and Y in turn, band by band); a point above that no vertical
+reaches gets the steepest strut. Struts everywhere, diagonals where the
+order allows.
+
 Values per point (0.22, build(values=...)): a LINE takes the value of the
 point it ends at, or, where that point has none (NaN), of the point it
 starts from; neither: the settings. So a part of the cloud (a test piece's
@@ -147,6 +164,9 @@ def options(s):
         "diagonals": str(s.get("lat_diagonals", "ALT")).upper(),
         "coast": max(float(s.get("lat_coast", 0.0)), 0.0),
         "profile": wf.parse_profile(s.get("nozzle_profile") or [])[0],
+        # 0.25
+        "contact": max(float(s.get("lat_contact", 0.5)), 0.0),
+        "nozzle": float(s.get("nozzle_diameter", 0.4)),
     }
 
 
@@ -180,7 +200,7 @@ class _Graph:
         E = np.array(sorted(es), np.int64).reshape(-1, 2)
         self.axis = axis
         self.removed = {"levels": 0, "through": 0, "crossing": 0}
-        E = self._clean(E, o)
+        E = self._clean(E, o, crossings=(o["mode"] != "TRUSS"))
         self.E = E
         self.adj = [[] for _ in range(n)]
         for k, (a, b) in enumerate(E):
@@ -197,7 +217,7 @@ class _Graph:
         self.median_len = float(np.median(self.L)) if len(self.L) else 5.0
 
     # ------------------------------------------------------------ 0.24 clean
-    def _clean(self, E, o):
+    def _clean(self, E, o, crossings=True):
         if not len(E):
             return E
         P = self.P
@@ -226,6 +246,8 @@ class _Graph:
             bad[eids] |= hit.any(axis=1)
         self.removed["through"] = int(bad.sum())
         E = E[~bad]
+        if not crossings:
+            return E
         # non-horizontal lines that cross or nearly touch
         A, B = P[E[:, 0]], P[E[:, 1]]
         flat = band[E[:, 0]] == band[E[:, 1]]
@@ -324,6 +346,11 @@ class _Printer:
         self.last_up_from = None
         # 0.24: may a line be printed DOWN (its own slope, the hot end)
         self.down_clear = _down_clear(G, o)
+        # 0.25: the hot end swept along a line against what is printed
+        self.sweep = _Sweep(G, o)
+        self.last_line = -1             # the sweep's id of the strand just printed
+        self.why = None                 # why classify said no: 'hotend' / 'cross'
+        self.left_out = {"hotend": 0, "cross": 0, "held": 0}
 
     def set_values(self, values, n_in):
         for key in VALUE_KEYS:
@@ -419,7 +446,8 @@ class _Printer:
         elif cls in (BRIDGE, BED):
             lift = (sag_v if own else o["bridge_sag"] * L / 10.0) if cls == BRIDGE else 0.0
             if lift > 1e-4:
-                m = (np.asarray(pa) + pb) / 2.0
+                # the middle of the two points (not of a sag-raised start)
+                m = (G.P[a] + G.P[b]) / 2.0
                 m[2] += lift
                 self._add(m, False, cls)
             self._add(pb, False, cls, 0.0, G.orig[b])
@@ -436,6 +464,8 @@ class _Printer:
                 self._add(pb, False, cls, o["cant_dwell"], G.orig[b])
             self.hold.append((G.P[b].copy(), cls))
         self.cur_v = {}
+        self.last_line = self.sweep.add(G.P[a], G.P[b], a, b, bool(G.same_band[k])
+                                        if k is not None else abs(G.P[a, 2] - G.P[b, 2]) <= o["tol"])
         self.last_up = b if (cls in (STRUT, BRACE) and up) else None
         self.last_up_from = a if (cls in (STRUT, BRACE) and up) else None
         self.cur = b
@@ -463,7 +493,23 @@ class _Printer:
         return self.sup[a] <= self.o["chain"]
 
     def classify(self, a, b, k):
-        """The class of the line from a to b, or None (not held)."""
+        """The class of the line from a to b, or None (not held, or the hot
+        end / a crossing forbids it, 0.25: self.why)."""
+        self.why = None
+        c = self._classify(a, b, k)
+        if c is None:
+            return None
+        flat = bool(self.G.same_band[k])
+        pen, cross = self.sweep.check(a, b, flat, self.last_line if self.cur == a else -1)
+        if cross:
+            self.why = "cross"
+            return None
+        if pen > self.o["contact"]:
+            self.why = "hotend"
+            return None
+        return c
+
+    def _classify(self, a, b, k):
         G, o, s = self.G, self.o, self.sup
         if s[a] > o["chain"]:
             return None
@@ -503,6 +549,40 @@ class _Printer:
                 return False            # back under the strut just printed
         return True
 
+    # 0.25: the order a zig-zag keeps: a diagonal comes AFTER the vertical
+    # under its top (else that vertical rises into it) and BEFORE the
+    # vertical at its foot (that one stands where the nozzle has to be)
+    def _vertical(self, n, up=True):
+        """The unprinted vertical strut up from (up) / down to node n."""
+        G = self.G
+        for j in G.adj[n]:
+            if G.angle[j] >= 80.0 and not G.same_band[j] and not self.printed[j]:
+                m = G.other(j, n)
+                if (G.P[m, 2] > G.P[n, 2]) == up:
+                    return j
+        return None
+
+    def waits(self, k):
+        """A diagonal whose top still lacks its vertical."""
+        G = self.G
+        if G.same_band[k] or G.angle[k] >= 80.0:
+            return False
+        a, b = int(G.E[k, 0]), int(G.E[k, 1])
+        top = a if G.P[a, 2] > G.P[b, 2] else b
+        return self._vertical(top, up=False) is not None
+
+    def blocks(self, a, k):
+        """A vertical up from a while a still has diagonals to the band above."""
+        G = self.G
+        if G.angle[k] < 80.0 or G.same_band[k]:
+            return False
+        return any(j != k and not self.printed[j] and not G.same_band[j]
+                   and G.angle[j] < 80.0 and G.lo_band[j] == G.band[a] for j in G.adj[a])
+
+    def deferred(self, a, t):
+        k, _b, c = t
+        return self.waits(k) or (c == STRUT and self.blocks(a, k))
+
     def options_from(self, a, ks):
         out = []
         for k in ks:
@@ -534,31 +614,38 @@ def _walk(pr, edges, prefer):
         by_node.get(int(a), set()).discard(k)
         by_node.get(int(b), set()).discard(k)
 
+    def pick(a, strict):
+        opts = pr.options_from(a, list(by_node[a]))
+        if strict:
+            # 0.25: the zig-zag order first (a diagonal after the vertical
+            # under its top, before the vertical at its foot)
+            opts = [t for t in opts if not pr.deferred(a, t)]
+        return prefer(a, opts) if opts else None
+
     while left:
-        moved = False
         while pr.cur is not None and by_node.get(pr.cur):
-            opts = pr.options_from(pr.cur, list(by_node[pr.cur]))
-            ch = prefer(pr.cur, opts) if opts else None
+            ch = pick(pr.cur, True)
             if ch is None:
                 break
             k, b, c = ch
             a = pr.cur
             take(k)
             pr.line(a, b, c, k)
-            moved = True
-        # jump: the nearest node with a printable line
+        # jump: the nearest node with a printable line (in order, else any)
         nodes = np.array([a for a, ks in by_node.items() if ks], np.int64)
         if not len(nodes):
             break
         here = pr.pos[-1] if pr.pos else G.P[nodes[0]]
         d = np.linalg.norm(G.P[nodes] - here, axis=1) + 1000.0 * (G.P[nodes, 2] - G.P[nodes, 2].min())
         found = None
-        for i in np.argsort(d, kind="stable"):
-            a = int(nodes[i])
-            opts = pr.options_from(a, list(by_node[a]))
-            ch = prefer(a, opts) if opts else None
-            if ch is not None:
-                found = (a, ch)
+        for strict in (True, False):
+            for i in np.argsort(d, kind="stable"):
+                a = int(nodes[i])
+                ch = pick(a, strict)
+                if ch is not None:
+                    found = (a, ch)
+                    break
+            if found is not None:
                 break
         if found is None:
             break
@@ -589,16 +676,17 @@ def _make_prefer_rise(pr, band):
             return any(not pr.printed[k] and G.P[G.other(k, j), 2] < G.P[j, 2] - 1e-6
                        and pr.down_ok(j, G.other(k, j), k, frm=a) for k in G.adj[j])
         if here_low and ups:
-            return min(ups, key=lambda t: (not way_down(t), -G.angle[t[0]], G.L[t[0]]))
+            return min(ups, key=lambda t: (pr.waits(t[0]), pr.blocks(a, t[0]), not way_down(t),
+                                           -G.angle[t[0]], G.L[t[0]]))
         if downs:
             # land on a foot that has more to print up from it
             def more(t):
                 b = t[1]
                 return -sum(1 for k in G.adj[b] if not pr.printed[k] and G.lo_band[k] == band
                             and not G.same_band[k])
-            return min(downs, key=lambda t: (more(t), G.L[t[0]]))
+            return min(downs, key=lambda t: (pr.waits(t[0]), more(t), G.L[t[0]]))
         if ups:
-            return min(ups, key=lambda t: G.L[t[0]])
+            return min(ups, key=lambda t: (pr.waits(t[0]), pr.blocks(a, t[0]), G.L[t[0]]))
         rest = [t for t in opts if t[2] == CANT]
         return min(rest, key=lambda t: G.L[t[0]]) if rest else None
     return prefer
@@ -610,13 +698,16 @@ def _prefer_lowest(pr):
     def prefer(a, opts):
         if not opts:
             return None
-        return min(opts, key=lambda t: (max(G.P[t[1], 2], G.P[a, 2]), t[2] == CANT, G.L[t[0]]))
+        return min(opts, key=lambda t: (max(G.P[t[1], 2], G.P[a, 2]),
+                                        pr.waits(t[0]),
+                                        t[2] == STRUT and pr.blocks(a, t[0]),
+                                        t[2] == CANT, G.L[t[0]]))
     return prefer
 
 
 def _find_brace(pr, f):
     """A held point below f, within the support angle of vertical: the
-    shortest. None if there is none."""
+    shortest the hot end can print (0.25). None if there is none."""
     G, o = pr.G, pr.o
     ok = (pr.sup == 0) & (G.P[:, 2] < G.P[f, 2] - o["tol"])
     if not ok.any():
@@ -630,7 +721,12 @@ def _find_brace(pr, f):
     good = (dxy <= lim + 1e-6) & (L <= 2.5 * max(G.max_member, G.median_len))
     if not good.any():
         return None
-    return int(idx[good][np.argmin(L[good])])
+    for i in np.argsort(np.where(good, L, np.inf))[:int(good.sum())]:
+        q = int(idx[i])
+        pen, cross = pr.sweep.check(q, f, False, pr.last_line if pr.cur == q else -1)
+        if pen <= o["contact"] and not cross:
+            return q
+    return None
 
 
 def _support(pr, k):
@@ -640,12 +736,30 @@ def _support(pr, k):
     if pr.sup[b] < pr.sup[a]:
         a, b = b, a
     pol = o["unsupported"]
+    flat = bool(G.same_band[k])
     if pol == "ANYWAY":
+        # 0.25: unsupported may print, through the hot end may not
+        best = None
+        for x, y in ((a, b), (b, a)):
+            pen, cross = pr.sweep.check(x, y, flat, pr.last_line if pr.cur == x else -1)
+            if not cross and pen <= o["contact"] and (best is None or pen < best[0]):
+                best = (pen, x, y)
+        if best is None:
+            pr.left_out["hotend"] += 1
+            pr.skipped.append((G.P[a].copy(), G.P[b].copy()))
+            pr.printed[k] = True
+            return False
+        _, a, b = best
         if pr.sup[a] >= INF:
             pr.go(a)
         pr.line(a, b, HANG, k)
         return True
     if pol == "SKIP":
+        why = None
+        for x, y in ((a, b), (b, a)):
+            if pr._classify(x, y, k) is not None and pr.classify(x, y, k) is None:
+                why = pr.why
+        pr.left_out[why or "held"] += 1
         pr.skipped.append((G.P[a].copy(), G.P[b].copy()))
         pr.printed[k] = True
         return False
@@ -659,22 +773,27 @@ def _support(pr, k):
             pr.line(q, f, BRACE)
             pr.braces.append((G.P[q].copy(), G.P[f].copy()))
             pr.sup[f] = 0
-        elif o["from_bed"]:
+        elif o["from_bed"] and pr.sweep.check_pts(
+                np.array([G.P[f, 0], G.P[f, 1], G.zbed]), G.P[f], -1, f)[0] <= o["contact"]:
             foot = np.array([G.P[f, 0], G.P[f, 1], G.zbed])
             pr.go_point(foot)
             pr.cur = None
             # a column straight up from the bed
             pr._add(G.P[f] + np.array([0.0, 0.0, o["sag"]]), False, BRACE, o["dwell"], G.orig[f])
+            pr.last_line = pr.sweep.add(foot, G.P[f], -1, f, False)
             pr.cur = f
             pr.count[BRACE] += 1
             pr.braces.append((foot, G.P[f].copy()))
             pr.sup[f] = 0
     c = pr.classify(a, b, k)
+    why = pr.why
     if c is None:
         c2 = pr.classify(b, a, k)
+        why = why or pr.why
         if c2 is not None:
             a, b, c = b, a, c2
     if c is None:
+        pr.left_out[why or "held"] += 1
         pr.skipped.append((G.P[a].copy(), G.P[b].copy()))
         pr.printed[k] = True
         return False
@@ -708,7 +827,42 @@ def _serp_ids(G, nodes, o, bi):
 
 
 def _truss_band(pr, bi, bands):
-    """The 2_4 Truss motif for band bi, printed with the support rules."""
+    """0.25: the zig-zag. Along the rows of band bi: up the vertical at a
+    point (else its steepest strut), down the diagonal to the next point's
+    foot, up its vertical ... Every point gets its strut; a diagonal where
+    the order and the hot end allow it."""
+    G, o = pr.G, pr.o
+    hi_set = set(bands[bi + 1]) if bi + 1 < len(bands) else set()
+    if not hi_set:
+        return set()
+    order = _serp_ids(G, bands[bi], o, bi)
+    left = set()
+    for i, A in enumerate(order):
+        ups = [(k, G.other(k, A)) for k in G.adj[A]
+               if G.other(k, A) in hi_set and G.angle[k] >= o["min_angle"]]
+        if not ups:
+            continue
+        k, T = max(ups, key=lambda t: (G.angle[t[0]] >= 80.0, G.angle[t[0]], -G.L[t[0]]))
+        if pr.printed[k]:
+            continue
+        c = pr.classify(A, T, k)
+        if c != STRUT:
+            left.add(k)
+            continue
+        pr.line(A, T, c, k)
+        if i + 1 < len(order):
+            B = order[i + 1]
+            kd = G.edge(T, B)
+            if kd is not None and not pr.printed[kd]:
+                c = pr.classify(T, B, kd)
+                # (flatter than Min Strut Angle: a sloped bridge, both ends held)
+                if c == DOWN or (c == BRIDGE and G.P[B, 2] < G.P[T, 2] - o["tol"]):
+                    pr.line(T, B, c, kd)
+    return left
+
+
+def _truss_band_024(pr, bi, bands):
+    """The 0.21-0.24 Truss (V's), kept for reference."""
     G, o = pr.G, pr.o
     lo_nodes = bands[bi]
     hi_set = set(bands[bi + 1]) if bi + 1 < len(bands) else set()
@@ -923,7 +1077,16 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
     if grid:
         warnings.append(grid)
     if pr.skipped:
-        warnings.append(f"{len(pr.skipped)} line(s) left out: not held (see the preview, red)")
+        lo = pr.left_out
+        why = [f"{v} {t}" for v, t in ((lo["held"], "not held"),
+                                        (lo["hotend"], "the hot end would press printed strands"),
+                                        (lo["cross"], "would cross a printed line")) if v]
+        warnings.append(f"{len(pr.skipped)} line(s) left out: " + ", ".join(why or ["not held"])
+                        + " (see the preview, red)")
+    if o["width"] > 1.15 * o["nozzle"]:
+        warnings.append(f"Strand Width {o['width']:g} mm on a {o['nozzle']:g} mm nozzle extrudes "
+                        f"{(o['width'] / o['nozzle']) ** 2:.1f}x a nozzle-thick strand: the strands "
+                        "sag (set it to about the nozzle diameter)")
     if c[HANG]:
         warnings.append(f"{c[HANG]} line(s) printed without support (Unsupported: Print Anyway)")
     if any(rm.values()):
@@ -945,6 +1108,7 @@ def _toolpath(pr, G, o, s, values, progress, n_in):
                "lattice_class": cls.astype(np.int8),
                "lattice_lines": np.array(pr.lines, np.int64).reshape(-1, 3),
                "lattice_removed": dict(rm), "lattice_grid": tuple(float(a) for a in G.axis),
+               "lattice_left_out": dict(pr.left_out),
                "lattice_grid_warning": grid}
     return tp
 
@@ -1054,6 +1218,160 @@ def _down_clear(G, o, margin=0.3):
         reach = np.interp(h, hp, rp)
         ok &= reach <= h / np.tan(ang) + margin
     return ok
+
+
+class _Sweep:
+    """0.25: the printed strands as sample points (every 0.4 mm), and the
+    hot end swept along a new line against them."""
+
+    STEP = 0.4
+
+    def __init__(self, G, o):
+        prof = np.array(o.get("profile") or wf.DEFAULT_PROFILE, float)
+        self.hp, self.rp = prof[:, 0], prof[:, 1]
+        self.r0 = float(prof[0, 1])
+        self.P = G.P
+        self.tol = 0.25                  # material this little above the tip: it presses on
+        dz = max(float(G.axis[2]), 1.0) if len(G.axis) > 2 else 5.0
+        self.hmax = float(min(self.hp[-1], 1.6 * max(G.max_member, dz) + 1.0))
+        self.R = float(np.interp(self.hmax, self.hp, self.rp)) + 0.5
+        self.cell = max(self.R / 2.0, 2.0)
+        self.cross_lim = max(1.5 * float(o.get("width", 0.4)), 0.9)
+        self.b = {}                      # (ix, iy, iz) -> list of rows
+        self.arr = {}                    # cached arrays
+        self.mod = {}                    # bucket -> the add that changed it last
+        self.cache = {}                  # (a, b, flat, skip) -> (when, result)
+        self.blocked = {}                # results over the limit: final (material only grows)
+        self.limit = float(o.get("contact", 0.5))
+        self.n_add = 0
+        self.la, self.lb, self.flat = [], [], []
+        self.la_a = self.lb_a = self.flat_a = None
+
+    def _key(self, p):
+        return tuple(int(math.floor(v / self.cell)) for v in p)
+
+    def add(self, p, q, a, b, flat):
+        p, q = np.asarray(p, float), np.asarray(q, float)
+        lid = len(self.la)
+        self.la.append(int(a))
+        self.lb.append(int(b))
+        self.flat.append(bool(flat))
+        self.la_a = self.lb_a = self.flat_a = None
+        self.n_add += 1
+        n = max(2, int(np.linalg.norm(q - p) / self.STEP) + 1)
+        for t in np.linspace(0.0, 1.0, n + 1):
+            x = p + (q - p) * t
+            key = self._key(x)
+            self.b.setdefault(key, []).append((x[0], x[1], x[2], lid))
+            self.arr.pop(key, None)
+            self.mod[key] = self.n_add
+        return lid
+
+    def _keys(self, lo, hi):
+        k0, k1 = self._key(lo), self._key(hi)
+        return [(i, j, m) for i in range(k0[0], k1[0] + 1) for j in range(k0[1], k1[1] + 1)
+                for m in range(k0[2], k1[2] + 1)]
+
+    def _gather(self, keys):
+        parts = []
+        for key in keys:
+            a = self.arr.get(key)
+            if a is None:
+                rows = self.b.get(key)
+                if not rows:
+                    continue
+                a = self.arr[key] = np.array(rows, float)
+            parts.append(a)
+        return np.concatenate(parts) if parts else np.zeros((0, 4))
+
+    def check(self, a, b, flat=False, skip=-1):
+        """(how far the hot end goes into printed strands, mm; crosses a
+        printed non-flat line) for the line from node a to node b."""
+        if not self.la:
+            return -1.0, False
+        pa, pb = self.P[a], self.P[b]
+        lim = self.cross_lim
+        lo = np.minimum(pa, pb) - np.array([self.R, self.R, lim])
+        hi = np.maximum(pa, pb) + np.array([self.R, self.R, self.hmax])
+        keys = self._keys(lo, hi)
+        ck = (a, b, bool(flat), skip)
+        res = self.blocked.get(ck)
+        if res is not None:
+            return res
+        hit = self.cache.get(ck)
+        if hit is not None and all(self.mod.get(k, 0) <= hit[0] for k in keys):
+            return hit[1]
+        res = self._check(a, b, pa, pb, flat, skip, keys)
+        if res[1] or res[0] > self.limit:
+            self.blocked[ck] = res
+            self.cache.pop(ck, None)
+        else:
+            self.cache[ck] = (self.n_add, res)
+        return res
+
+    def check_pts(self, pa, pb, a=-1, b=-1):
+        """check() for a line between two positions (a support column)."""
+        if not self.la:
+            return -1.0, False
+        pa, pb = np.asarray(pa, float), np.asarray(pb, float)
+        keys = self._keys(np.minimum(pa, pb) - np.array([self.R, self.R, self.cross_lim]),
+                          np.maximum(pa, pb) + np.array([self.R, self.R, self.hmax]))
+        return self._check(a, b, pa, pb, False, -1, keys)
+
+    def _check(self, a, b, pa, pb, flat, skip, keys):
+        lim = self.cross_lim
+        Q = self._gather(keys)
+        if not len(Q):
+            return -1.0, False
+        # only material above the lower end (minus the crossing distance),
+        # within the hot end's reach of the line
+        zlo = min(pa[2], pb[2])
+        # (the hot end reaches r(h) at h above the tip: a sample further
+        # from the line's box than that can not be hit)
+        rq = np.interp(Q[:, 2] - zlo, self.hp, self.rp) + lim
+        dx = np.maximum(np.maximum(min(pa[0], pb[0]) - Q[:, 0], Q[:, 0] - max(pa[0], pb[0])), 0.0)
+        dy = np.maximum(np.maximum(min(pa[1], pb[1]) - Q[:, 1], Q[:, 1] - max(pa[1], pb[1])), 0.0)
+        keep = (Q[:, 2] > zlo - lim) & (np.hypot(dx, dy) <= rq)
+        Q = Q[keep]
+        lid = Q[:, 3].astype(np.int64)
+        Q = Q[lid != skip]
+        lid = lid[lid != skip]
+        if not len(Q):
+            return -1.0, False
+        if self.la_a is None:
+            self.la_a = np.array(self.la, np.int64)
+            self.lb_a = np.array(self.lb, np.int64)
+            self.flat_a = np.array(self.flat, bool)
+        la, lb = self.la_a[lid], self.lb_a[lid]
+        L = float(np.linalg.norm(pb - pa))
+        n = max(2, int(L / self.STEP) + 1)
+        T = pa[None, :] + (pb - pa)[None, :] * np.linspace(0.0, 1.0, n + 1)[:, None]
+        h = Q[None, :, 2] - T[:, None, 2]                         # (m, n)
+        d = np.hypot(Q[None, :, 0] - T[:, None, 0], Q[None, :, 1] - T[:, None, 1])
+        reach = np.interp(h, self.hp, self.rp)
+        valid = h > self.tol
+        for node, pn in ((a, pa), (b, pb)):
+            inc = ((la == node) | (lb == node)) if node >= 0 else np.zeros(len(la), bool)
+            if not inc.any():
+                continue
+            rise = Q[:, 2] - pn[2]
+            # the joint: with the tip close to the node, the strands meeting
+            # there (their first mm above it) are meant to be touched; the
+            # strands of the node count with the hot end's flank (they leave
+            # from the tip). Away from the node they are material like any.
+            near = np.linalg.norm(T - pn[None, :], axis=1) <= 2.0
+            valid &= ~(near[:, None] & (inc & (rise <= 1.0))[None, :])
+            reach = np.where(inc[None, :], reach - self.r0, reach)
+        pen = float((reach - d)[valid].max()) if valid.any() else -1.0
+        cross = False
+        if not flat:
+            share = ((la == a) | (lb == a)) & (a >= 0) | ((la == b) | (lb == b)) & (b >= 0)
+            fl = self.flat_a[lid]
+            cand = ~share & ~fl
+            if cand.any():
+                dd, t = _point_seg(Q[cand, :3], pa[None, :], pb[None, :])
+                cross = bool(((dd[0] < self.cross_lim) & (t[0] > 0.05) & (t[0] < 0.95)).any())
+        return pen, cross
 
 
 def grid_need(dz, profile, width):

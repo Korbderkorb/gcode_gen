@@ -1258,6 +1258,7 @@ class _Wire:
         col.prop(g, "strut_flow", text="Flow")
         col.prop(g, "speed_down")
         col.prop(g, "lat_down_angle")
+        col.prop(g, "lat_contact")
         col.prop(g, "foot_dwell_ms")
         col.prop(g, "apex_sag")
         col.prop(g, "apex_knot")
@@ -2035,7 +2036,10 @@ class GCG_PT_export(Step, bpy.types.Panel):
         else:
             r = box.row()
             r.alignment = 'RIGHT'
-            r.label(text=name + ext, icon='FILE')
+            exists = os.path.exists(os.path.join(folder, name + ext))
+            r.alert = exists
+            r.label(text=name + ext + ("  (exists: Export asks)" if exists else ""),
+                    icon='ERROR' if exists else 'FILE')
         # what goes around the path
         box = lay.box()
         if mode == "REFERENCE":

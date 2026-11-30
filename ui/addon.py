@@ -114,6 +114,17 @@ def _migrate(scene):
             props.write_hotend(g, rows)
         finally:
             live.SUSPEND -= 1
+    # 0.25: the old Strand Width default (0.6) on a smaller nozzle extruded
+    # far too much; such a file gets the nozzle's diameter (once)
+    if not g.get("gcg_strand_025"):
+        sw = g.get("strand_width")
+        if sw is not None and abs(float(sw) - 0.6) < 1e-6 and g.nozzle_diameter < 0.55:
+            live.SUSPEND += 1
+            try:
+                g["strand_width"] = round(float(g.nozzle_diameter), 3)
+            finally:
+                live.SUSPEND -= 1
+        g["gcg_strand_025"] = 1
     # 0.23: the 0-Point is optional (Print onto an Object): a file that had
     # one picked keeps printing onto it
     if g.get("use_origin") is None and g.origin_object is not None:

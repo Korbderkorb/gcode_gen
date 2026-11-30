@@ -78,6 +78,7 @@ def apply_printer(g, slug):
     if p.get("nozzle"):
         try:
             g.nozzle_diameter = float(p["nozzle"])
+            g.strand_width = round(float(p["nozzle"]), 3)
         except (TypeError, ValueError):
             pass
     g.profile_id = ""
@@ -414,10 +415,17 @@ def _source_update(self, context):
     SLICE(self, context)
 
 
+_TOOL_WAS = {}
+
+
 def _tool_on_update(self, context):
     """Switched on: the view frames the print volume and sees from 0.1 mm to
-    100 m (0.20)."""
-    if self.tool_on:
+    100 m (0.20). Only when it really was off (0.25: Blender runs this on
+    every assignment, a slice re-framed the view)."""
+    key = self.id_data.name if self.id_data is not None else ""
+    was = _TOOL_WAS.get(key, False)
+    _TOOL_WAS[key] = bool(self.tool_on)
+    if self.tool_on and not was:
         try:
             from . import bridge
             bridge.frame_volume(context)
@@ -1022,7 +1030,9 @@ class GCG_Settings(bpy.types.PropertyGroup):
     wire_segments: IntProperty(name="Segments", default=48, min=3, max=2000, update=SLICE)
     dwell_ms: FloatProperty(name="Apex Dwell", default=600.0, min=0.0, update=SLICE,
                             description="Pause at every apex while the strand freezes (ms)")
-    strand_width: FloatProperty(name="Strand Width", default=0.6, min=0.05, update=SLICE)
+    # 0.25: a strand in the air is about as thick as the nozzle; 0.6 on a 0.4
+    # nozzle extruded 2.25x (the strands sagged straight out of the nozzle)
+    strand_width: FloatProperty(name="Strand Width", default=0.4, min=0.05, update=SLICE)
     speed_ring: FloatProperty(name="Ring Speed", default=15.0, min=0.5, update=SLICE)
     speed_strut: FloatProperty(name="Strut Speed", default=8.0, min=0.5, update=SLICE)
     ring_flow: FloatProperty(name="Ring Flow", default=1.0, min=0.0, update=SLICE)
@@ -1098,6 +1108,9 @@ class GCG_Settings(bpy.types.PropertyGroup):
         ("ALT", "Alternating", "", 0), ("SAME", "Same Direction", "", 1)])
     lat_coast: FloatProperty(name="Coast", default=0.0, min=0.0, max=5.0, subtype='DISTANCE',
                              update=SLICE)
+    # 0.25: the hot end swept along every line against what is printed
+    lat_contact: FloatProperty(name="Max Hot-End Contact", default=0.5, min=0.0, max=20.0,
+                               update=SLICE)
     lat_ooze: BoolProperty(name="Retract at Pauses", default=True, update=STATS)
     lat_ooze_length: FloatProperty(name="Length", default=0.4, min=0.0, max=5.0, update=STATS)
     lat_ooze_ms: FloatProperty(name="From (ms)", default=300.0, min=0.0, update=STATS)
@@ -1121,7 +1134,7 @@ class GCG_Settings(bpy.types.PropertyGroup):
     # 0.22: the catalogue (core/calibration.py)
     calib_x: FloatProperty(name="X", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
     calib_y: FloatProperty(name="Y", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
-    calib_z: FloatProperty(name="Z", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
+    calib_z: FloatProperty(name="Z", default=3.0, min=0.5, max=50.0, subtype='DISTANCE')
     calib_height: IntProperty(name="Tower Points", default=3, min=2, max=8)
     calib_bridges: BoolProperty(name="Bridges", default=True)
     calib_cants: BoolProperty(name="Cantilevers", default=True)

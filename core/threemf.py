@@ -12,6 +12,7 @@ No bpy in here.
 import hashlib
 import json
 import math
+import os
 import struct
 import zipfile
 import zlib
@@ -255,10 +256,79 @@ def _btype(t):
     return {"PLA-WOOD": "PLA", "WOOD": "PLA", "CLAY": "PLA"}.get(t, t)
 
 
+# 0.25: Bambu Studio asks to confirm 'customized presets' for every preset
+# name in a project it does not ship. The names are taken from its own
+# profiles where it is installed (else the usual ones).
+_BBL_DIRS = [
+    os.path.join(os.environ.get("APPDATA", ""), "BambuStudio", "system", "BBL"),
+    os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Bambu Studio",
+                 "resources", "profiles", "BBL"),
+    os.path.expanduser("~/Library/Application Support/BambuStudio/system/BBL"),
+    "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL",
+]
+_SYSTEM = None
+
+
+def _system_presets():
+    """{'filament': [(name, compatible printers)], 'process': [...]} from
+    an installed Bambu Studio (empty lists without one)."""
+    global _SYSTEM
+    if _SYSTEM is not None:
+        return _SYSTEM
+    out = {"filament": [], "process": []}
+    for d in _BBL_DIRS:
+        if not d or not os.path.isdir(os.path.join(d, "filament")):
+            continue
+        for kind in out:
+            folder = os.path.join(d, kind)
+            for fn in sorted(os.listdir(folder)):
+                if not fn.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(folder, fn), encoding="utf-8") as f:
+                        j = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if str(j.get("instantiation", "")).lower() != "true":
+                    continue
+                out[kind].append((str(j.get("name", fn[:-5])),
+                                  set(j.get("compatible_printers") or [])))
+        if out["filament"]:
+            break
+    _SYSTEM = out
+    return out
+
+
+def system_names(printer_id, ftypes, layer_height=0.2):
+    """Bambu Studio's own preset names for this printer: (process,
+    [filament per type]). Generic filaments, the Standard process."""
+    sp = _system_presets()
+
+    def fits(name_ok, kind):
+        return [n for n, comp in sp[kind] if name_ok(n) and printer_id in comp]
+    lh = f"{float(layer_height):.2f}mm"
+    proc = (fits(lambda n: n.startswith(lh + " Standard"), "process")
+            or fits(lambda n: n.startswith(lh), "process")
+            or fits(lambda n: n.startswith("0.20mm Standard"), "process"))
+    process = min(proc, key=len) if proc else ""
+    fil = []
+    for t in ftypes:
+        base = "Generic " + str(t).upper()
+        c = fits(lambda n: n == base or n.startswith(base + " @"), "filament")
+        fil.append(min(c, key=len) if c else base)
+    return process, fil
+
+
 def _project_settings(slug, s):
     """The keys BambuStudio and the merger read back from a project."""
     from . import gcode as gc
     p = printers.get(slug)
+    nz = gc.bambu_nozzles(s)
+    printer_id = f"{p['label']} {nz['diameter'][0]} nozzle"
+    mats_ = s.get("materials") or []
+    ftypes = ([_btype(m["type"]) for m in mats_] if len(mats_) > 1
+              else [_btype(s.get("filament_type", "PLA"))])
+    process_id, filament_ids = system_names(printer_id, ftypes, s.get("layer_height", 0.2))
     bx, by = p["bed"]
     excl = p.get("exclude") or []
     mats = s.get("materials") or []
@@ -272,13 +342,15 @@ def _project_settings(slug, s):
             "nozzle_temperature": [str(int(round(m["nozzle_temp"]))) for m in mats],
             "filament_map": [str(int(m.get("tool", 0)) + 1) for m in mats],
             "filament_map_mode": "Manual",
-            "filament_settings_id": [f"GCODE GEN {m['name']}" for m in mats],
+            "filament_settings_id": filament_ids,
             "filament_ids": [m.get("filament_id") or "" for m in mats],
         }
     return json.dumps(dict({
         "printer_model": p["label"],
-        "printer_settings_id": f"{p['label']} {s.get('nozzle_diameter', 0.4)} nozzle",
-        "printer_variant": str(s.get("nozzle_diameter", 0.4)),
+        "printer_settings_id": printer_id,
+        "print_settings_id": process_id,
+        "filament_settings_id": filament_ids[:1],
+        "printer_variant": nz["diameter"][0],
         "printable_area": ["0x0", f"{bx}x0", f"{bx}x{by}", f"0x{by}"],
         "printable_height": str(s.get("printable_height", p["height"])),
         "bed_exclude_area": [f"{x}x{y}" for x, y in excl],

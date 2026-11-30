@@ -175,7 +175,8 @@ class GCG_OT_slice(bpy.types.Operator):
             return bpy.ops.gcg.slice('INVOKE_DEFAULT', confirmed=True)
         # the blocking way (scripts, tests, background mode): a script asked
         # for it, so a large lattice goes ahead without asking
-        _g(context).tool_on = True
+        if not _g(context).tool_on:
+            _g(context).tool_on = True
         wm = context.window_manager
         wm.progress_begin(0, 100)
 
@@ -204,7 +205,8 @@ class GCG_OT_slice(bpy.types.Operator):
         import threading
         import time
         P = state.PROGRESS
-        _g(context).tool_on = True
+        if not _g(context).tool_on:      # (setting it again re-framed the view, 0.25)
+            _g(context).tool_on = True
         try:
             self.job = bridge.Job(context.scene, allow_large=self.confirmed)
         except bridge.LargeLattice as e:
@@ -2456,6 +2458,31 @@ def export_folder(g):
     return bpy.path.abspath(raw)
 
 
+def export_ext(g):
+    """The ending Export writes for the current export mode (0.25)."""
+    if g.export_mode == "GEOMETRY":
+        return ".gcode"
+    multi = len(bridge.material_list(g) or []) > 1
+    if g.export_mode == "REFERENCE":
+        ref = (g.reference_path or "").lower()
+        if ref.endswith(".3mf"):
+            return ".gcode.3mf" if (not multi or printers.is_bambu(g.printer_slug)) else ".gcode"
+        return ".gcode" if multi else "_merged.gcode"
+    if printers.is_bambu(g.printer_slug) and g.gcode_3mf:
+        return ".gcode.3mf"
+    return ".gcode"
+
+
+def planned_path(context, ext=None):
+    """Where Export will write (None: no folder yet). Nothing is created."""
+    g = _g(context)
+    d = export_folder(g)
+    if d is None:
+        return None
+    name = g.file_name.strip() or (g.source.name if g.source else "toolpath")
+    return os.path.join(d, bpy.path.clean_name(name) + (ext or export_ext(g)))
+
+
 def output_path(context, ext):
     g = _g(context)
     d = export_folder(g)
@@ -2465,6 +2492,12 @@ def output_path(context, ext):
     name = g.file_name.strip() or (g.source.name if g.source else "toolpath")
     name = bpy.path.clean_name(name)
     return os.path.join(d, name + ext)
+
+
+def _generic_start(g):
+    """Standalone with no verified start G-code for this printer."""
+    return (g.export_mode == "STANDALONE" and not g.start_text
+            and not printers.gcode_status(g.printer_slug)["verified"])
 
 
 class GCG_OT_export(bpy.types.Operator):
@@ -2481,18 +2514,36 @@ class GCG_OT_export(bpy.types.Operator):
 
     def invoke(self, context, event):
         g = _g(context)
-        if g.export_mode == "STANDALONE" and not g.start_text \
-                and not printers.gcode_status(g.printer_slug)["verified"]:
-            # honest about what would run on the machine: ask first
+        tgt = planned_path(context)
+        exists = bool(tgt) and os.path.exists(tgt)
+        generic = _generic_start(g)
+        if exists or generic:
+            # 0.25: never overwrite a file silently; rename it here or confirm
+            # (and, as before, honest about a generic start G-code)
             return context.window_manager.invoke_props_dialog(
-                self, width=460, title="Generic start G-code", confirm_text="Export Anyway")
+                self, width=480, title="File exists" if exists else "Generic start G-code",
+                confirm_text="Export")
         return self.execute(context)
 
     def draw(self, context):
         g = _g(context)
+        lay = self.layout
+        tgt = planned_path(context)
+        if tgt:
+            col = lay.column(align=True)
+            exists = os.path.exists(tgt)
+            r = col.row()
+            r.alert = exists
+            r.label(text=(f"{os.path.basename(tgt)} already exists in this folder" if exists
+                          else f"New file: {os.path.basename(tgt)}"),
+                    icon='ERROR' if exists else 'CHECKMARK')
+            col.prop(g, "file_name", text="File Name")
+            col.label(text="Export overwrites it." if exists else "", icon='BLANK1')
+        if not _generic_start(g):
+            return
         p = printers.get(g.printer_slug)
         st = printers.gcode_status(g.printer_slug)
-        lay = self.layout
+        lay.separator()
         col = lay.column(align=True)
         r = col.row()
         r.alert = True

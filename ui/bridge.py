@@ -204,7 +204,7 @@ def settings(scene):
         "lat_support_angle": g.lat_support_angle, "lat_from_bed": g.lat_from_bed,
         "lat_pillar_angle": g.lat_pillar_angle,
         "lat_down_angle": g.lat_down_angle, "lat_diagonals": g.lat_diagonals,
-        "lat_coast": g.lat_coast,
+        "lat_coast": g.lat_coast, "lat_contact": g.lat_contact,
         "bridge_speed": g.bridge_speed, "bridge_flow": g.bridge_flow, "bridge_sag": g.bridge_sag,
         "cant_speed": g.cant_speed, "cant_flow": g.cant_flow, "cant_sag": g.cant_sag,
         "cant_dwell": g.cant_dwell,
@@ -220,7 +220,7 @@ def settings(scene):
         "nozzle_temp": g.nozzle_temp, "nozzle_temp_first": g.nozzle_temp_first,
         "bed_temp": g.bed_temp, "bed_temp_first": g.bed_temp_first,
         "fan_speed": g.fan_speed, "fan_first_layer": g.fan_first_layer,
-        "nozzle_diameter": g.nozzle_diameter, "printable_height": g.bed_z,
+        "nozzle_diameter": round(g.nozzle_diameter, 4), "printable_height": g.bed_z,
         # the bed as the export sees it: machine X/Y = add-on X/Y - origin_offset
         "bed": (g.bed_x, g.bed_y), "bed_shape": "round" if g.bed_shape == "ROUND" else "rect",
         "origin_offset": _origin_offset(g),
@@ -261,7 +261,7 @@ def settings(scene):
         s["start_gcode_override"] = g.start_text.as_string()
     if g.end_text is not None:
         s["end_gcode_override"] = g.end_text.as_string()
-    s["nozzles"] = [{"diameter": n.diameter, "volume": n.volume, "hardened": n.hardened}
+    s["nozzles"] = [{"diameter": round(n.diameter, 4), "volume": n.volume, "hardened": n.hardened}
                     for n in g.nozzles]
     s["flush_by_colour"] = g.flush_by_colour
     mats = material_list(g)

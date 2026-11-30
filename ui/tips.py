@@ -391,7 +391,8 @@ TIPS = {
                         "more tips, better hold",
         "dwell_ms": "How long the nozzle waits at each top point so the strand can cool and "
                     "stand, in ms",
-        "strand_width": "Width of a wireframe strand, in mm (for the extrusion amount)",
+        "strand_width": "Thickness of a strand printed in the air, in mm: the extrusion "
+                        "amount is a round strand this thick. About the nozzle diameter (more over-extrudes: the strands sag)",
         "speed_ring": "Speed of the horizontal rings, in mm/s",
         "speed_strut": "Speed of the struts printed into the air, in mm/s. Slow, so they set "
                        "while printing",
@@ -455,6 +456,10 @@ TIPS = {
                           "just printed",
         "lat_diagonals": "Point Lattice: where a vertical face has two crossing diagonals only "
                          "one is printed (the second would cut through the first)",
+        "lat_contact": "Point Lattice: how far (mm) the hot end may touch printed strands "
+                       "on its way along a line (its shape from the Hot End table). A line "
+                       "that would go further is printed another way or left out (red). "
+                       "Large = print everything",
         "lat_coast": "Point Lattice: stop extruding this far before the free end of a "
                      "cantilever; the nozzle's pressure finishes it (less ooze). 0 = off",
         "lat_ooze": "Point Lattice: retract the filament during the dwells (apex, cantilever "
