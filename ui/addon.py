@@ -134,6 +134,20 @@ def _migrate(scene):
         except Exception:
             pass
         g["gcg_attrs_026"] = 1
+    # 0.27: Lengths became free points per kind (from .. to)
+    if not g.get("gcg_calib_027"):
+        try:
+            st = g.get("calib_steps")
+            if st is not None:
+                live.SUSPEND += 1
+                try:
+                    g["calib_bridge_len"] = [1, int(st)]
+                    g["calib_cant_len"] = [1, int(st)]
+                finally:
+                    live.SUSPEND -= 1
+        except Exception:
+            pass
+        g["gcg_calib_027"] = 1
     # 0.25: the old Strand Width default (0.6) on a smaller nozzle extruded
     # far too much; such a file gets the nozzle's diameter (once)
     if not g.get("gcg_strand_025"):

@@ -13,7 +13,7 @@ import os
 
 import bpy
 import numpy as np
-from bpy.props import EnumProperty, IntProperty
+from bpy.props import EnumProperty, IntProperty, StringProperty
 
 from . import bridge, graphs, live, side, state
 
@@ -206,9 +206,12 @@ def spec(g):
             params[key] = (lo, hi, getattr(g, f"calib_{key}_n"))
     kinds = [k for k, on in (("BRIDGE", g.calib_bridges), ("CANT", g.calib_cants),
                              ("STRUT", g.calib_struts)) if on]
-    return dict(x=g.calib_x, y=g.calib_y, z=g.calib_z, steps_=g.calib_steps,
-                height=g.calib_height, kinds=kinds or ["BRIDGE"], params=params,
-                combine=g.calib_combine)
+    return dict(x=g.calib_x, y=g.calib_y, z=g.calib_z, height=g.calib_height,
+                kinds=kinds or ["BRIDGE"], params=params, combine=g.calib_combine,
+                bridge_len=tuple(sorted(g.calib_bridge_len)),
+                cant_len=tuple(sorted(g.calib_cant_len)),
+                strut_height=g.calib_strut_height,
+                bed=(round(g.bed_x - 10, 1), round(g.bed_y - 10, 1)))
 
 
 # --------------------------------------------------------------------------
@@ -280,7 +283,7 @@ def _params():
 def overrides(g):
     """The settings a test piece is printed with: every span prints (so you
     see where it fails), however long."""
-    n = g.calib_steps
+    n = max(max(g.calib_bridge_len), max(g.calib_cant_len))
     return {"lat_unsupported": "ANYWAY", "lat_chain": max(g.lat_chain, n + 1),
             "lat_max_cant": max(g.lat_max_cant, g.calib_x * (n + 1) + 0.1),
             "lat_max_bridge": max(g.lat_max_bridge, g.calib_x * (n + 2) + 0.1),
@@ -330,7 +333,8 @@ def sheet_header(context, c):
     dx, dy, dz = cat["grid"]
     a = cb.rise_angles(dx, dy, dz)
     from datetime import date
-    lines = [f"GCODE GEN calibration catalogue  {date.today().isoformat()}",
+    setup = "   ".join(f"{k}: {v}" for k, v in cb.setup_text(spec(g)))
+    lines = [f"GCODE GEN calibration catalogue  {date.today().isoformat()}", setup,
              f"Grid X {dx:g} Y {dy:g} Z {dz:g} mm (rise {a[0]:.0f} deg, diagonal {a[2]:.0f} deg), "
              f"towers {cat['height']} points, mode {g.wire_mode.title()}, "
              f"{len(cat['pieces'])} pieces",
@@ -350,7 +354,8 @@ def save_sheet(context, path):
     graphs.PX[0] = 2.0
     try:
         img = graphs.catalogue_sheet(c["cat"], c["segs"], c["skipped"], c["classes"],
-                                     sheet_header(context, c))
+                                     sheet_header(context, c),
+                                     bed=(_g(context).bed_x, _g(context).bed_y))
     finally:
         graphs.PX[0] = 1.0
     h, w = img.shape[:2]
@@ -371,8 +376,8 @@ def draw_calibration_panel(layout, context):
     from ..core import calibration as cb
     g = _g(context)
     col = layout.column(align=True)
-    col.label(text="Test pieces on your grid: bridges and cantilevers,")
-    col.label(text="each length with the settings you want to test.")
+    col.label(text="Test pieces on your grid, laid out as tables:")
+    col.label(text="each cell one piece with the values you test.")
     box = layout.box()
     r = box.row(align=True)
     r.label(text="Grid")
@@ -395,13 +400,29 @@ def draw_calibration_panel(layout, context):
         r = box.row()
         r.alert = True
         r.label(text=f"Tighter than the hot end: X / Y from {need:.1f} mm clear it", icon='ERROR')
+    box = layout.box()
     r = box.row(align=True)
-    r.prop(g, "calib_height")
-    r.prop(g, "calib_steps")
-    r = layout.row(align=True)
     r.prop(g, "calib_bridges", toggle=True)
     r.prop(g, "calib_cants", toggle=True)
     r.prop(g, "calib_struts", toggle=True)
+    col = box.column(align=True)
+    for on, label, prop in ((g.calib_bridges, "Bridges", "calib_bridge_len"),
+                            (g.calib_cants, "Cantilevers", "calib_cant_len")):
+        if on:
+            r = col.row(align=True)
+            sp = r.split(factor=0.42, align=True)
+            sp.label(text=f"{label}: free points")
+            sp.row(align=True).prop(g, prop, text="")
+    if g.calib_bridges or g.calib_cants:
+        r = col.row(align=True)
+        sp = r.split(factor=0.42, align=True)
+        sp.label(text="Their towers: points")
+        sp.prop(g, "calib_height", text="")
+    if g.calib_struts:
+        r = col.row(align=True)
+        sp = r.split(factor=0.42, align=True)
+        sp.label(text="Struts: tower points")
+        sp.prop(g, "calib_strut_height", text="")
     box = layout.box()
     box.label(text="Test", icon='EXPERIMENTAL')
     for key, label, unit, _, _ in cb.PARAMS:
@@ -420,95 +441,217 @@ def draw_calibration_panel(layout, context):
         return
     r = layout.row()
     r.alert = not sm["fits"]
-    r.label(text=f"{sm['pieces']} pieces in {sm['rows']} rows, {sm['w']:.0f} x {sm['d']:.0f} mm"
+    r.label(text=f"{sm['pieces']} pieces in {sm['tables']} tables, {sm['w']:.0f} x {sm['d']:.0f} mm"
                  + ("" if sm["fits"] else ": larger than the bed"),
             icon='CHECKMARK' if sm["fits"] else 'ERROR')
     r = layout.row(align=True)
     r.operator("gcg.calib_preview", text="Preview Test Pieces  ›", icon='IMAGE_DATA')
+    r.operator("gcg.calib_load_setup", text="", icon='FILEBROWSER')
     r = layout.row(align=True)
     r.operator("gcg.lattice_calibration", icon='MOD_LATTICE')
 
 
+def _pages(cat):
+    return 1 + len(cat.get("blocks", ()))
+
+
+def _note_prop(layout, fb):
+    try:
+        layout.prop(fb, "note", text="", placeholder="Note")
+    except TypeError:                   # Blender before 4.1
+        layout.prop(fb, "note", text="")
+
+
+RATE_ICONS = (("GOOD", 'CHECKMARK'), ("MID", 'REMOVE'), ("BAD", 'X'))
+
+
+def _rate_buttons(layout, fb):
+    r = layout.row(align=True)
+    for key, icon in RATE_ICONS:
+        op = r.operator("gcg.calib_rate", text="", icon=icon, depress=fb.rating == key)
+        op.n = fb.n
+        op.rating = key
+
+
 def draw_catalogue(layout, context):
+    """0.27: page 0 = the plate (the tables lettered, a line per table);
+    then a page per table: its drawing and a line per piece (number, what
+    sets it apart, good / in between / failed, measured mm, note)."""
+    from ..core import calibration as cb, lattice as lt
     g = _g(context)
     c = catalogue(context)
     cat = c["cat"]
+    blocks = cat.get("blocks", [])
     if c["error"]:
         layout.label(text=c["error"][:80], icon='ERROR')
-    nrow = 1 + max((p["row"] for p in cat["pieces"]), default=0)
-    page = min(max(g.calib_page, 0), nrow)
+    npage = _pages(cat)
+    page = min(max(g.calib_page, 0), npage - 1)
     r = layout.row(align=True)
-    op = r.operator("gcg.calib_page", text="", icon='TRIA_LEFT')
+    op = r.operator("gcg.calib_page", text="", icon='TRIA_LEFT', emboss=False)
     op.step = -1
+    sub = r.row()
+    sub.alignment = 'CENTER'
     if page == 0:
-        r.label(text=f"The plate: {len(cat['pieces'])} pieces")
+        nt = len(blocks)
+        sub.label(text=f"The plate  ·  {len(cat['pieces'])} pieces in {nt} "
+                       f"table{'' if nt == 1 else 's'}")
     else:
-        ps = [p for p in cat["pieces"] if p["row"] == page - 1]
-        from ..core import calibration as cb
-        p0 = ps[0] if ps else None
-        same = len({json.dumps(p["variant"], sort_keys=True) for p in ps}) <= 1
-        what = ((cb.KIND_NAMES[p0["kind"]] + ", " + (cb.piece_label(p0)[1] if same else
-                                                     "each its own values"))
-                if p0 else "")
-        r.label(text=f"Row {page} of {nrow}: {what}")
-    op = r.operator("gcg.calib_page", text="", icon='TRIA_RIGHT')
+        b = blocks[page - 1]
+        sub.label(text=f"{graphs.table_letter(page - 1)}   {b['title']}")
+    r.label(text=f"{page + 1} / {npage}")
+    op = r.operator("gcg.calib_page", text="", icon='TRIA_RIGHT', emboss=False)
     op.step = 1
     ui = context.preferences.system.ui_scale or 1.0
     px = max(1.0, round(400 * ui / graphs.BIG * 4) / 4)
     key = f"cat {c['sig'].__hash__()} {page} {graphs.theme()}"
+    bed = (g.bed_x, g.bed_y)
     if page == 0:
-        ic = graphs.icon(key, lambda: graphs.catalogue_overview(cat), px, clear=True)
+        ic = graphs.icon(key, lambda: graphs.catalogue_overview(cat, bed=bed), px, clear=True)
     else:
-        ic = graphs.icon(key, lambda: graphs.catalogue_page(cat, page - 1, c["segs"],
-                                                            c["skipped"]), px, clear=True)
+        ic = graphs.icon(key, lambda: graphs.catalogue_block(cat, page - 1, c["segs"],
+                                                             c["skipped"], c["classes"]),
+                         px, clear=True)
     r = layout.row()
     r.alignment = 'CENTER'
     r.template_icon(icon_value=ic, scale=19.0)
+    counts = {}
+    for f in (g.calib_feedback if g.calib_fb_sig == feedback_sig(g) else ()):
+        counts[f.n] = f.rating
     col = layout.column(align=True)
-    if page:
-        from ..core import calibration as cb
-        for i, p in enumerate(cat["pieces"]):
-            if p["row"] != page - 1:
-                continue
-            cl = c["classes"][i] if c["classes"] else None
-            box = col.box()
-            r = box.row()
-            head, vals = cb.piece_label(p)
-            r.label(text=f"{head}  ·  {vals}", icon='DOT')
-            if cl is not None:
-                sub = r.row()
-                sub.alert = bool(cl.get(6) or cl.get("skipped"))
-                sub.label(text=graphs.slices_as(cl))
-            fb = feedback_item(g, p["n"])
-            if fb is None:
-                box.label(text="(open the window again to rate it)", icon='INFO')
-                continue
-            r = box.row(align=True)
-            r.prop(fb, "rating", expand=True)
-            sub = r.row(align=True)
-            sub.ui_units_x = 5
-            sub.prop(fb, "measured", text="")
-            r.label(text="mm")
-            box.prop(fb, "note", text="", icon='GREASEPENCIL')
-    else:
+    if page == 0:
+        for bi, b in enumerate(blocks):
+            ns = [n for row in b["cells_n"] for n in row]
+            done = sum(1 for n in ns if counts.get(cat["pieces"][n]["n"], "NONE") != "NONE")
+            r = col.row(align=True)
+            op = r.operator("gcg.calib_page", text=f"{graphs.table_letter(bi)}   {b['title']}",
+                            emboss=False)
+            op.goto = bi + 1
+            r.label(text=f"{done} / {len(ns)} rated",
+                    icon='CHECKMARK' if done == len(ns) else 'BLANK1')
+        layout.separator()
         n = feedback_counts(g)
-        col.label(text="Blue: bridge, orange: cantilever, green: strut pieces.",
-                  icon='INFO')
-        col.label(text=f"Rated: {n['GOOD']} good, {n['MID']} in between, {n['BAD']} failed, "
-                       f"{n['NONE']} not yet (rate them row by row: arrows above)",
-                  icon='CHECKMARK' if not n['NONE'] else 'BLANK1')
-    col = layout.column(align=True)
-    col.label(text="Side view above, top view below. Yellow dots: the span (tested).",
-              icon='BLANK1')
-    col.label(text="Green: strut, blue: bridge, orange: cantilever / unsupported,",
-              icon='BLANK1')
-    col.label(text="red dashed: left out.", icon='BLANK1')
+        col = layout.column(align=True)
+        col.label(text=f"{n['GOOD']} good  ·  {n['MID']} in between  ·  {n['BAD']} failed  ·  "
+                       f"{n['NONE']} not rated")
+        r = col.row()
+        r.active = False
+        r.label(text="Blue bridge  ·  orange cantilever  ·  green strut  ·  bed from above")
+    else:
+        b = blocks[page - 1]
+        hd = col.row()
+        hd.active = False
+        sp = hd.split(factor=0.42)
+        sp.label(text="Piece")
+        sp.label(text="Good  ·  In between  ·  Failed    mm    Note")
+        for row in b["cells_n"]:
+            for ni in row:
+                p = cat["pieces"][ni]
+                cl = c["classes"][ni] if c["classes"] else None
+                warn = bool(cl and (cl.get(lt.HANG) or cl.get("skipped")))
+                r = col.row(align=True)
+                sp = r.split(factor=0.42, align=True)
+                lab = sp.row()
+                lab.alert = warn
+                lab.label(text=f"{p['n']:>3}   {cb.short_label(p, b, names=False)}",
+                          icon='ERROR' if warn else 'BLANK1')
+                right = sp.row(align=True)
+                fb = feedback_item(g, p["n"])
+                if fb is None:
+                    right.label(text="(open the window again)")
+                    continue
+                _rate_buttons(right, fb)
+                m = right.row(align=True)
+                m.ui_units_x = 3.2
+                m.prop(fb, "measured", text="")
+                _note_prop(right, fb)
+        r = layout.row()
+        r.active = False
+        r.label(text="Yellow: the tested points  ·  red number: a line left out or unsupported")
+    layout.separator()
     r = layout.row(align=True)
-    r.operator("gcg.calib_save_jpg", icon='IMAGE_DATA')
-    r.operator("gcg.lattice_calibration", icon='MOD_LATTICE')
-    r = layout.row(align=True)
-    r.scale_y = 1.2
-    r.operator("gcg.calib_update_report", icon='TEXT')
+    r.operator("gcg.calib_save_jpg", text="Save JPG", icon='IMAGE_DATA')
+    r.operator("gcg.lattice_calibration", text="Create Pieces", icon='MOD_LATTICE')
+    r.operator("gcg.calib_update_report", text="Update Report", icon='TEXT')
+
+
+class GCG_OT_calib_rate(bpy.types.Operator):
+    """Rate this piece (click again to clear)"""
+    bl_idname = "gcg.calib_rate"
+    bl_label = "Rate"
+    bl_options = {'INTERNAL', 'UNDO'}
+    n: IntProperty(options={'SKIP_SAVE'})
+    rating: StringProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, props):
+        from ..core import calibration as cb
+        return f"{cb.RATING_NAMES.get(props.rating, '').capitalize()} (click again to clear)"
+
+    def execute(self, context):
+        f = feedback_item(_g(context), self.n)
+        if f is None:
+            return {'CANCELLED'}
+        f.rating = "NONE" if f.rating == self.rating else self.rating
+        return {'FINISHED'}
+
+
+class GCG_OT_calib_load_setup(bpy.types.Operator):
+    """Set the calibration up as it was printed: from a print report's _feedback.json or
+    _report.json (grid, kinds, free points, tested values, combine)"""
+    bl_idname = "gcg.calib_load_setup"
+    bl_label = "Load Calibration Setup"
+    bl_options = {'REGISTER', 'UNDO'}
+    filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    filter_glob: StringProperty(default="*.json", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        try:
+            with open(self.filepath, encoding="utf-8") as f:
+                data = json.load(f)
+            sp = data.get("setup") or (data.get("catalogue") or {}).get("setup")
+            if not sp:
+                raise ValueError("no calibration setup in it (a report from 0.27 on)")
+            apply_setup(_g(context), sp)
+        except Exception as e:
+            self.report({'ERROR'}, f"Could not load the setup: {e}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Calibration set up as printed")
+        return {'FINISHED'}
+
+
+def apply_setup(g, sp):
+    """0.27: the panel set from a stored spec() (the report's setup)."""
+    from ..core import calibration as cb
+    live.SUSPEND += 1
+    try:
+        g.calib_x, g.calib_y, g.calib_z = float(sp["x"]), float(sp["y"]), float(sp["z"])
+        g.calib_height = int(sp.get("height", g.calib_height))
+        kinds = sp.get("kinds") or ["BRIDGE"]
+        g.calib_bridges = "BRIDGE" in kinds
+        g.calib_cants = "CANT" in kinds
+        g.calib_struts = "STRUT" in kinds
+        if sp.get("bridge_len"):
+            g.calib_bridge_len = [int(v) for v in sp["bridge_len"]]
+        if sp.get("cant_len"):
+            g.calib_cant_len = [int(v) for v in sp["cant_len"]]
+        if sp.get("strut_height"):
+            g.calib_strut_height = int(sp["strut_height"])
+        params = sp.get("params") or {}
+        for key, *_ in cb.PARAMS:
+            on = key in params
+            setattr(g, "calib_t_" + key, on)
+            if on:
+                lo, hi, n = params[key]
+                setattr(g, "calib_" + key, (float(lo), float(hi)))
+                setattr(g, f"calib_{key}_n", int(n))
+        g.calib_combine = "ALL" if sp.get("combine") == "ALL" else "ONE"
+        g.calib_page = 0
+    finally:
+        live.SUSPEND -= 1
 
 
 class GCG_OT_calib_update_report(bpy.types.Operator):
@@ -559,18 +702,22 @@ class GCG_OT_calib_preview(bpy.types.Operator):
 
 
 class GCG_OT_calib_page(bpy.types.Operator):
-    """The next / previous row of the catalogue (the first page is the plate)"""
+    """The next / previous table of the catalogue (the first page is the plate)"""
     bl_idname = "gcg.calib_page"
     bl_label = "Page"
     bl_options = {'INTERNAL'}
     step: IntProperty(default=1, options={'SKIP_SAVE'})
+    goto: IntProperty(default=-1, options={'SKIP_SAVE'})
 
     def execute(self, context):
         g = _g(context)
         c = catalogue(context)
         ensure_feedback(g, c["cat"])
-        nrow = 1 + max((p["row"] for p in c["cat"]["pieces"]), default=0)
-        g.calib_page = (g.calib_page + self.step) % (nrow + 1)
+        n = _pages(c["cat"])
+        if self.goto >= 0:
+            g.calib_page = min(self.goto, n - 1)
+        else:
+            g.calib_page = (g.calib_page + self.step) % n
         return {'FINISHED'}
 
 
@@ -658,11 +805,16 @@ def create_pieces(context):
     ob = bpy.data.objects.new(name, pc)
     context.scene.collection.objects.link(ob)
     ob["gcg_catalogue"] = json.dumps({
-        "sig": feedback_sig(g),
+        "sig": feedback_sig(g), "setup": spec(g),
         "grid": list(cat["grid"]), "height": cat["height"],
+        "tables": [dict(cb.block_json(b), letter=graphs.table_letter(i))
+                   for i, b in enumerate(cat["blocks"])],
         "pieces": [{"n": p["n"], "kind": p["kind"], "k": p["k"], "length": p["length"],
                     "variant": p["variant"], "label": cb.piece_label(p)[0],
-                    "values": cb.piece_label(p)[1]} for p in cat["pieces"]]})
+                    "values": cb.piece_label(p)[1], "table": graphs.table_letter(p["block"]),
+                    "row": p["r"], "col": p["c"],
+                    "short": cb.short_label(p, cat["blocks"][p["block"]])}
+                   for p in cat["pieces"]]}, default=list)
     live.SUSPEND += 1
     try:
         g.mode = "WIRE_LATTICE"
@@ -682,7 +834,7 @@ def create_pieces(context):
 
 CLASSES = (GCG_OT_hotend_edit, GCG_OT_hotend_row, GCG_OT_hotend_save, GCG_OT_hotend_delete,
            GCG_OT_calib_preview, GCG_OT_calib_page, GCG_OT_calib_save_jpg,
-           GCG_OT_calib_update_report,
+           GCG_OT_calib_update_report, GCG_OT_calib_rate, GCG_OT_calib_load_setup,
            GCG_OT_calib_from_model)
 
 

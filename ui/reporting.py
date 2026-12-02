@@ -192,6 +192,8 @@ def _catalogue_details(context, g, s, cat):
             piece["measured_mm"] = f["measured"] if f["measured"] > 0 else None
     cat["rated"] = {k: sum(1 for p in cat.get("pieces", []) if p.get("rating") == k)
                     for k in cb.RATINGS}
+    if cat.get("setup"):
+        cat["setup_rows"] = cb.setup_text(cat["setup"])
 
 
 def catalogue_pictures(context, cat):
@@ -211,7 +213,11 @@ def catalogue_pictures(context, cat):
             img = graphs.catalogue_piece(c["cat"], i, c["segs"], c["skipped"])
             out[p["n"]] = threemf.png_bytes(np.ascontiguousarray(img[::-1]))
         out["plate"] = threemf.png_bytes(np.ascontiguousarray(
-            graphs.catalogue_plate(c["cat"])[::-1]))
+            graphs.catalogue_plate(c["cat"], bed=(g.bed_x, g.bed_y))[::-1]))
+        for bi in range(len(c["cat"].get("blocks", ()))):
+            out[f"table{bi}"] = threemf.png_bytes(np.ascontiguousarray(
+                graphs.catalogue_report_block(c["cat"], bi, c["segs"], c["skipped"],
+                                              c["classes"])[::-1]))
     finally:
         graphs.PX[0] = 1.0
     return out
@@ -232,8 +238,13 @@ def feedback_json(r):
             "model": r.get("model"), "export": r.get("export"), "printer": r.get("printer"),
             "hotend": r.get("hotend"), "grid": cat.get("grid"), "tower_points": cat.get("height"),
             "rated": cat.get("rated"),
+            "setup": cat.get("setup"), "setup_rows": cat.get("setup_rows"),
+            "tables": [{k: tb.get(k) for k in ("letter", "title", "x_title", "y_title",
+                                               "col_labels", "row_labels")}
+                       for tb in cat.get("tables") or []],
             "settings": {k: st[k] for k in keys if k in st},
-            "pieces": [{k: p.get(k) for k in ("n", "kind", "k", "length", "variant", "label",
+            "pieces": [{k: p.get(k) for k in ("n", "kind", "k", "length", "variant", "table",
+                                              "row", "col", "short", "label",
                                               "printed_with", "slices_as", "rating", "note",
                                               "measured_mm")}
                        for p in cat.get("pieces", [])]}

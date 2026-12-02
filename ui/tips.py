@@ -476,13 +476,19 @@ TIPS = {
         "lat_preview_seed": "Which piece of the point cloud the drawing shows",
         "calib_spacing": "Distance between the points of the test piece, in mm (use your "
                          "lattice's spacing)",
-        "calib_steps": "How many lengths per test: spans of 1, 2, 3 ... free points",
+        "calib_steps": "Before 0.27: how many lengths per test (now Free Points per kind)",
+        "calib_bridge_len": "Bridges: free points between the towers, from .. to (a column "
+                            "per length)",
+        "calib_cant_len": "Cantilevers: free points the arm reaches out, from .. to (a column "
+                          "per length)",
+        "calib_strut_height": "Strut towers: how many points high (more bands show how much "
+                              "height each one loses)",
         "calib_x": "Point spacing of the test pieces along X, in mm (use your lattice's: "
                    "Grid from Model)",
         "calib_y": "Point spacing of the test pieces along Y, in mm",
         "calib_z": "Point spacing of the test pieces in height, in mm. With X it sets how "
                    "steep the tower diagonals rise",
-        "calib_height": "How many points high the towers are",
+        "calib_height": "How many points high the bridge and cantilever towers are",
         "calib_bridges": "Bridge pieces: two towers with free points between them at the top",
         "calib_struts": "Strut pieces: one tower whose own struts print with the tested "
                         "values (do the verticals reach their height, do the bands hold?)",

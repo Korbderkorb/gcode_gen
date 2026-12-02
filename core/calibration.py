@@ -4,10 +4,10 @@ Test pieces on the grid of your lattice (X / Y / Z spacing): a BRIDGE piece
 is two towers with k free points between them at the top, a CANTILEVER
 piece one tower with an arm k points long, a STRUT piece (0.26) one tower
 whose own struts carry the tested values (do the verticals reach their
-height, do the bands hold?). Columns: k = 1 .. steps (struts: one column).
-Rows: every kind x every VARIANT of the tested settings (speed, sag
-compensation, fan, flow, dwell): one setting at a time, or every
-combination.
+height, do the bands hold?). 0.27: laid out as TABLES (blocks_for): for
+bridges / cantilevers X = the free points (a range per kind), Y = a tested
+value; for struts X = the first tested value, Y = the second; a table per
+further value (every combination) or per tested value (one at a time).
 
 Each piece's span carries its variant as point values (core.lattice
 build(values=...)); its towers carry none (NaN) and print as set. So the
@@ -81,89 +81,209 @@ def lattice_values(v):
     return out
 
 
+KIND_PLURAL = {"BRIDGE": "Bridges", "CANT": "Cantilevers", "STRUT": "Struts"}
+
+
+def _param(key):
+    return {k: (lab, unit) for k, lab, unit, *_ in PARAMS}[key]
+
+
+def blocks_for(kind, params, combine, lengths):
+    """0.27: the tables of one kind, as printed: [{kind, fixed {key: v},
+    test (the key tested ONE at a time, else None), x_key / y_key (a
+    parameter key, or 'k' = the free points), cols, rows (values), cells
+    [[variant + k]]}]. Bridges / cantilevers: X = the free points, Y = the
+    first tested value, a table per value of the second (and further) one.
+    Struts: X = the first tested value, Y = the second, a table per further
+    value. One at a Time: a table per tested value."""
+    keys = [k for k, *_ in PARAMS if k in params]
+    vals = {k: steps(*params[k]) for k in keys}
+    lens = list(range(int(lengths[0]), int(lengths[1]) + 1)) if kind != "STRUT" else [0]
+    out = []
+
+    def table(fixed, test, xk, xs, yk, ys):
+        cells = []
+        for yv in ys:
+            row = []
+            for xv in xs:
+                v = dict(fixed)
+                k = 0
+                for key, val in ((xk, xv), (yk, yv)):
+                    if key == "k":
+                        k = val
+                    elif key is not None:
+                        v[key] = val
+                row.append((v, k))
+            cells.append(row)
+        out.append({"kind": kind, "fixed": dict(fixed), "test": test, "x_key": xk,
+                    "y_key": yk, "cols": list(xs), "rows": list(ys), "cells": cells})
+
+    if not keys:
+        table({}, None, "k" if kind != "STRUT" else None, lens, None, [None])
+    elif combine != "ALL":
+        for key in keys:
+            if kind == "STRUT":
+                table({}, key, key, vals[key], None, [None])
+            else:
+                table({}, key, "k", lens, key, vals[key])
+    else:
+        if kind == "STRUT":
+            xk, yk, rest = keys[0], (keys[1] if len(keys) > 1 else None), keys[2:]
+        else:
+            xk, yk, rest = "k", keys[0], keys[1:]
+        for combo in itertools.product(*(vals[k] for k in rest)):
+            fixed = dict(zip(rest, combo))
+            xs = lens if xk == "k" else vals[xk]
+            ys = vals[yk] if yk is not None else [None]
+            table(fixed, None, xk, xs, yk, ys)
+    return out
+
+
+def axis_title(key):
+    if key == "k":
+        return "Free points"
+    if key is None:
+        return ""
+    lab, unit = _param(key)
+    return f"{lab} ({unit})"
+
+
+def axis_value(key, v):
+    if key == "k":
+        return f"{v} pt"
+    if key is None or v is None:
+        return ""
+    return fmt_value(key, v)
+
+
+def block_title(b):
+    t = KIND_PLURAL[b["kind"]]
+    if b["fixed"]:
+        t += "  ·  " + "  ".join(f"{_param(k)[0]} {fmt_value(k, b['fixed'][k])}"
+                                 for k, *_ in PARAMS if k in b["fixed"])
+    if b["test"]:
+        t += f"  ·  testing {_param(b['test'])[0]}"
+    if not b["fixed"] and not b["test"] and b["y_key"] is None and b["x_key"] in (None, "k"):
+        t += "  ·  as set"
+    return t
+
+
 def build(x=5.0, y=5.0, z=5.0, steps_=4, height=3, kinds=KINDS, params=None,
-          combine="ONE"):
+          combine="ONE", bridge_len=None, cant_len=None, strut_height=None, bed=None):
     """The catalogue: {"points" (N,3) from 0, "values" {lattice key: (N,)
-    NaN where not tested}, "pieces": [...], "size": (w, d, h), "grid"}.
-    A piece: n (1..), kind, k (free points), variant {key: value}, row,
-    col, idx (its points), span (index of its span points), box (x0, y0,
-    x1, y1), length (mm of free span), plus 'tower' (x of its towers)."""
+    NaN where not tested}, "pieces": [...], "blocks": [...], "size": (w, d,
+    h), "grid"}. A piece: n (1..), kind, k (free points), variant {key:
+    value}, block / r / c (its table and cell), row (the plate row, front to
+    back = last to first), col, idx (its points), span (index of its span
+    points), box (x0, y0, x1, y1), length (mm of free span; struts: tower
+    height), plus 'tower' (x of its towers). 0.27: bridge_len / cant_len =
+    (from, to) free points (default 1 .. steps_), strut_height = the strut
+    towers' points (default height). bed (w, d) mm: tables side by side
+    while they fit its width. Reading order: the first table at the back
+    left, its first row on top."""
     dx, dy, dz = max(float(x), 0.5), max(float(y), 0.5), max(float(z), 0.5)
     height = max(int(height), 2)
     steps_ = max(int(steps_), 1)
+    bl = sorted(int(max(v, 1)) for v in (bridge_len or (1, steps_)))
+    cl = sorted(int(max(v, 1)) for v in (cant_len or (1, steps_)))
+    sh = max(int(strut_height or height), 2)
     kinds = [k for k in KINDS if k in (kinds or ())] or ["BRIDGE"]
-    var = variants(params or {}, combine)
+    params = params or {}
+    var = variants(params, combine)
     # the lattice joins points up to this far (core.wireframe._neighbours)
     reach = math.sqrt(dx * dx + dy * dy + dz * dz) * 1.05
     gx = int(math.ceil(reach / dx)) + 1          # free grid steps between pieces
     gy = int(math.ceil(reach / dy)) + 1
-    top = (height - 1)
+    row_h = 2 + gy
 
     def width(kind, k):                          # in grid steps, minus one
         if kind == "STRUT":
             return 1
         return (k + 3) if kind == "BRIDGE" else (k + 1)
 
-    col_w = [max(width(kd, k) for kd in kinds) for k in range(1, steps_ + 1)]
-    col_x = []
-    cx = 0
-    for w in col_w:
-        col_x.append(cx)
-        cx += w + 1 + gx
+    blocks = []
+    for kind in kinds:
+        blocks += blocks_for(kind, params, combine,
+                             bl if kind == "BRIDGE" else cl if kind == "CANT" else (0, 0))
+    # each table's columns (x in grid steps) and size, then the tables on
+    # shelves: left to right while they fit the bed's width, a new shelf
+    # per kind; the first shelf at the back, a table's first row on top
+    for b in blocks:
+        xs, cx = [], 0
+        for v, k in b["cells"][0]:
+            xs.append(cx)
+            cx += width(b["kind"], k) + 1 + gx
+        b["_xs"], b["_w"], b["_h"] = xs, cx, len(b["rows"]) * row_h
+    shelves = []
+    for bi, b in enumerate(blocks):
+        s = shelves[-1] if shelves else None
+        if (s is None or blocks[s[-1]]["kind"] != b["kind"] or bed is None
+                or (sum(blocks[i]["_w"] for i in s) + b["_w"]) * dx > bed[0]):
+            shelves.append([bi])
+        else:
+            s.append(bi)
+    sh_h = [max(blocks[i]["_h"] for i in s) for s in shelves]
+    sh_y = [0] * len(shelves)
+    cur = 0
+    for si in range(len(shelves) - 1, -1, -1):
+        sh_y[si] = cur
+        cur += sh_h[si] + 1
+    for si, s in enumerate(shelves):
+        x0 = 0
+        for bi in s:
+            b = blocks[bi]
+            b["_x0"], b["_ytop"] = x0, sh_y[si] + sh_h[si]
+            x0 += b["_w"] + 2
     pts, owner, span_mask = [], [], []
     pieces = []
-    row = 0
-    # rows of (variant, column, k, x): a row per kind x variant; the strut
-    # towers (0.26) of every variant side by side in one row
-    layout = []
-    for kind in kinds:
-        if kind == "STRUT":
-            layout.append((kind, [(v, vi, 0, vi * (2 + gx)) for vi, v in enumerate(var)]))
-        else:
-            for v in var:
-                layout.append((kind, [(v, ci, k, col_x[ci])
-                                      for ci, k in enumerate(range(1, steps_ + 1))]))
-    for kind, slots in layout:
-        for v, ci, k, ix_ in slots:
-            n = len(pieces)
-            ix0, iy0 = ix_, row * (1 + 1 + gy)
-            first = len(pts)
+    gi = 0
+    for bi, b in enumerate(blocks):
+        kind = b["kind"]
+        top = (sh if kind == "STRUT" else height) - 1
+        xs = [b["_x0"] + x for x in b["_xs"]]
+        b["cells_n"] = []
+        for r, cells in enumerate(b["cells"]):
+            iy0 = b["_ytop"] - (r + 1) * row_h
+            gi += 1
+            ns = []
+            for c, (v, k) in enumerate(cells):
+                n = len(pieces)
+                ix0 = xs[c]
+                first = len(pts)
 
-            def put(ix, iy, iz, sp):
-                pts.append((ix * dx, iy * dy, iz * dz))
-                owner.append(n)
-                span_mask.append(sp)
+                def put(ix, iy, iz, sp):
+                    pts.append((ix * dx, iy * dy, iz * dz))
+                    owner.append(n)
+                    span_mask.append(sp)
 
-            towers = [ix0, ix0 + k + 2] if kind == "BRIDGE" else [ix0]
-            if kind == "STRUT":
-                towers = [ix0]
-            for t in towers:
-                for iz in range(height):
-                    for ddx in (0, 1):
-                        for ddy in (0, 1):
-                            put(t + ddx, iy0 + ddy, iz, False)
-            for i in range(k if kind != "STRUT" else 0):
-                for ddy in (0, 1):
-                    put(ix0 + 2 + i, iy0 + ddy, top, True)
-            idx = np.arange(first, len(pts))
-            if kind == "STRUT":
-                # the whole tower is what is tested
-                for j in idx:
-                    span_mask[j] = True
-            span = np.array([j for j in idx if span_mask[j]], np.int64)
-            x1 = ix0 + width(kind, k)
-            length = ((k + 1) * dx if kind == "BRIDGE" else
-                      k * dx if kind == "CANT" else top * dz)
-            pieces.append({
-                "n": n + 1, "kind": kind, "k": k, "variant": dict(v), "row": row,
-                "col": ci, "idx": idx, "span": span,
-                "box": (ix0 * dx, iy0 * dy, x1 * dx, (iy0 + 1) * dy),
-                "length": length,
-                "tower": [t * dx for t in towers]})
-        row += 1
+                towers = [ix0, ix0 + k + 2] if kind == "BRIDGE" else [ix0]
+                for t in towers:
+                    for iz in range(top + 1):
+                        for ddx in (0, 1):
+                            for ddy in (0, 1):
+                                put(t + ddx, iy0 + ddy, iz, kind == "STRUT")
+                for i in range(k if kind != "STRUT" else 0):
+                    for ddy in (0, 1):
+                        put(ix0 + 2 + i, iy0 + ddy, top, True)
+                idx = np.arange(first, len(pts))
+                span = np.array([j for j in idx if span_mask[j]], np.int64)
+                x1 = ix0 + width(kind, k)
+                length = ((k + 1) * dx if kind == "BRIDGE" else
+                          k * dx if kind == "CANT" else top * dz)
+                pieces.append({
+                    "n": n + 1, "kind": kind, "k": k, "variant": dict(v), "row": gi - 1,
+                    "col": c, "block": bi, "r": r, "c": c, "idx": idx, "span": span,
+                    "box": (ix0 * dx, iy0 * dy, x1 * dx, (iy0 + 1) * dy),
+                    "length": length,
+                    "tower": [t * dx for t in towers]})
+                ns.append(n)
+            b["cells_n"].append(ns)
+        b["title"] = block_title(b)
+        b["x_title"], b["y_title"] = axis_title(b["x_key"]), axis_title(b["y_key"])
+        b["col_labels"] = [axis_value(b["x_key"], v) for v in b["cols"]]
+        b["row_labels"] = [axis_value(b["y_key"], v) for v in b["rows"]]
     P = np.array(pts, float).reshape(-1, 3)
     values = {}
-    span_mask = np.array(span_mask, bool)
     for key, _, unit, vk, _ in PARAMS:
         if not any(key in p["variant"] for p in pieces):
             continue
@@ -174,10 +294,52 @@ def build(x=5.0, y=5.0, z=5.0, steps_=4, height=3, kinds=KINDS, params=None,
                 arr[p["span"]] = val
         values[vk] = arr
     size = (P[:, 0].max() + dx if len(P) else 0.0, P[:, 1].max() + dy if len(P) else 0.0,
-            top * dz)
-    return {"points": P, "values": values, "pieces": pieces, "size": size,
-            "grid": (dx, dy, dz), "height": height, "steps": steps_, "kinds": kinds,
+            P[:, 2].max() if len(P) else 0.0)
+    return {"points": P, "values": values, "pieces": pieces, "blocks": blocks, "size": size,
+            "grid": (dx, dy, dz), "height": height, "strut_height": sh, "steps": steps_,
+            "bridge_len": tuple(bl), "cant_len": tuple(cl), "kinds": kinds,
             "variants": var, "combine": combine}
+
+
+def block_json(b):
+    """A table for the report / the catalogue stored on the object."""
+    return {k: b[k] for k in ("kind", "title", "x_title", "y_title", "col_labels", "row_labels",
+                              "cells_n")}
+
+
+def short_label(p, b=None, names=True):
+    """What sets a piece apart within its table: its free points and the
+    values its table does not fix (names=False: the values alone, as the
+    window's lines under the table's axis names)."""
+    bits = []
+    if p["kind"] != "STRUT":
+        bits.append(f"{p['k']} pt")
+    fixed = (b or {}).get("fixed", {})
+    bits += [(f"{_param(k)[0]} " if names else "") + fmt_value(k, p["variant"][k])
+             for k, *_ in PARAMS if k in p["variant"] and k not in fixed]
+    return "  ·  ".join(bits) if bits else "as set"
+
+
+def setup_text(sp):
+    """0.27: the calibration as set (core.build's arguments), line by line:
+    what the report shows to set it up again."""
+    out = [("Grid", f"X {sp['x']:g}  Y {sp['y']:g}  Z {sp['z']:g} mm")]
+    kinds = sp.get("kinds") or []
+    if "BRIDGE" in kinds:
+        a, b = sp.get("bridge_len") or (1, sp.get("steps_", 4))
+        out.append(("Bridges", f"{a} to {b} free points, towers {sp['height']} points"))
+    if "CANT" in kinds:
+        a, b = sp.get("cant_len") or (1, sp.get("steps_", 4))
+        out.append(("Cantilevers", f"{a} to {b} free points, towers {sp['height']} points"))
+    if "STRUT" in kinds:
+        out.append(("Struts", f"towers {sp.get('strut_height') or sp['height']} points"))
+    for key, lab, unit, *_ in PARAMS:
+        if key in (sp.get("params") or {}):
+            lo, hi, n = sp["params"][key]
+            out.append((f"Test {lab}", f"{fmt_value(key, lo)} to {fmt_value(key, hi)}, {n} steps"))
+    out.append(("Combine", "every combination" if sp.get("combine") == "ALL"
+                else "one at a time"))
+    return out
 
 
 def fmt_value(key, v):
@@ -264,4 +426,5 @@ def summary(cat, bed=None):
     fits = True if bed is None else (w <= bed[0] - 10 and d <= bed[1] - 10)
     return {"pieces": len(cat["pieces"]), "rows": 1 + max((p["row"] for p in cat["pieces"]),
                                                           default=0),
+            "tables": len(cat.get("blocks", ())),
             "w": w, "d": d, "h": h, "fits": fits, "points": len(cat["points"])}

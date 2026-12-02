@@ -1853,12 +1853,27 @@ def _segs_by_colour(segs, f):
     return out
 
 
+def _txt(s):
+    """Drawn text: the stroke font has no middle dot."""
+    return str(s).replace("  ·  ", ", ").replace("·", ",")
+
+
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def table_letter(i):
+    """0.27: the tables of the catalogue are A, B, C ... (plate, window, report)."""
+    return LETTERS[i % 26] + ("" if i < 26 else str(i // 26))
+
+
 def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=True,
-              text_size=6.0):
+              text_size=6.0, side_only=False, sc_fixed=None, ztop=None, warn=False):
     """One piece in the box (x0, y0, w, h) (design px, y up): its side view
     (X-Z) above its top view (X-Y), its number and (labels) its settings and
-    what its span sliced as. Drawn on a small picture of its own, then put in
-    place (every stroke costs its whole picture)."""
+    what its span sliced as. side_only (0.27, the tables): the side view
+    above the top view at the scale sc_fixed, its number small in the corner
+    (red: a line left out or unsupported). Drawn on a small picture of its own, then put
+    in place (every stroke costs its whole picture)."""
     from ..core import calibration as cb, lattice as lt
     k = PX[0]
     X0, Y0 = int(math.floor(x0 * k)), int(math.floor(y0 * k))
@@ -1870,15 +1885,24 @@ def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=Tru
     dx, dy, dz = cat["grid"]
     bx0, by0, bx1, by1 = p["box"]
     bx1 += dx
-    ztop = (cat["height"] - 1) * dz
-    lab_h = (3 * text_size + 14) if labels else 0.0
+    if ztop is None:
+        ztop = float(cat["points"][p["idx"], 2].max()) if len(p["idx"]) else dz
     span_x = max(bx1 - bx0, 1.0)
-    z_room = ztop * 1.3 + 0.3 * dz
-    y_room = (by1 - by0)
-    sc = min((w - 36) / span_x, (h - lab_h - 14) / max(z_room + y_room + 0.8 * dy, 1.0))
-    ox = x0 + 28 + (w - 36 - span_x * sc) / 2
-    top_y = y0 + lab_h + 5
-    side_y = top_y + y_room * sc + 0.8 * dy * sc
+    if side_only:
+        depth = by1 - by0
+        sc = sc_fixed or min((w - 12) / span_x,
+                             (h - text_size - 10) / max(ztop * 1.05 + 1.7 * depth, 1e-6))
+        ox = x0 + (w - span_x * sc) / 2
+        top_y = y0 + max((h - text_size - 6 - (ztop + 1.7 * depth) * sc) / 2, 3.0)
+        side_y = top_y + 1.7 * depth * sc
+    else:
+        lab_h = (3 * text_size + 14) if labels else 0.0
+        z_room = ztop * 1.3 + 0.3 * dz
+        y_room = (by1 - by0)
+        sc = min((w - 36) / span_x, (h - lab_h - 14) / max(z_room + y_room + 0.8 * dy, 1.0))
+        ox = x0 + 28 + (w - 36 - span_x * sc) / 2
+        top_y = y0 + lab_h + 5
+        side_y = top_y + y_room * sc + 0.8 * dy * sc
 
     def S(q):
         return (ox + (q[0] - bx0) * sc, side_y + q[2] * sc)
@@ -1886,7 +1910,10 @@ def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=Tru
     def T(q):
         return (ox + (q[0] - bx0) * sc, top_y + (q[1] - by0) * sc)
 
-    _stroke(sub, [[(x0 + 22, side_y), (x0 + w - 4, side_y)]], GRID, 0.8)
+    if side_only:
+        _stroke(sub, [[(ox - 4, side_y), (ox + span_x * sc + 4, side_y)]], GRID, 0.8)
+    else:
+        _stroke(sub, [[(x0 + 22, side_y), (x0 + w - 4, side_y)]], GRID, 0.8)
     for (col, wd), ss in _segs_by_colour(segs, S).items():
         _stroke(sub, ss, col, wd)
     for (col, wd), ss in _segs_by_colour(segs, T).items():
@@ -1897,8 +1924,12 @@ def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=Tru
     dots(sub, [S(q) for q in pts], WHITE, 0.9)
     if len(p["span"]):
         dots(sub, [S(q) for q in cat["points"][p["span"]]], MARK, 1.0)
-    marker(sub, p["n"], x0 + 12, side_y + ztop * sc * 0.5, MARK, 7.0)
-    if labels:
+    if side_only:
+        text(sub, str(p["n"]), x0 + 4, y0 + h - text_size - 3, WARN if warn else DIM,
+             text_size)
+    else:
+        marker(sub, p["n"], x0 + 12, side_y + ztop * sc * 0.5, MARK, 7.0)
+    if labels and not side_only:
         head, vals = cb.piece_label(p)
         text(sub, head, x0 + 6, y0 + lab_h - text_size - 4, INK, text_size)
         text(sub, vals, x0 + 6, y0 + lab_h - 2 * text_size - 8,
@@ -1910,7 +1941,69 @@ def _cat_cell(img, cat, p, segs, skipped, x0, y0, w, h, classes=None, labels=Tru
     img[Y0:Y1, X0:X1] = sub
 
 
-def _plate(img, cat, x0, y0, w, h):
+def _block_geometry(b, ts):
+    """(label column width, header height) of a table."""
+    rows_l = b["row_labels"]
+    lw = (max(len(s) for s in rows_l) * ts * 0.75 + 12) if any(rows_l) else 2.0
+    head = ts + 10 + (ts + 6 if any(b["col_labels"]) else 0)
+    return lw, head
+
+
+def _block_draw(img, cat, bi, segs, skipped, x0, y0, w, h, classes=None, title=None,
+                ts=6.0):
+    """0.27: one table of the catalogue in the box (y up): the axis names,
+    the column values on top, the row values on the left, a side view per
+    cell at one scale with its number (red: a line left out or
+    unsupported). title: a line above it (the JPG)."""
+    from ..core import lattice as lt
+    b = cat["blocks"][bi]
+    cells = b["cells_n"]
+    nr, nc = len(cells), len(cells[0])
+    lw, head = _block_geometry(b, ts)
+    if title:
+        head += ts * 1.3 + 10
+    cw = (w - lw) / nc
+    chh = min((h - head) / nr, cw * 1.4)
+    y = y0 + h - max((h - head - chh * nr) / 2, 0.0)
+    if title:
+        text(img, _txt(title), x0 + 2, y - ts * 1.3 - 2, INK, ts * 1.3)
+        y -= ts * 1.3 + 10
+    if b["x_title"]:
+        text(img, b["x_title"], x0 + lw + cw * nc / 2, y - ts, DIM, ts * 0.9, align="center")
+    if any(b["row_labels"]) and b["y_title"]:
+        text(img, b["y_title"], x0 + 2, y - ts, DIM, ts * 0.9)
+    y -= ts + 10
+    if any(b["col_labels"]):
+        for c, lab in enumerate(b["col_labels"]):
+            text(img, lab, x0 + lw + (c + 0.5) * cw, y - ts, MARK, ts, align="center")
+        y -= ts + 6
+    gtop = y
+    gx0, gx1 = x0 + lw, x0 + lw + nc * cw
+    frames = [[(gx0, gtop - r * chh), (gx1, gtop - r * chh)] for r in range(nr + 1)]
+    frames += [[(gx0 + c * cw, gtop), (gx0 + c * cw, gtop - nr * chh)] for c in range(nc + 1)]
+    _stroke(img, frames, GRID, 0.7)
+    dx = cat["grid"][0]
+    ns = [n for row in cells for n in row]
+    spans = [cat["pieces"][n]["box"][2] + dx - cat["pieces"][n]["box"][0] for n in ns]
+    zt = max(float(cat["points"][cat["pieces"][n]["idx"], 2].max()) for n in ns)
+    zt = max(zt, cat["grid"][2])
+    scale = min((cw - 12) / max(max(spans), 1.0),
+                (chh - ts - 12) / max(zt * 1.05 + 1.7 * cat["grid"][1], 1e-6))
+    for r, row in enumerate(cells):
+        cy = gtop - (r + 1) * chh
+        if b["row_labels"][r]:
+            text(img, b["row_labels"][r], x0 + lw - 6, cy + chh / 2 - ts / 2, MARK, ts,
+                 align="right")
+        for c, n in enumerate(row):
+            p = cat["pieces"][n]
+            cl = classes[n] if classes else None
+            warn = bool(cl and (cl.get(lt.HANG) or cl.get("skipped")))
+            _cat_cell(img, cat, p, segs[n], skipped[n], gx0 + c * cw + 1, cy + 1, cw - 2,
+                      chh - 2, labels=False, side_only=True, sc_fixed=scale, ztop=zt,
+                      warn=warn, text_size=ts * 0.9)
+
+
+def _plate(img, cat, x0, y0, w, h, bed=None):
     """The plate from above in the box: every piece, numbered (on a picture
     of its own, put in place)."""
     k = PX[0]
@@ -1918,31 +2011,63 @@ def _plate(img, cat, x0, y0, w, h):
     X1, Y1 = min(int(math.ceil((x0 + w) * k)), img.shape[1]), \
         min(int(math.ceil((y0 + h) * k)), img.shape[0])
     sub = img[Y0:Y1, X0:X1].copy()
-    _plate_draw(sub, cat, x0 - X0 / k, y0 - Y0 / k, w, h)
+    _plate_draw(sub, cat, x0 - X0 / k, y0 - Y0 / k, w, h, bed)
     img[Y0:Y1, X0:X1] = sub
 
 
-def _plate_draw(img, cat, x0, y0, w, h):
+def _plate_draw(img, cat, x0, y0, w, h, bed=None):
+    """0.27: the bed from above (front at the bottom), the tables framed with
+    their letter, the pieces in their colour with their number."""
     pw, pd, _ = cat["size"]
-    sc = min(w / max(pw, 1.0), (h - 10) / max(pd, 1.0))
-    ox, oy = x0 + (w - pw * sc) / 2, y0 + (h - pd * sc) / 2
+    BW, BD = (float(bed[0]), float(bed[1])) if bed else (pw, pd)
+    BW, BD = max(BW, pw), max(BD, pd)
+    hh = h - 12
+    sc = min(w / max(BW, 1.0), hh / max(BD, 1.0))
+    bx, by = x0 + (w - BW * sc) / 2, y0 + 12 + (hh - BD * sc) / 2
+    ox, oy = bx + (BW - pw) / 2 * sc, by + (BD - pd) / 2 * sc
+    if bed:
+        _box(img, bx, by, bx + BW * sc, by + BD * sc, GRID, fill=False, width=0.8)
+    text(img, "front", bx + BW * sc / 2, by - 9, DIM, 5.0, align="center")
+    dx, dy, _ = cat["grid"]
+    pad = 0.7 * dx
+    frames = []
+    for bi, b in enumerate(cat.get("blocks", [])):
+        ps = [cat["pieces"][n] for row in b["cells_n"] for n in row]
+        fx0 = ox + (min(p["box"][0] for p in ps) - pad) * sc
+        fx1 = ox + (max(p["box"][2] for p in ps) + dx + pad) * sc
+        fy0 = oy + (min(p["box"][1] for p in ps) - pad) * sc
+        fy1 = oy + (max(p["box"][3] for p in ps) + pad) * sc
+        frames.append((bi, fx0, fy0, fx1, fy1))
+        polyline(img, [(fx0, fy0), (fx1, fy0), (fx1, fy1), (fx0, fy1)], DIM, 0.6,
+                 closed=True, alpha=0.6)
+    numbers = 2 * dy * sc >= 5.0
     for p in cat["pieces"]:
-        bx0, by0, bx1, by1 = p["box"]
-        bx1 += cat["grid"][0]
+        x_0, y_0, x_1, y_1 = p["box"]
+        x_1 += dx
         col = {"BRIDGE": LAT_COLOURS[2], "CANT": LAT_COLOURS[3]}.get(p["kind"], LAT_COLOURS[0])
-        _box(img, ox + bx0 * sc, oy + by0 * sc, ox + bx1 * sc, oy + max(by1 * sc, by0 * sc + 1.5),
+        _box(img, ox + x_0 * sc, oy + y_0 * sc, ox + x_1 * sc, oy + max(y_1 * sc, y_0 * sc + 1.5),
              col, alpha=0.9)
-        text(img, str(p["n"]), ox + bx1 * sc + 2, oy + by0 * sc - 1, INK, 4.5)
+        if numbers:
+            text(img, str(p["n"]), ox + x_1 * sc + 1.5, oy + y_0 * sc - 0.5, INK,
+                 min(4.5, max(dy * sc * 1.6, 3.0)))
+    for bi, fx0, fy0, fx1, fy1 in frames:
+        marker(img, table_letter(bi), fx0, fy1, MARK, 5.5)
 
 
-def catalogue_overview(cat, size=BIG):
-    """The plate from above: every piece, numbered (the window's first page)."""
+def catalogue_overview(cat, size=BIG, bed=None):
+    """The plate from above: the tables lettered, every piece numbered (the
+    window's first page)."""
     img = canvas(size, PANEL, grid=False)
     W, H = design(img)
-    _plate(img, cat, 12, 26, W - 24, H - 40)
-    pw, pd, _ = cat["size"]
-    text(img, f"{len(cat['pieces'])} pieces, {pw:.0f} x {pd:.0f} mm, from above",
-         W / 2, 10, INK, 6.5, align="center")
+    _plate(img, cat, 8, 8, W - 16, H - 16, bed)
+    return img
+
+
+def catalogue_block(cat, bi, segs, skipped, classes=None, size=BIG):
+    """0.27: one table of the catalogue (the window's pages)."""
+    img = canvas(size, PANEL, grid=False)
+    W, H = design(img)
+    _block_draw(img, cat, bi, segs, skipped, 6, 6, W - 12, H - 12, classes)
     return img
 
 
@@ -1958,62 +2083,58 @@ def catalogue_piece(cat, i, segs, skipped, cell=(300, 170)):
     return img
 
 
-def catalogue_plate(cat, cell=(560, 260)):
-    """0.26: the plate from above, every piece numbered (for the report)."""
+def catalogue_plate(cat, cell=(560, 300), bed=None):
+    """0.26: the plate from above, the tables lettered, every piece numbered
+    (for the report)."""
     W, H = cell
     k = PX[0]
     img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
     img[:] = PANEL
-    _plate(img, cat, 10, 10, W - 20, H - 20)
+    _plate(img, cat, 10, 6, W - 20, H - 12, bed)
     return img
 
 
-def catalogue_page(cat, row, segs, skipped, size=BIG):
-    """One row of the catalogue (a kind x one variant): its pieces stacked."""
-    img = canvas(size, PANEL, grid=False)
-    W, H = design(img)
-    ps = [i for i, p in enumerate(cat["pieces"]) if p["row"] == row]
-    ch = (H - 6) / max(len(ps), 1)
-    for k, i in enumerate(ps):
-        y0 = H - 3 - (k + 1) * ch
-        if k:
-            polyline(img, [(8, y0 + ch), (W - 8, y0 + ch)], GRID, 0.6)
-        _cat_cell(img, cat, cat["pieces"][i], segs[i], skipped[i], 3, y0, W - 6, ch,
-                  labels=False)
+def catalogue_report_block(cat, bi, segs, skipped, classes=None, cell=(120, 100)):
+    """0.27: a table for the report (its size from its cells)."""
+    b = cat["blocks"][bi]
+    ts = 6.0
+    lw, head = _block_geometry(b, ts)
+    nr, nc = len(b["cells_n"]), len(b["cells_n"][0])
+    W, H = lw + nc * cell[0] + 8, head + nr * cell[1] + 8
+    k = PX[0]
+    img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
+    img[:] = PANEL
+    _block_draw(img, cat, bi, segs, skipped, 4, 4, W - 8, H - 8, classes, ts=ts)
     return img
 
 
-def catalogue_sheet(cat, segs, skipped, classes, header=(), cell=(230, 150)):
+def catalogue_sheet(cat, segs, skipped, classes, header=(), cell=(130, 110), bed=None):
     """The whole catalogue as one picture (the JPG): a header with the
-    settings, the plate from above, then every piece in its row and column
-    with its settings below it. Rows bottom to top (Blender images)."""
-    cw, chh = cell
-    ncol = (max(p["col"] for p in cat["pieces"]) + 1) if cat["pieces"] else 1
-    nrow = (max(p["row"] for p in cat["pieces"]) + 1) if cat["pieces"] else 1
-    W = max(ncol * cw + 20, 560)
+    settings, the plate from above, then every table (lettered as on the
+    plate). Rows bottom to top (Blender images)."""
+    from ..core import calibration as cb
+    ts = 6.0
+    sizes = []
+    for b in cat["blocks"]:
+        lw, head = _block_geometry(b, ts)
+        nr, nc = len(b["cells_n"]), len(b["cells_n"][0])
+        sizes.append((lw + nc * cell[0], head + ts * 1.3 + 10 + nr * cell[1]))
+    W = max(max((s[0] for s in sizes), default=0) + 24, 600)
     head_h = 22 + 10 * max(len(header) - 1, 0) + 8
-    ov_h = 160
-    H = head_h + ov_h + nrow * chh + 16
+    ov_h = 240
+    H = head_h + ov_h + sum(s[1] + 18 for s in sizes) + 10
     k = PX[0]
     img = np.empty((int(round(H * k)), int(round(W * k)), 4), np.float32)
     img[:] = PANEL
     y = H - 18
     for i, line in enumerate(header):
-        text(img, line, 12, y, MARK if i == 0 else INK, 8.0 if i == 0 else 6.0)
+        text(img, _txt(line), 12, y, MARK if i == 0 else INK, 8.0 if i == 0 else 6.0)
         y -= 14 if i == 0 else 10
-    _plate(img, cat, 20, H - head_h - ov_h + 6, W - 40, ov_h - 12)
-    frames = []
-    for p in cat["pieces"]:
-        x0 = 10 + p["col"] * cw
-        y0 = H - head_h - ov_h - (p["row"] + 1) * chh - 4
-        a, b, c, d = (x0 + 2, y0 + 2), (x0 + cw - 2, y0 + 2), (x0 + cw - 2, y0 + chh - 2), \
-            (x0 + 2, y0 + chh - 2)
-        frames += [(a, b), (b, c), (c, d), (d, a)]
-    if frames:
-        _stroke(img, frames, GRID, 0.8)
-    for i, p in enumerate(cat["pieces"]):
-        x0 = 10 + p["col"] * cw
-        y0 = H - head_h - ov_h - (p["row"] + 1) * chh - 4
-        _cat_cell(img, cat, p, segs[i], skipped[i], x0 + 2, y0 + 2, cw - 4, chh - 4,
-                  classes[i] if classes else None, labels=True)
+    _plate(img, cat, 20, H - head_h - ov_h + 6, W - 40, ov_h - 12, bed)
+    y = H - head_h - ov_h - 8
+    for bi, (bw, bh) in enumerate(sizes):
+        b = cat["blocks"][bi]
+        _block_draw(img, cat, bi, segs, skipped, 12, y - bh, bw, bh, classes,
+                    title=f"{table_letter(bi)}   {b['title']}", ts=ts)
+        y -= bh + 18
     return img

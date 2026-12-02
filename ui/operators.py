@@ -478,10 +478,12 @@ PRESETS = [
 ]
 
 # The + menu shows each kind of effect once (0.20.2); variants (fuzzy where
-# painted, twisted ribs, knit, openings where painted, material by height)
-# are settings of the effect: Where, Shift / Layer, Alternate. The other
-# preset ids stay for scripts and gcg.material_effect. None = a separator.
-MENU = ["FUZZY", "RIBS", "NOISE", "IMAGE", "TEXTURE", "ATTRACTOR", "ZWAVE", "SMOOTH", None,
+# painted, twisted ribs, openings where painted, material by height) are
+# settings of the effect: Where, Shift / Layer, Alternate. Knit is listed
+# again (0.27): its stitch (Alternate + Stitch Lift) is hard to find from
+# Ribs. The other preset ids stay for scripts and gcg.material_effect.
+# None = a separator.
+MENU = ["FUZZY", "RIBS", "KNIT", "NOISE", "IMAGE", "TEXTURE", "ATTRACTOR", "ZWAVE", "SMOOTH", None,
         "HONEYCOMB", None, "FLOW_GROUP", "SPEED_GROUP", "PAUSE_GROUP", None, "MATERIAL"]
 
 

@@ -112,9 +112,67 @@ def _b64(png):
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
+def _card(c, pics):
+    out = ["<div class='card'>"]
+    if pics.get(c.get("n")):
+        out.append(f"<img alt='Piece {_e(c.get('n'))}' src='{_b64(pics[c['n']])}'>")
+    where = f"{c['table']} · " if c.get("table") else ""
+    out.append(f"<h3>{_e(where)}{_e(c.get('label', ''))}</h3>")
+    out.append(f"<div class='tested'>{_e(c.get('values') or 'as set')}</div>")
+    pw = c.get("printed_with") or {}
+    if pw:
+        out.append(_table([(k, v) for k, v in pw.items()]))
+    if c.get("slices_as"):
+        out.append(f"<div class='sl'>{_e(c['slices_as'])}</div>")
+    rt = c.get("rating") or "NONE"
+    out.append(f"<span class='rate {_e(rt)}'>{_e(c.get('rating_text') or 'not rated')}</span>")
+    if c.get("measured_mm"):
+        out.append(f" <span class='sl'>measured {_e(_fmt(float(c['measured_mm'])))} mm</span>")
+    if c.get("note"):
+        out.append(f"<div class='note'>{_e(c['note'])}</div>")
+    out.append("</div>")
+    return "".join(out)
+
+
 def _catalogue_cards(cat, pics):
     """0.26: a card per piece: its picture, what it tested, what it printed
-    with, what it sliced as, how it came out (rating, measured, note)."""
+    with, what it sliced as, how it came out (rating, measured, note).
+    0.27: first the setup (to print it again), then table by table: its
+    drawing, then its cards."""
+    out = []
+    if cat.get("setup_rows"):
+        out.append("<h3>Setup</h3>")
+        out.append(_table([(k, v) for k, v in cat["setup_rows"]]))
+        out.append("<p class='sub'>To print it again: Calibration &gt; Load Calibration Setup "
+                   "(the folder button next to Preview Test Pieces) with this report's "
+                   ".json or _feedback.json.</p>")
+    tables = cat.get("tables") or []
+    if tables:
+        rated = cat.get("rated") or {}
+        if rated:
+            out.append(f"<p class='sub'>{rated.get('GOOD', 0)} good · {rated.get('MID', 0)} in "
+                       f"between · {rated.get('BAD', 0)} failed · {rated.get('NONE', 0)} not "
+                       "rated</p>")
+        if pics.get("plate"):
+            out.append(f"<p><img alt='The plate from above, tables lettered' "
+                       f"src='{_b64(pics['plate'])}'></p>")
+        for i, tb in enumerate(tables):
+            out.append(f"<h3>{_e(tb.get('letter', ''))} · {_e(tb.get('title', ''))}</h3>")
+            if pics.get(f"table{i}"):
+                out.append(f"<p><img alt='Table {_e(tb.get('letter', ''))}' "
+                           f"src='{_b64(pics[f'table{i}'])}'></p>")
+            out.append("<div class='cards'>")
+            for c in cat.get("pieces", []):
+                if c.get("table") == tb.get("letter"):
+                    out.append(_card(c, pics))
+            out.append("</div>")
+        return "".join(out)
+    out += _catalogue_cards_flat(cat, pics)
+    return "".join(out)
+
+
+def _catalogue_cards_flat(cat, pics):
+    """Before 0.27 (no tables): the cards one after the other."""
     out = []
     rated = cat.get("rated") or {}
     if rated:
@@ -126,25 +184,9 @@ def _catalogue_cards(cat, pics):
                    f"src='{_b64(pics['plate'])}'></p>")
     out.append("<div class='cards'>")
     for c in cat.get("pieces", []):
-        out.append("<div class='card'>")
-        if pics.get(c.get("n")):
-            out.append(f"<img alt='Piece {_e(c.get('n'))}' src='{_b64(pics[c['n']])}'>")
-        out.append(f"<h3>{_e(c.get('label', ''))}</h3>")
-        out.append(f"<div class='tested'>{_e(c.get('values') or 'as set')}</div>")
-        pw = c.get("printed_with") or {}
-        if pw:
-            out.append(_table([(k, v) for k, v in pw.items()]))
-        if c.get("slices_as"):
-            out.append(f"<div class='sl'>{_e(c['slices_as'])}</div>")
-        rt = c.get("rating") or "NONE"
-        out.append(f"<span class='rate {_e(rt)}'>{_e(c.get('rating_text') or 'not rated')}</span>")
-        if c.get("measured_mm"):
-            out.append(f" <span class='sl'>measured {_e(_fmt(float(c['measured_mm'])))} mm</span>")
-        if c.get("note"):
-            out.append(f"<div class='note'>{_e(c['note'])}</div>")
-        out.append("</div>")
+        out.append(_card(c, pics))
     out.append("</div>")
-    return "".join(out)
+    return out
 
 
 def html(r, picture_png=None, catalogue_jpg_name=None, pictures=None):

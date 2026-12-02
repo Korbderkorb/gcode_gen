@@ -1140,7 +1140,13 @@ class GCG_Settings(bpy.types.PropertyGroup):
     lat_preview_seed: IntProperty(name="Preview Piece", default=0, min=0)
     calib_spacing: FloatProperty(name="Spacing", default=5.0, min=1.0, max=50.0,
                                  subtype='DISTANCE')
-    calib_steps: IntProperty(name="Lengths", default=4, min=1, max=8)
+    calib_steps: IntProperty(name="Lengths", default=4, min=1, max=8)   # before 0.27
+    # 0.27: the free points per kind (from, to) and the strut towers' height
+    calib_bridge_len: IntVectorProperty(name="Bridge Free Points", size=2, default=(1, 4),
+                                        min=1, max=10)
+    calib_cant_len: IntVectorProperty(name="Cantilever Free Points", size=2, default=(1, 3),
+                                      min=1, max=10)
+    calib_strut_height: IntProperty(name="Strut Tower Points", default=4, min=2, max=12)
     # 0.22: the catalogue (core/calibration.py)
     calib_x: FloatProperty(name="X", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
     calib_y: FloatProperty(name="Y", default=5.0, min=0.5, max=50.0, subtype='DISTANCE')
