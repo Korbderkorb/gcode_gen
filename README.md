@@ -1,5 +1,7 @@
 # GCODE GEN
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25046355.svg)](https://doi.org/10.5281/zenodo.25046355)
+
 **Toolpath design for FDM printing, inside Blender.**
 
 GCODE GEN slices a model into a toolpath and lets you shape that toolpath with
@@ -165,7 +167,19 @@ repository** button (from [CITATION.cff](CITATION.cff)) gives APA and BibTeX.
 
 ```
 Enzinger, K. (2026). GCODE GEN (Version 0.27.1) [Computer software].
-https://github.com/Korbderkorb/gcode_gen
+Zenodo. https://doi.org/10.5281/zenodo.25046355
+```
+
+```bibtex
+@software{enzinger_gcode_gen_2026,
+  author    = {Enzinger, Korbinian},
+  title     = {GCODE GEN: toolpath design for FDM printing in Blender},
+  version   = {0.27.1},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25046355},
+  url       = {https://doi.org/10.5281/zenodo.25046355}
+}
 ```
 
 ## License
