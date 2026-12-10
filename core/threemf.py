@@ -1,7 +1,7 @@
 """3MF containers: a Bambu '.gcode.3mf' (plate sliced file) and a mesh '.3mf'.
 
 The '.gcode.3mf' layout follows what BambuStudio 2.x writes for 'Export plate
-sliced file' (checked against the user's own P1S files): the plate G-code and
+sliced file' (checked against P1S files sliced in BambuStudio): the plate G-code and
 its md5, slice_info.config with the printer model id, model_settings.config,
 plate_1.json, project_settings.config, thumbnails, and the OPC parts
 ([Content_Types].xml stored first and uncompressed, as the merger does).

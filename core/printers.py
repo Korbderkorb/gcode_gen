@@ -11,7 +11,7 @@ always had a reference file to copy from:
   standalone ``.gcode.3mf``),
 * bed exclusion zones (the purge/cutter corner of the X1/P1 family),
 * a few corrections where BambuStudio's own profile declares a different
-  height than the spec sheet (a P1S declares 250 mm, see the user's files),
+  height than the spec sheet (a P1S declares 250 mm in its sliced files),
 * start/end gcode templates per firmware family for STANDALONE export.
 
 No bpy in here.

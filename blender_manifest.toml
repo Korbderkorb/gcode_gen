@@ -1,10 +1,11 @@
 schema_version = "1.0.0"
 
 id = "gcode_gen"
-version = "0.27.0"
+version = "0.27.1"
 name = "GCODE GEN"
 tagline = "Slice, design and export toolpaths for FDM printers"
 maintainer = "Korbinian Enzinger"
+website = "https://github.com/Korbderkorb/gcode_gen"
 type = "add-on"
 
 blender_version_min = "4.2.0"
@@ -16,4 +17,4 @@ tags = ["Import-Export", "Mesh", "3D View"]
 files = "Write G-code/3MF, read sliced files and slicer profiles"
 
 [build]
-paths_exclude_pattern = ["__pycache__/", "*.blend", "*.blend1", ".*", "tests/"]
+paths_exclude_pattern = ["__pycache__/", "*.blend", "*.blend1", ".*", "tests/", "versions/"]

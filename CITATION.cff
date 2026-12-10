@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "GCODE GEN: toolpath design for FDM printing in Blender"
+abstract: >-
+  A Blender extension that slices models into FDM toolpaths and lets the
+  toolpath be shaped with Blender's own tools (vertex groups, attributes,
+  textures, modifiers, Geometry Nodes), including point-attribute-driven
+  custom toolpaths, wireframe and point-lattice printing, and export to
+  G-code or Bambu Lab .gcode.3mf.
+authors:
+  - family-names: Enzinger
+    given-names: Korbinian
+    orcid: "https://orcid.org/0000-0003-4971-3979"
+    affiliation: "Kyushu University, Faculty of Human-Environment Studies"
+version: 0.27.1
+license: GPL-3.0-or-later
+repository-code: "https://github.com/Korbderkorb/gcode_gen"
+keywords:
+  - G-code
+  - additive manufacturing
+  - fused filament fabrication
+  - toolpath design
+  - Blender
+  - spatial extrusion
+  - multi-material printing
+  - point cloud

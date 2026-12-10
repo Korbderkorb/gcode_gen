@@ -790,13 +790,21 @@ def create_pieces(context):
     P = P - [(lo[0] + hi[0]) / 2 - g.bed_x / 2, (lo[1] + hi[1]) / 2 - g.bed_y / 2, lo[2]]
     name = "GCG Calibration"
     old = bpy.data.objects.get(name)
-    if old is not None and old.type == 'POINTCLOUD':
+    if old is not None and (old.type == 'POINTCLOUD'
+                            or (old.type == 'MESH' and old.get("gcg_catalogue"))):
         if g.source == old:
             g.source = None
         bpy.data.objects.remove(old)
-    pc = bpy.data.pointclouds.new(name)
-    pc.resize(len(P))
-    pc.points.foreach_set("co", (P / k).astype(np.float32).ravel())
+    co = (P / k).astype(np.float32).ravel()
+    if hasattr(bpy.types.PointCloud, "resize"):         # Blender 4.3+
+        pc = bpy.data.pointclouds.new(name)
+        pc.resize(len(P))
+        pc.points.foreach_set("co", co)
+    else:                   # 4.2 cannot add points: a mesh of vertices only
+        pc = bpy.data.meshes.new(name)
+        pc.vertices.add(len(P))
+        pc.vertices.foreach_set("co", co)
+        pc.update()
     names = {vk: getattr(g, prop) or prop.replace("lat_attr_", "lat_")
              for vk, prop in bridge.LATTICE_VALUE_ATTRS}
     for vk, arr in cat["values"].items():
