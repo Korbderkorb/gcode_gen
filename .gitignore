@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 *.blend1
 *.zip
+!versions/*.zip
 .DS_Store
 Thumbs.db
