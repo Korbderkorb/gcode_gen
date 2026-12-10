@@ -166,8 +166,8 @@ If you use GCODE GEN in research, please cite it. GitHub's **Cite this
 repository** button (from [CITATION.cff](CITATION.cff)) gives APA and BibTeX.
 
 ```
-Enzinger, K. (2026). GCODE GEN (Version 0.27.1) [Computer software].
-Zenodo. https://doi.org/10.5281/zenodo.25046355
+Enzinger, K. (2026). GCODE GEN: toolpath design for FDM printing in Blender
+(Version v0.27.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25046355
 ```
 
 ```bibtex
